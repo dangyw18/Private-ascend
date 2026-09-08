@@ -38,6 +38,7 @@ def _mhc_pre_big_fuse(
             ##################################################################
             # _mhc_pre_norm_fn_fwd_norm
             mixes_shared = T.alloc_shared(mhc_mult3, T.float32)
+            T.clear(mixes_shared)
             rms = T.alloc_shared(1, T.float32)
             rms[0] = 0
             for i_split in T.serial(n_splits):
@@ -45,11 +46,14 @@ def _mhc_pre_big_fuse(
             rms[0] = T.rsqrt(rms[0] / (mhc_mult * hidden_size) + rms_eps)
 
             with T.SimtVF(threads=SIMTVF_THREADS):
+                mixes = T.alloc_fragment(mhc_mult3, T.float32)
+                T.copy(mixes_shared, mixes)
                 for j in T.Parallel(mhc_mult3):
-                    mixes_shared[j] = 0
+                    mixe[j] = 0
                     for i_split in T.serial(n_splits):
-                        mixes_shared[j] += gemm_out_mul[i_split, pid, j]
-                    mixes_shared[j] *= rms[0]
+                        mixes[j] += gemm_out_mul[i_split, pid, j]
+                    mixes[j] *= rms[0]
+                T.copy(mixes, mixes_shared)    
 
             ##################################################################
             # _mhc_pre_split_mixes_fwd (post & comb)
