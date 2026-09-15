@@ -40,7 +40,7 @@ def _mhc_post_fwd(mhc: int, hidden: int, n_thr: int = 128, h_blk: int = 1024):
 
                     a_local = T.alloc_fragment((mhc, mhc), T.float32)
                     c_local = T.alloc_fragment(mhc, T.float32)
-                    T.copy(a_shared, a_local)
+                    T.copy(a[pid_n, 0, 0], a_local)
                     T.copy(c_shared, c_local)
 
                     T.copy(b_shared, b_local)
@@ -69,8 +69,8 @@ def gpu_mhc_post_fwd(mhc: int, hidden: int, n_thr: int = 128, h_blk: int = 1024)
         d: T.Tensor[(n, h), T.bfloat16],
         x: T.Tensor[(n, mhc, h), T.bfloat16],
     ) -> None:
-        with T.Kernel(n) as pid_n:
         # with T.Kernel(n, threads=n_thr) as pid_n:
+        with T.Kernel(n) as pid_n:
             x_shared = T.alloc_shared((mhc, h_blk), T.bfloat16)
             b_shared = T.alloc_shared((mhc, h_blk), T.bfloat16)
             d_shared = T.alloc_shared(h_blk, T.bfloat16)
@@ -120,18 +120,18 @@ if __name__ == "__main__":
     c = torch.randn((num_tokens, mhc), device="npu", dtype=torch.float32)
     d = torch.randn((num_tokens, hidden), device="npu", dtype=torch.bfloat16)
 
-    # program = _mhc_post_fwd(mhc, hidden)
-    # kernel = tilelang.compile(program, target="ascend", out_idx=-1)
-    # actual = kernel(a, b, c, d)
-    # expected = ref_program(a, b, c, d)
-    # torch.npu.synchronize()
-    # torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
-    # print("PASS: mhc_post_fwd")
-
-    gpu_program = gpu_mhc_post_fwd(mhc, hidden)
-    gpu_kernel = tilelang.compile(gpu_program, target="ascend", out_idx=-1)
-    gpu_actual = kernel(a, b, c, d)
+    program = _mhc_post_fwd(mhc, hidden)
+    kernel = tilelang.compile(program, target="ascend", out_idx=-1)
+    actual = kernel(a, b, c, d)
     expected = ref_program(a, b, c, d)
     torch.npu.synchronize()
-    torch.testing.assert_close(gpu_actual, expected, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
     print("PASS: mhc_post_fwd")
+
+    # gpu_program = gpu_mhc_post_fwd(mhc, hidden)
+    # gpu_kernel = tilelang.compile(gpu_program, target="ascend", out_idx=-1)
+    # gpu_actual = gpu_kernel(a, b, c, d)
+    # expected = ref_program(a, b, c, d)
+    # torch.npu.synchronize()
+    # torch.testing.assert_close(gpu_actual, expected, rtol=1e-2, atol=1e-2)
+    # print("PASS: mhc_post_fwd")
