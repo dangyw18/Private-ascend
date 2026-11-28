@@ -2,6 +2,8 @@
 
 import tilelang.ascend.language as T
 
+from native_score_keys import compact_ordered_row16
+
 
 def decode_score(batch, keys, tile=256):
     half = tile // 2
@@ -62,10 +64,12 @@ def decode_score(batch, keys, tile=256):
     return main
 
 
-def decode_pick(batch, keys, top):
+def decode_pick(batch, keys, top, compact16=False):
     """Select from full rows. The supported length fits a uint16 histogram."""
     if keys % 256 or not 0 < top <= keys < 65536:
         raise ValueError("decode_pick requires an aligned row and a uint16 histogram")
+    if compact16 and (keys > 32768 or top % 64):
+        raise ValueError("16-bit compaction requires at most 32768 keys and aligned output")
 
     @T.prim_func
     def main(
@@ -117,28 +121,32 @@ def decode_pick(batch, keys, top):
                     prefix[0] = prefix[0] | (T.Cast("uint32", i) << ((1 - digit) * 8))
                     left[0] = left[0] - (keys - T.Cast("int32", histogram[i]))
 
-            # Keep the parent's position order within both threshold classes.
-            with T.SimdVF():
-                mask = T.simd.pset(32)
-                greater_pos = T.simd.alloc_var("int32")
-                equal_pos = T.simd.alloc_var("int32")
-                greater_pos = T.simd.vdup(0, "int32", mask)
-                equal_pos = T.simd.vdup(top - left[0], "int32", mask)
-                threshold = T.simd.vld(prefix[0], "BRC_B32")
-                for chunk in T.serial(keys // 64):
-                    keys32 = T.reinterpret(T.simd.vld(packed[chunk * 64], "UNPK_B16"), "uint32x64")
-                    ids = T.simd.vci(chunk * 64, "int32")
-                    greater = T.simd.vcmp(keys32, threshold, mask, "gt")
-                    equal = T.simd.vcmp(keys32, threshold, mask, "eq")
-                    gp = T.simd.vadd(greater_pos, T.simd.vusqz(greater, "int32"), mask)
-                    ep = T.simd.vadd(equal_pos, T.simd.vusqz(equal, "int32"), mask)
-                    take = T.simd.pand(equal, T.simd.vcmps(ep, top, mask, "lt"), mask)
-                    T.simd.vscatter(ids, result[0], T.reinterpret(gp, "uint32x64"), greater)
-                    T.simd.vscatter(ids, result[0], T.reinterpret(ep, "uint32x64"), take)
-                    gc = T.simd.vcadd(T.simd.vdup(1, "int32", greater), mask)
-                    ec = T.simd.vcadd(T.simd.vdup(1, "int32", equal), mask)
-                    greater_pos = T.simd.vadd(greater_pos, T.simd.vdupv(gc, mask), mask)
-                    equal_pos = T.simd.vadd(equal_pos, T.simd.vdupv(ec, mask), mask)
+            if compact16:
+                result16 = T.alloc_shared((top,), "uint16")
+                compact_ordered_row16(packed, result16, result, prefix, left, keys, top)
+            else:
+                # Keep the parent's position order within both threshold classes.
+                with T.SimdVF():
+                    mask = T.simd.pset(32)
+                    greater_pos = T.simd.alloc_var("int32")
+                    equal_pos = T.simd.alloc_var("int32")
+                    greater_pos = T.simd.vdup(0, "int32", mask)
+                    equal_pos = T.simd.vdup(top - left[0], "int32", mask)
+                    threshold = T.simd.vld(prefix[0], "BRC_B32")
+                    for chunk in T.serial(keys // 64):
+                        keys32 = T.reinterpret(T.simd.vld(packed[chunk * 64], "UNPK_B16"), "uint32x64")
+                        ids = T.simd.vci(chunk * 64, "int32")
+                        greater = T.simd.vcmp(keys32, threshold, mask, "gt")
+                        equal = T.simd.vcmp(keys32, threshold, mask, "eq")
+                        gp = T.simd.vadd(greater_pos, T.simd.vusqz(greater, "int32"), mask)
+                        ep = T.simd.vadd(equal_pos, T.simd.vusqz(equal, "int32"), mask)
+                        take = T.simd.pand(equal, T.simd.vcmps(ep, top, mask, "lt"), mask)
+                        T.simd.vscatter(ids, result[0], T.reinterpret(gp, "uint32x64"), greater)
+                        T.simd.vscatter(ids, result[0], T.reinterpret(ep, "uint32x64"), take)
+                        gc = T.simd.vcadd(T.simd.vdup(1, "int32", greater), mask)
+                        ec = T.simd.vcadd(T.simd.vdup(1, "int32", equal), mask)
+                        greater_pos = T.simd.vadd(greater_pos, T.simd.vdupv(gc, mask), mask)
+                        equal_pos = T.simd.vadd(equal_pos, T.simd.vdupv(ec, mask), mask)
             T.copy(result, Output[row, 0])
 
     return main

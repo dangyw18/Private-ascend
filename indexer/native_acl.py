@@ -37,12 +37,36 @@ def descriptor(t, base):
         raise RuntimeError("aclCreateTensor failed")
     return p
 
+
+def summarize_metadata(words):
+    """Read the Ascend 950 CANN 9.3 LI/LD enable flags and LD split counts."""
+    entries = 8
+    li_slots, ld_slots = 36, 72
+    if len(words) != 1024:
+        return {"status": "unrecognized"}
+    li = [words[i * entries] for i in range(li_slots)]
+    ld = [
+        words[(li_slots + i) * entries : (li_slots + i + 1) * entries]
+        for i in range(ld_slots)
+    ]
+    ld_flags = [fields[0] for fields in ld]
+    workspace_counts = [fields[4] for fields in ld if fields[0] == 1]
+    if any(flag not in (0, 1) for flag in li + ld_flags) or any(
+        not 2 <= count <= li_slots for count in workspace_counts
+    ):
+        return {"status": "unrecognized"}
+    return {
+        "status": "decoded", "layout": "ascend950-cann-9.3-qli-v2",
+        "li_cores": sum(li), "ld_aiv": sum(ld_flags),
+        "ld_workspace_counts": workspace_counts,
+    }
+
 class Baseline:
     def __init__(self,q,k,qs,ks,w,rows,keys,topk,ratio=1,residual=0,batch=1):
         self.ops, self.base = load_api()
         self.stream = torch.npu.current_stream().npu_stream
         self.out = torch.empty((batch,rows,1,topk),device="npu",dtype=torch.int32)
-        self.meta = torch.empty(1024,device="npu",dtype=torch.int32)
+        self.meta = torch.zeros(1024,device="npu",dtype=torch.int32)
         self.val = torch.empty(0,device="npu",dtype=torch.bfloat16)
         self.res = torch.tensor([residual]*batch,dtype=torch.int32,device="npu")
         tensors=[q.view(batch,rows,32,128),k.view(batch,keys,1,128),w.view(batch,rows,32),
@@ -82,6 +106,9 @@ class Baseline:
     def __call__(self):
         self.launch("",self.args,self.types)
         return self.out
+
+    def schedule_summary(self):
+        return summarize_metadata(self.meta.cpu().tolist())
 
     def close(self):
         try:

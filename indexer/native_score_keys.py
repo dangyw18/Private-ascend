@@ -27,7 +27,8 @@ def store_ordered_keys(score, destination, row, col, active):
 
 
 @T.macro
-def select_ordered_row(packed, packed_bytes, input_row, output, output_row, keys, top):
+def select_ordered_row(packed, packed_bytes, input_row, output, output_row, visible, top):
+    histogram_length = T.ceildiv(visible, 256) * 256
     histogram = T.alloc_shared((256,), "uint16")
     prefix = T.alloc_shared((1,), "uint32")
     left = T.alloc_shared((1,), "int32")
@@ -46,7 +47,7 @@ def select_ordered_row(packed, packed_bytes, input_row, output, output_row, keys
             first = T.simd.vdup(T.uint16(0), "uint16", m16)
             second = T.simd.vdup(T.uint16(0), "uint16", m16)
             zero = T.simd.vdup(T.uint8(0), "uint8", m8)
-            for chunk in T.serial(keys // 256):
+            for chunk in T.serial(histogram_length // 256):
                 low, high = T.simd.vld2(packed_bytes[input_row, chunk * 512], "DINTLV_B8")
                 if digit == 0:
                     T.simd.chistv2(first, high, m8, bin=0)
@@ -60,14 +61,14 @@ def select_ordered_row(packed, packed_bytes, input_row, output, output_row, keys
             T.simd.vsts(histogram[128], second, m16, "NORM_B16")
         with T.SimtVF(threads=128):
             for i in T.Parallel(256):
-                rank = keys - left[0] + 1
+                rank = histogram_length - left[0] + 1
                 if T.Cast("int32", histogram[i]) >= rank:
                     if i == 0 or T.Cast("int32", histogram[T.max(i - 1, 0)]) < rank:
                         bucket[0] = i
         with T.SimtVF(threads=1):
             i = bucket[0]
             prefix[0] = prefix[0] | (T.Cast("uint32", i) << ((1 - digit) * 8))
-            left[0] = left[0] - (keys - T.Cast("int32", histogram[i]))
+            left[0] = left[0] - (histogram_length - T.Cast("int32", histogram[i]))
 
     # Keep the parent's position order within both threshold classes.
     with T.SimdVF():
@@ -77,7 +78,7 @@ def select_ordered_row(packed, packed_bytes, input_row, output, output_row, keys
         greater_pos = T.simd.vdup(0, "int32", mask)
         equal_pos = T.simd.vdup(top - left[0], "int32", mask)
         threshold = T.simd.vld(prefix[0], "BRC_B32")
-        for chunk in T.serial(keys // 64):
+        for chunk in T.serial(T.ceildiv(visible, 64)):
             keys32 = T.reinterpret(T.simd.vld(packed[input_row, chunk * 64], "UNPK_B16"), "uint32x64")
             ids = T.simd.vci(chunk * 64, "int32")
             greater = T.simd.vcmp(keys32, threshold, mask, "gt")
@@ -92,3 +93,38 @@ def select_ordered_row(packed, packed_bytes, input_row, output, output_row, keys
             greater_pos = T.simd.vadd(greater_pos, T.simd.vdupv(gc, mask), mask)
             equal_pos = T.simd.vadd(equal_pos, T.simd.vdupv(ec, mask), mask)
     T.copy(result, output[output_row, 0])
+
+
+@T.macro
+def compact_ordered_row16(packed, result16, result, prefix, left, keys, top):
+    # Decode supports at most 32,768 positions. Index ramps fit int16 and
+    # offsets and counts fit uint16 throughout the compaction.
+    with T.SimdVF():
+        mask = T.simd.pset(16)
+        greater_pos = T.simd.alloc_var("uint16")
+        equal_pos = T.simd.alloc_var("uint16")
+        greater_pos = T.simd.vdup(T.uint16(0), "uint16", mask)
+        equal_pos = T.simd.vdup(T.Cast("uint16", top - left[0]), "uint16", mask)
+        threshold = T.simd.vdup(T.Cast("uint16", prefix[0]), "uint16", mask)
+        for chunk in T.serial(keys // 128):
+            key = T.simd.vld(packed[chunk * 128], "NORM")
+            ids = T.reinterpret(T.simd.vci(chunk * 128, "int16"), "uint16x128")
+            greater = T.simd.vcmp(key, threshold, mask, "gt")
+            equal = T.simd.vcmp(key, threshold, mask, "eq")
+            greater_rank = T.reinterpret(T.simd.vusqz(greater, "int16"), "uint16x128")
+            equal_rank = T.reinterpret(T.simd.vusqz(equal, "int16"), "uint16x128")
+            greater_slot = T.simd.vadd(greater_pos, greater_rank, mask)
+            equal_slot = T.simd.vadd(equal_pos, equal_rank, mask)
+            keep = T.simd.pand(equal, T.simd.vcmps(equal_slot, T.Cast("uint16", top), mask, "lt"), mask)
+            T.simd.vscatter(ids, result16[0], greater_slot, greater)
+            T.simd.vscatter(ids, result16[0], equal_slot, keep)
+            # The largest 1-based active rank equals the population count.
+            gt_count = T.simd.vcmax(T.simd.vadds(greater_rank, T.uint16(1), greater), mask)
+            eq_count = T.simd.vcmax(T.simd.vadds(equal_rank, T.uint16(1), equal), mask)
+            greater_pos = T.simd.vadd(greater_pos, T.simd.vdupv(gt_count, mask), mask)
+            equal_pos = T.simd.vadd(equal_pos, T.simd.vdupv(eq_count, mask), mask)
+        T.simd.mem_bar("VST_VLD")
+        mask32 = T.simd.pset(32)
+        for chunk in T.serial(top // 64):
+            ids16 = T.simd.vld(result16[chunk * 64], "UNPK_B16")
+            T.simd.vsts(result[chunk * 64], T.reinterpret(ids16, "int32x64"), mask32, "NORM_B32")

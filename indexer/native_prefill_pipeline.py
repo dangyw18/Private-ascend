@@ -3,10 +3,12 @@ import tilelang.ascend.language as T
 
 from native_score_keys import select_ordered_row, store_ordered_keys
 
-def prefill_score(batch,rows,keys,ratio,top,group=4,tile=128,stages=2,pack_scores=False):
+def prefill_score(batch,rows,keys,ratio,top,group=4,tile=128,stages=2,pack_scores=False,bound_topk=False):
     half=group//2
     lanes=128
     score_dtype = "uint16" if pack_scores else "float32"
+    if bound_topk and (not pack_scores or tile != 128 or keys % 256):
+        raise ValueError("Bounded Top-K requires packed keys and 128-wide tiles")
     @T.macro
     def ordered(x):
         bits=T.reinterpret(x,"uint32")
@@ -38,7 +40,7 @@ def prefill_score(batch,rows,keys,ratio,top,group=4,tile=128,stages=2,pack_score
                 for g in T.serial(half):
                     scaled=T.simd.vmul(T.simd.vld(qs[g,0],"NORM"),T.simd.vld(w[g,0],"NORM"),m)
                     T.simd.vsts(head_weight[g,0],scaled,m,"NORM_B32")
-            if pack_scores:
+            if pack_scores and not bound_topk:
                 # Empty tiles are skipped by the Cube. Supply rank-low sentinel
                 # keys for every skipped position before any tile can write y.
                 with T.SimdVF():
@@ -47,6 +49,15 @@ def prefill_score(batch,rows,keys,ratio,top,group=4,tile=128,stages=2,pack_score
                     for g in T.serial(half):
                         for chunk in T.serial(keys // 128):
                             T.simd.vsts(y[g, chunk * 128], zero, lanes16, "NORM_B16")
+            if bound_topk:
+                # Each computed tile initializes all 128 positions. An odd
+                # number of tiles leaves half of the final histogram vector.
+                if steps % 2 != 0:
+                    with T.SimdVF():
+                        lanes16 = T.simd.pset(16)
+                        zero = T.simd.vdup(T.uint16(0), "uint16", lanes16)
+                        for g in T.serial(half):
+                            T.simd.vsts(y[g, steps * tile], zero, lanes16, "NORM_B16")
             # Each step writes distinct columns of y. Scratch may be multi-buffered.
             for part in T.Pipelined(steps,num_stages=stages,annotations={"enable_offset":True}):
                 col=part*tile
@@ -85,7 +96,10 @@ def prefill_score(batch,rows,keys,ratio,top,group=4,tile=128,stages=2,pack_score
                         for i in T.Parallel(top):
                             O[output_row,i]=T.if_then_else(i<valid,i,-1)
                 elif pack_scores:
-                    select_ordered_row(y, packed_bytes, g, O, output_row, keys, top)
+                    if bound_topk:
+                        select_ordered_row(y, packed_bytes, g, O, output_row, valid, top)
+                    else:
+                        select_ordered_row(y, packed_bytes, g, O, output_row, keys, top)
                 else:
                     prefix=T.alloc_shared((1,),"uint32")
                     left=T.alloc_shared((1,),"int32")

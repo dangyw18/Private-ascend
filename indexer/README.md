@@ -29,6 +29,8 @@ PYTHON=/path/to/venv/bin/python RUN_DIR=./indexer/measurements/950pr-run01 \
 - `packed-decode` 只对 P6–P8 启用 UINT16 排序键。默认另测 `score`、`topk` 的独立热缓存样本。主表使用两阶段的完整调用，分阶段样本可用 `--no-stage-timing` 关闭。
 - `prefill-packed` 对 P2/P3 在打分时直接生成 UINT16 排序键，对比项为 `prefill-pipeline`。
 - `decode-vector` 对 P6–P8 使用沿 key 维的 SIMD 打分，对比项为 `packed-decode`。两者复用同一个 Top-K kernel。
+- `prefill-bounded` 按 P2/P3 每行的因果可见范围缩短打包版 Top-K 的扫描，对比项为 `prefill-packed`。
+- `decode-compact16` 对 P6–P8 保留向量打分，Top-K 的索引写出改用 128 路 UINT16 SIMD，对比项为 `decode-vector`。
 - `native` 由 `native_acl.py` 调用设备上安装的 `aclnnQuantLightningIndexerV2` 和 Metadata API。绑定使用 `libopapi_transformer.so` 与 `libnnopbase.so`。若 op API 库位于自定义位置，可设置 `INDEXER_ACL_LIB=/path/to/libopapi_transformer.so`。也可用 `--backend native` 单独跑原生或 `--backend tilelang` 单独跑 TileLang。
 
 计时前执行逐槽原生索引对比和独立 CPU 检查，覆盖因果范围、去重、BF16 Top-K 阈值等。编译、输入构造、原生 metadata、精度检查均在计时范围外。索引逐槽不一致但 CPU 检查通过时，保留诊断时间，比较结果标为 `native_index_mismatch`。库或符号缺失、设备启动失败、精度差异会记录到输出，退出码为非零。完整比较需要设备安装与本绑定 ABI 兼容的原生 V2 实现，报告会记录加载的库路径。
@@ -49,8 +51,11 @@ PYTHON=/path/to/venv/bin/python RUN_DIR=./indexer/measurements/950pr-run01 \
 默认写到 `indexer/measurements/<UTC时间>-<PID>/`。回传同一目录下两个文件。
 
 - **`results.json`** 包含设备名、可用的核数属性、版本和源文件摘要，以及逐例精度、有效 QK FLOP、整算子和长 decode 各阶段的原始耗时样本。
-- **`summary.csv`** 汇总均值、波动、精度和加速比。加速比用原生或父版的同机均值除以候选均值。
+- **`summary.csv`** 汇总均值、波动、精度和加速比。加速比用原生、父版或上一轮同机均值除以候选均值。
+
+原生记录的 `schedule`、`native_li_cores` 和 `native_ld_aiv` 来自识别到的 CANN 9.3 metadata。`native_ld_aiv > 0` 表示本例存在跨核 Top-K 归并任务。未识别布局时，这些列留空。
 
 可以把这两个文件提交到私有仓库，并发回 commit 或分支名。若执行失败，附 `run.log` 可定位 CANN 库、编译或执行错误。若结果中的设备属性未提供 Cube 核数，请附板卡型号或 `npu-smi info`，后续按实际 SKU 复算 MFU/BWU。
 
 [950PR 回传分析与本轮优化](reports/2026-11-28-950pr-r2.md)
+[原生 Prefill/Decode 路径与第三轮优化](reports/2026-11-28-950pr-r3.md)

@@ -14,10 +14,13 @@ from datetime import datetime, timezone
 
 
 CASE_NAMES = tuple(f"P{i}" for i in range(1, 9))
+PREVIOUS_VARIANT = {"prefill-bounded": "prefill-packed", "decode-compact16": "decode-vector"}
 CSV_FIELDS = (
     "case", "batch", "rows", "keys", "ratio", "top", "provider", "strategy", "status",
     "bad_cpu_rows", "raw_index_diff", "sorted_index_diff", "mean_us", "median_us",
-    "stdev_us", "speedup_vs_native", "speedup_vs_parent", "score_mean_us", "topk_mean_us", "error",
+    "stdev_us", "speedup_vs_native", "speedup_vs_parent", "speedup_vs_previous",
+    "score_mean_us", "topk_mean_us",
+    "native_li_cores", "native_ld_aiv", "error",
 )
 
 
@@ -84,6 +87,8 @@ def save(report, destination):
                     **case, **record, "provider": name, **record.get("timing", {}),
                     "score_mean_us": record.get("stages", {}).get("score", {}).get("mean_us"),
                     "topk_mean_us": record.get("stages", {}).get("topk", {}).get("mean_us"),
+                    "native_li_cores": record.get("schedule", {}).get("li_cores"),
+                    "native_ld_aiv": record.get("schedule", {}).get("ld_aiv"),
                 })
     csv_tmp.replace(destination / "summary.csv")
 
@@ -123,8 +128,8 @@ def tile_variants(case, parent_only):
     if parent_only or case not in (2, 3, 6, 7, 8):
         return ("parent",)
     if case in (2, 3):
-        return ("parent", "prefill-pipeline", "prefill-packed")
-    return ("parent", "packed-decode", "decode-vector")
+        return ("parent", "prefill-pipeline", "prefill-packed", "prefill-bounded")
+    return ("parent", "packed-decode", "decode-vector", "decode-compact16")
 
 
 def record_error(record, stage, error):
@@ -156,6 +161,11 @@ def run_case(torch, fixture, builder, native, case, args, report_case):
                 launches["native"] = native_call
             except Exception as error:
                 record_error(record, "setup", error)
+            else:
+                try:
+                    record["schedule"] = native_call.schedule_summary()
+                except Exception as error:
+                    record["schedule"] = {"status": "unavailable", "error": str(error)}
         if builder is not None:
             for name in tile_variants(case, args.parent_only):
                 record = providers[name] = {}
@@ -200,12 +210,15 @@ def run_case(torch, fixture, builder, native, case, args, report_case):
         for name, launch in comparable.items():
             record = providers[name]
             if record["status"] == "passed" and name != "native":
-                for reference in ("native", "parent"):
+                references = {"native": "native", "parent": "parent"}
+                if name in PREVIOUS_VARIANT:
+                    references["previous"] = PREVIOUS_VARIANT[name]
+                for label, reference in references.items():
                     base = providers.get(reference, {})
                     if name != reference and base.get("status") == "passed":
                         mean = record["timing"]["mean_us"]
                         if mean > 0:
-                            record[f"speedup_vs_{reference}"] = base["timing"]["mean_us"] / mean
+                            record[f"speedup_vs_{label}"] = base["timing"]["mean_us"] / mean
             if name != "native" and launch.select is not None and not args.no_stage_timing:
                 try:
                     launch()
