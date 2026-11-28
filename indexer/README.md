@@ -34,6 +34,8 @@ PYTHON=/path/to/venv/bin/python RUN_DIR=./indexer/measurements/950pr-run01 \
 - `prefill-vector` 对 P2/P3 保持 `prefill-bounded` 的分块，让相邻的两个 key 向量复用 head 权重广播。
 - `prefill-wide` 将上述 prefill 打分改为 4 个 query × 256 个 key 的块，对比项为 `prefill-vector`。
 - `decode-wide` 对 P6–P8 把打分块由 512 key 加宽至 1024，复用 `decode-compact16` 的 Top-K。
+- `prefill-simd-select` 沿用 P2 的 `prefill-wide` 和 P3 的 `prefill-vector` 打分分块，在同一段 SIMD 内完成阈值查找和 128 路索引压缩。
+- `decode-simd-select` 复用 `decode-wide` 打分，仅替换 Top-K kernel 的阈值查找，和索引压缩合放在同一段 SIMD 内。
 - `native` 由 `native_acl.py` 调用设备上安装的 `aclnnQuantLightningIndexerV2` 和 Metadata API。绑定使用 `libopapi_transformer.so` 与 `libnnopbase.so`。若 op API 库位于自定义位置，可设置 `INDEXER_ACL_LIB=/path/to/libopapi_transformer.so`。也可用 `--backend native` 单独跑原生或 `--backend tilelang` 单独跑 TileLang。
 
 计时前执行逐槽原生索引对比和独立 CPU 检查，覆盖因果范围、去重、BF16 Top-K 阈值等。编译、输入构造、原生 metadata、精度检查均在计时范围外。索引逐槽不一致但 CPU 检查通过时，保留诊断时间，比较结果标为 `native_index_mismatch`。库或符号缺失、设备启动失败、精度差异会记录到输出，退出码为非零。完整比较需要设备安装与本绑定 ABI 兼容的原生 V2 实现，报告会记录加载的库路径。
@@ -63,3 +65,4 @@ PYTHON=/path/to/venv/bin/python RUN_DIR=./indexer/measurements/950pr-run01 \
 [950PR 回传分析与本轮优化](reports/2026-11-28-950pr-r2.md)
 [原生 Prefill/Decode 路径与第三轮优化](reports/2026-11-28-950pr-r3.md)
 [950PR 回传与第四轮分块优化](reports/2026-11-28-950pr-r4.md)
+[950PR 回传与第五轮 SIMD Top-K](reports/2026-11-28-950pr-r5.md)

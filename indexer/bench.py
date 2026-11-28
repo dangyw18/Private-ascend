@@ -20,6 +20,7 @@ PREVIOUS_VARIANT = {
     "prefill-wide": "prefill-vector",
     "decode-compact16": "decode-vector",
     "decode-wide": "decode-compact16",
+    "decode-simd-select": "decode-wide",
 }
 CSV_FIELDS = (
     "case", "batch", "rows", "keys", "ratio", "top", "provider", "strategy", "status",
@@ -134,8 +135,11 @@ def tile_variants(case, parent_only):
     if parent_only or case not in (2, 3, 6, 7, 8):
         return ("parent",)
     if case in (2, 3):
-        return ("parent", "prefill-pipeline", "prefill-packed", "prefill-bounded", "prefill-vector", "prefill-wide")
-    return ("parent", "packed-decode", "decode-vector", "decode-compact16", "decode-wide")
+        return (
+            "parent", "prefill-pipeline", "prefill-packed", "prefill-bounded", "prefill-vector",
+            "prefill-wide", "prefill-simd-select",
+        )
+    return ("parent", "packed-decode", "decode-vector", "decode-compact16", "decode-wide", "decode-simd-select")
 
 
 def record_error(record, stage, error):
@@ -219,6 +223,8 @@ def run_case(torch, fixture, builder, native, case, args, report_case):
                 references = {"native": "native", "parent": "parent"}
                 if name in PREVIOUS_VARIANT:
                     references["previous"] = PREVIOUS_VARIANT[name]
+                if name == "prefill-simd-select":
+                    references["previous"] = "prefill-wide" if case == 2 else "prefill-vector"
                 for label, reference in references.items():
                     base = providers.get(reference, {})
                     if name != reference and base.get("status") == "passed":

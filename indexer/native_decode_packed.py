@@ -2,7 +2,7 @@
 
 import tilelang.ascend.language as T
 
-from native_score_keys import compact_ordered_row16
+from native_score_keys import compact_ordered_indices16, select_ordered_row_simd
 
 
 def decode_score(batch, keys, tile=256):
@@ -64,12 +64,26 @@ def decode_score(batch, keys, tile=256):
     return main
 
 
-def decode_pick(batch, keys, top, compact16=False):
+def decode_pick(batch, keys, top, compact16=False, simd_select=False):
     """Select from full rows. The supported length fits a uint16 histogram."""
     if keys % 256 or not 0 < top <= keys < 65536:
         raise ValueError("decode_pick requires an aligned row and a uint16 histogram")
-    if compact16 and (keys > 32768 or top % 64):
+    if (compact16 or simd_select) and (keys > 32768 or top % 64):
         raise ValueError("16-bit compaction requires at most 32768 keys and aligned output")
+
+    if simd_select:
+        @T.prim_func
+        def select_simd(
+            Packed: T.Tensor((batch, keys), "uint16"),
+            Output: T.Tensor((batch, top), "int32"),
+        ):
+            with T.Kernel(batch) as row:
+                packed = T.alloc_shared((1, keys), "uint16")
+                packed_bytes = T.view(packed, shape=(1, keys * 2), dtype="uint8")
+                T.copy(Packed[row, 0], packed[0, :])
+                select_ordered_row_simd(packed, packed_bytes, 0, Output, row, keys, top)
+
+        return select_simd
 
     @T.prim_func
     def main(
@@ -77,14 +91,14 @@ def decode_pick(batch, keys, top, compact16=False):
         Output: T.Tensor((batch, top), "int32"),
     ):
         with T.Kernel(batch) as row:
-            packed = T.alloc_shared((keys,), "uint16")
+            packed = T.alloc_shared((1, keys), "uint16")
             packed_bytes = T.view(packed, shape=(keys * 2,), dtype="uint8")
             histogram = T.alloc_shared((256,), "uint16")
             prefix = T.alloc_shared((1,), "uint32")
             left = T.alloc_shared((1,), "int32")
             bucket = T.alloc_shared((1,), "int32")
             result = T.alloc_shared((top,), "int32")
-            T.copy(Packed[row, 0], packed)
+            T.copy(Packed[row, 0], packed[0, :])
             with T.SimtVF(threads=1):
                 prefix[0] = T.uint32(0)
                 left[0] = top
@@ -123,7 +137,11 @@ def decode_pick(batch, keys, top, compact16=False):
 
             if compact16:
                 result16 = T.alloc_shared((top,), "uint16")
-                compact_ordered_row16(packed, result16, result, prefix, left, keys, top)
+                with T.SimdVF():
+                    mask = T.simd.pset(16)
+                    threshold = T.simd.vdup(T.Cast("uint16", prefix[0]), "uint16", mask)
+                    equal_start = T.simd.vdup(T.Cast("uint16", top - left[0]), "uint16", mask)
+                    compact_ordered_indices16(packed, 0, result16, result, threshold, equal_start, keys, top)
             else:
                 # Keep the parent's position order within both threshold classes.
                 with T.SimdVF():
@@ -134,7 +152,7 @@ def decode_pick(batch, keys, top, compact16=False):
                     equal_pos = T.simd.vdup(top - left[0], "int32", mask)
                     threshold = T.simd.vld(prefix[0], "BRC_B32")
                     for chunk in T.serial(keys // 64):
-                        keys32 = T.reinterpret(T.simd.vld(packed[chunk * 64], "UNPK_B16"), "uint32x64")
+                        keys32 = T.reinterpret(T.simd.vld(packed[0, chunk * 64], "UNPK_B16"), "uint32x64")
                         ids = T.simd.vci(chunk * 64, "int32")
                         greater = T.simd.vcmp(keys32, threshold, mask, "gt")
                         equal = T.simd.vcmp(keys32, threshold, mask, "eq")

@@ -37,18 +37,21 @@ class DenseNativeIndexer:
         shape = (batch, rows, keys, ratio)
         if variant in (
             "prefill-pipeline", "prefill-packed", "prefill-bounded", "prefill-vector", "prefill-wide",
+            "prefill-simd-select",
         ) and shape in (
             (1, 4096, 2048, 2), (4, 2048, 2048, 1)
         ):
-            wide = variant == "prefill-wide"
+            simd_select = variant == "prefill-simd-select"
+            wide = variant == "prefill-wide" or (simd_select and batch == 1)
             group = 4 if batch == 1 or wide else 8
             tile = 256 if wide else 128
             packed = variant != "prefill-pipeline"
             self.strategy = f"{variant}-g{group}" if packed else f"pipelined-prefill-g{group}"
             score = pipelined_prefill(
                 *shape, top, group=group, tile=tile, pack_scores=packed,
-                bound_topk=variant in ("prefill-bounded", "prefill-vector", "prefill-wide"),
-                vector_columns=variant in ("prefill-vector", "prefill-wide"),
+                bound_topk=simd_select or variant in ("prefill-bounded", "prefill-vector", "prefill-wide"),
+                vector_columns=simd_select or variant in ("prefill-vector", "prefill-wide"),
+                simd_select=simd_select,
             )
         elif shape in ((1, 512, 256, 2), (4, 2048, 2048, 1)):
             self.strategy = "fused-prefill-g8"
@@ -60,16 +63,19 @@ class DenseNativeIndexer:
             self.strategy = "fused-short-decode"
             score = fused_decode(*shape, top)
         elif shape in ((1, 1, 32768, 1), (1, 1, 32768, 2)):
-            if variant in ("packed-decode", "decode-vector", "decode-compact16", "decode-wide"):
+            if variant in (
+                "packed-decode", "decode-vector", "decode-compact16", "decode-wide", "decode-simd-select",
+            ):
                 self.strategy = "packed-key-decode" if variant == "packed-decode" else variant
                 self.workspace_types = (torch.uint16,)
                 score = (
                     packed_score(batch, keys)
                     if variant == "packed-decode"
-                    else vector_score(batch, keys, tile=1024 if variant == "decode-wide" else 512)
+                    else vector_score(batch, keys, tile=1024 if variant in ("decode-wide", "decode-simd-select") else 512)
                 )
                 pick = packed_pick(
-                    batch, keys, top, compact16=variant in ("decode-compact16", "decode-wide")
+                    batch, keys, top, compact16=variant in ("decode-compact16", "decode-wide"),
+                    simd_select=variant == "decode-simd-select",
                 )
             else:
                 self.strategy = "sharded-decode"

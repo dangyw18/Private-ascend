@@ -1,11 +1,11 @@
 """Pipelined prefill candidate for dense native V2."""
 import tilelang.ascend.language as T
 
-from native_score_keys import select_ordered_row, store_ordered_keys
+from native_score_keys import select_ordered_row, select_ordered_row_simd, store_ordered_keys
 
 def prefill_score(
     batch, rows, keys, ratio, top, group=4, tile=128, stages=2,
-    pack_scores=False, bound_topk=False, vector_columns=False,
+    pack_scores=False, bound_topk=False, vector_columns=False, simd_select=False,
 ):
     half=group//2
     lanes=128
@@ -14,6 +14,8 @@ def prefill_score(
         raise ValueError("Bounded Top-K requires packed keys and 128- or 256-wide tiles")
     if vector_columns and not bound_topk:
         raise ValueError("Vector-column accumulation uses bounded packed Top-K")
+    if simd_select and (not bound_topk or keys > 32768 or top % 64):
+        raise ValueError("SIMD Top-K requires bounded keys and 16-bit compaction")
     @T.macro
     def ordered(x):
         bits=T.reinterpret(x,"uint32")
@@ -121,7 +123,9 @@ def prefill_score(
                         for i in T.Parallel(top):
                             O[output_row,i]=T.if_then_else(i<valid,i,-1)
                 elif pack_scores:
-                    if bound_topk:
+                    if simd_select:
+                        select_ordered_row_simd(y, packed_bytes, g, O, output_row, valid, top)
+                    elif bound_topk:
                         select_ordered_row(y, packed_bytes, g, O, output_row, valid, top)
                     else:
                         select_ordered_row(y, packed_bytes, g, O, output_row, keys, top)
