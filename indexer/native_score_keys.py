@@ -1,0 +1,94 @@
+"""SIMD BF16 rounding and order-preserving key packing."""
+
+import tilelang.ascend.language as T
+
+
+@T.macro
+def store_ordered_keys(score, destination, row, col, active):
+    mask32 = T.simd.pset(32)
+    mask16 = T.simd.pset(16)
+    rounded = T.simd.vcvt(score, "bfloat16", sat=False)
+    words = T.reinterpret(rounded, "uint16x128")
+    negative = T.simd.vcmps(T.reinterpret(words, "int16x128"), T.int16(0), mask16, "lt")
+    xor_mask = T.simd.vsel(
+        T.simd.vdup(T.uint16(65535), "uint16", mask16),
+        T.simd.vdup(T.uint16(32768), "uint16", mask16),
+        negative,
+    )
+    ordered = T.simd.vxor(words, xor_mask, mask16)
+    # PART_EVEN puts one key into each low halfword. Apply the positional
+    # mask in 32-bit lanes and pack the low halfwords contiguously.
+    masked = T.simd.vsel(
+        T.reinterpret(ordered, "uint32x64"),
+        T.simd.vdup(T.uint32(0), "uint32", mask32),
+        active,
+    )
+    T.simd.vsts(destination[row, col], T.reinterpret(masked, "uint16x128"), mask32, "PK_B32")
+
+
+@T.macro
+def select_ordered_row(packed, packed_bytes, input_row, output, output_row, keys, top):
+    histogram = T.alloc_shared((256,), "uint16")
+    prefix = T.alloc_shared((1,), "uint32")
+    left = T.alloc_shared((1,), "int32")
+    bucket = T.alloc_shared((1,), "int32")
+    result = T.alloc_shared((top,), "int32")
+    with T.SimtVF(threads=1):
+        prefix[0] = T.uint32(0)
+        left[0] = top
+
+    for digit in T.serial(2):
+        with T.SimdVF():
+            m8 = T.simd.pset(8)
+            m16 = T.simd.pset(16)
+            first = T.simd.alloc_var("uint16")
+            second = T.simd.alloc_var("uint16")
+            first = T.simd.vdup(T.uint16(0), "uint16", m16)
+            second = T.simd.vdup(T.uint16(0), "uint16", m16)
+            zero = T.simd.vdup(T.uint8(0), "uint8", m8)
+            for chunk in T.serial(keys // 256):
+                low, high = T.simd.vld2(packed_bytes[input_row, chunk * 512], "DINTLV_B8")
+                if digit == 0:
+                    T.simd.chistv2(first, high, m8, bin=0)
+                    T.simd.chistv2(second, high, m8, bin=1)
+                else:
+                    selected = T.simd.vcmps(high, T.Cast("uint8", prefix[0] >> 8), m8, "eq")
+                    data = T.simd.vsel(low, zero, selected)
+                    T.simd.chistv2(first, data, m8, bin=0)
+                    T.simd.chistv2(second, data, m8, bin=1)
+            T.simd.vsts(histogram[0], first, m16, "NORM_B16")
+            T.simd.vsts(histogram[128], second, m16, "NORM_B16")
+        with T.SimtVF(threads=128):
+            for i in T.Parallel(256):
+                rank = keys - left[0] + 1
+                if T.Cast("int32", histogram[i]) >= rank:
+                    if i == 0 or T.Cast("int32", histogram[T.max(i - 1, 0)]) < rank:
+                        bucket[0] = i
+        with T.SimtVF(threads=1):
+            i = bucket[0]
+            prefix[0] = prefix[0] | (T.Cast("uint32", i) << ((1 - digit) * 8))
+            left[0] = left[0] - (keys - T.Cast("int32", histogram[i]))
+
+    # Keep the parent's position order within both threshold classes.
+    with T.SimdVF():
+        mask = T.simd.pset(32)
+        greater_pos = T.simd.alloc_var("int32")
+        equal_pos = T.simd.alloc_var("int32")
+        greater_pos = T.simd.vdup(0, "int32", mask)
+        equal_pos = T.simd.vdup(top - left[0], "int32", mask)
+        threshold = T.simd.vld(prefix[0], "BRC_B32")
+        for chunk in T.serial(keys // 64):
+            keys32 = T.reinterpret(T.simd.vld(packed[input_row, chunk * 64], "UNPK_B16"), "uint32x64")
+            ids = T.simd.vci(chunk * 64, "int32")
+            greater = T.simd.vcmp(keys32, threshold, mask, "gt")
+            equal = T.simd.vcmp(keys32, threshold, mask, "eq")
+            gp = T.simd.vadd(greater_pos, T.simd.vusqz(greater, "int32"), mask)
+            ep = T.simd.vadd(equal_pos, T.simd.vusqz(equal, "int32"), mask)
+            take = T.simd.pand(equal, T.simd.vcmps(ep, top, mask, "lt"), mask)
+            T.simd.vscatter(ids, result[0], T.reinterpret(gp, "uint32x64"), greater)
+            T.simd.vscatter(ids, result[0], T.reinterpret(ep, "uint32x64"), take)
+            gc = T.simd.vcadd(T.simd.vdup(1, "int32", greater), mask)
+            ec = T.simd.vcadd(T.simd.vdup(1, "int32", equal), mask)
+            greater_pos = T.simd.vadd(greater_pos, T.simd.vdupv(gc, mask), mask)
+            equal_pos = T.simd.vadd(equal_pos, T.simd.vdupv(ec, mask), mask)
+    T.copy(result, output[output_row, 0])

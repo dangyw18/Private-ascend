@@ -1,9 +1,12 @@
 """Pipelined prefill candidate for dense native V2."""
 import tilelang.ascend.language as T
 
-def prefill_score(batch,rows,keys,ratio,top,group=4,tile=128,stages=2):
+from native_score_keys import select_ordered_row, store_ordered_keys
+
+def prefill_score(batch,rows,keys,ratio,top,group=4,tile=128,stages=2,pack_scores=False):
     half=group//2
     lanes=128
+    score_dtype = "uint16" if pack_scores else "float32"
     @T.macro
     def ordered(x):
         bits=T.reinterpret(x,"uint32")
@@ -16,7 +19,9 @@ def prefill_score(batch,rows,keys,ratio,top,group=4,tile=128,stages=2):
              W:T.Tensor((batch*rows,32),"float32"),O:T.Tensor((batch*rows,top),"int32")):
         with T.MixedKernel(batch*(rows//group)) as (bx,sid):
             row=bx*group
-            y=T.alloc_shared((half,keys),"float32")
+            y=T.alloc_shared((half,keys),score_dtype)
+            if pack_scores:
+                packed_bytes = T.view(y, shape=(half, keys * 2), dtype="uint8")
             # Keep the Q tile and per-head weights invariant across K steps.
             a=T.alloc_l1((group*32,128),"float8_e4m3fn")
             # A full 64-lane vector load can span past the last 32-head row.
@@ -33,6 +38,15 @@ def prefill_score(batch,rows,keys,ratio,top,group=4,tile=128,stages=2):
                 for g in T.serial(half):
                     scaled=T.simd.vmul(T.simd.vld(qs[g,0],"NORM"),T.simd.vld(w[g,0],"NORM"),m)
                     T.simd.vsts(head_weight[g,0],scaled,m,"NORM_B32")
+            if pack_scores:
+                # Empty tiles are skipped by the Cube. Supply rank-low sentinel
+                # keys for every skipped position before any tile can write y.
+                with T.SimdVF():
+                    lanes16 = T.simd.pset(16)
+                    zero = T.simd.vdup(T.uint16(0), "uint16", lanes16)
+                    for g in T.serial(half):
+                        for chunk in T.serial(keys // 128):
+                            T.simd.vsts(y[g, chunk * 128], zero, lanes16, "NORM_B16")
             # Each step writes distinct columns of y. Scratch may be multi-buffered.
             for part in T.Pipelined(steps,num_stages=stages,annotations={"enable_offset":True}):
                 col=part*tile
@@ -56,7 +70,13 @@ def prefill_score(batch,rows,keys,ratio,top,group=4,tile=128,stages=2):
                                 dot=T.simd.vmaxs(T.simd.vld(z[g*32+h,j*64],"NORM"),T.float32(0),m)
                                 acc=T.simd.vadd(acc,T.simd.vmul(dot,wh,m),m)
                             out=T.simd.vmul(acc,T.simd.vld(ks[j*64],"NORM"),m)
-                            T.simd.vsts(y[g,col+j*64],out,m,"NORM_B32")
+                            if pack_scores:
+                                limit = (row % rows + sid * half + g + 1) // ratio
+                                positions = T.simd.vci(col + j * 64, "int32")
+                                visible = T.simd.vcmps(positions, limit, m, "lt")
+                                store_ordered_keys(out, y, g, col + j * 64, visible)
+                            else:
+                                T.simd.vsts(y[g,col+j*64],out,m,"NORM_B32")
             for g in T.serial(half):
                 output_row=row+sid*half+g
                 valid=(output_row%rows+1)//ratio
@@ -64,6 +84,8 @@ def prefill_score(batch,rows,keys,ratio,top,group=4,tile=128,stages=2):
                     with T.SimtVF(threads=128):
                         for i in T.Parallel(top):
                             O[output_row,i]=T.if_then_else(i<valid,i,-1)
+                elif pack_scores:
+                    select_ordered_row(y, packed_bytes, g, O, output_row, keys, top)
                 else:
                     prefix=T.alloc_shared((1,),"uint32")
                     left=T.alloc_shared((1,),"int32")

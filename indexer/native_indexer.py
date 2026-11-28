@@ -6,6 +6,7 @@ import tilelang
 import torch
 
 from native_decode_packed import decode_pick as packed_pick, decode_score as packed_score
+from native_decode_vector import decode_score as vector_score
 from native_fused import prefill_score as fused_prefill
 from native_fused_tuned import prefill_score as narrow_prefill
 from native_key_pick import native_pick
@@ -34,12 +35,13 @@ class DenseNativeIndexer:
         self.pick = None
         self.workspace_types = ()
         shape = (batch, rows, keys, ratio)
-        if variant == "prefill-pipeline" and shape in (
+        if variant in ("prefill-pipeline", "prefill-packed") and shape in (
             (1, 4096, 2048, 2), (4, 2048, 2048, 1)
         ):
             group = 4 if batch == 1 else 8
-            self.strategy = f"pipelined-prefill-g{group}"
-            score = pipelined_prefill(*shape, top, group=group)
+            packed = variant == "prefill-packed"
+            self.strategy = f"prefill-packed-g{group}" if packed else f"pipelined-prefill-g{group}"
+            score = pipelined_prefill(*shape, top, group=group, pack_scores=packed)
         elif shape in ((1, 512, 256, 2), (4, 2048, 2048, 1)):
             self.strategy = "fused-prefill-g8"
             score = fused_prefill(*shape, top)
@@ -50,10 +52,11 @@ class DenseNativeIndexer:
             self.strategy = "fused-short-decode"
             score = fused_decode(*shape, top)
         elif shape in ((1, 1, 32768, 1), (1, 1, 32768, 2)):
-            if variant == "packed-decode":
-                self.strategy = "packed-key-decode"
+            if variant in ("packed-decode", "decode-vector"):
+                self.strategy = "decode-vector" if variant == "decode-vector" else "packed-key-decode"
                 self.workspace_types = (torch.uint16,)
-                score = packed_score(batch, keys)
+                score_builder = vector_score if variant == "decode-vector" else packed_score
+                score = score_builder(batch, keys)
                 pick = packed_pick(batch, keys, top)
             else:
                 self.strategy = "sharded-decode"

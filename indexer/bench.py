@@ -122,7 +122,9 @@ def measure(torch, providers, args):
 def tile_variants(case, parent_only):
     if parent_only or case not in (2, 3, 6, 7, 8):
         return ("parent",)
-    return ("parent", "prefill-pipeline" if case in (2, 3) else "packed-decode")
+    if case in (2, 3):
+        return ("parent", "prefill-pipeline", "prefill-packed")
+    return ("parent", "packed-decode", "decode-vector")
 
 
 def record_error(record, stage, error):
