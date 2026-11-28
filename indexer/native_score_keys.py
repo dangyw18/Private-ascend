@@ -128,11 +128,9 @@ def compact_ordered_indices16(packed, row, result16, result, threshold, equal_st
 
 
 @T.macro
-def select_ordered_row_simd(packed, packed_bytes, input_row, output, output_row, visible, top):
+def compact_topk_simd(packed, packed_bytes, input_row, result16, result, visible, top):
     """Two radix digits and stable compaction in one SIMD region."""
     histogram_length = T.ceildiv(visible, 256) * 256
-    result16 = T.alloc_shared((top,), "uint16")
-    result = T.alloc_shared((top,), "int32")
     with T.SimdVF():
         m8 = T.simd.pset(8)
         mask = T.simd.pset(16)
@@ -179,4 +177,11 @@ def select_ordered_row_simd(packed, packed_bytes, input_row, output, output_row,
         compact_ordered_indices16(
             packed, input_row, result16, result, prefix, equal_start, visible, top,
         )
+
+
+@T.macro
+def select_ordered_row_simd(packed, packed_bytes, input_row, output, output_row, visible, top):
+    result16 = T.alloc_shared((top,), "uint16")
+    result = T.alloc_shared((top,), "int32")
+    compact_topk_simd(packed, packed_bytes, input_row, result16, result, visible, top)
     T.copy(result, output[output_row, 0])

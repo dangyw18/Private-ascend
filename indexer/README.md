@@ -39,6 +39,7 @@ PYTHON=/path/to/venv/bin/python RUN_DIR=./indexer/measurements/950pr-run01 \
 - `prefill-fma` 沿用 `prefill-simd-select` 的分块，打分时每个 AIV 交错处理两条 query，用 FP32 FMA 累加并复用 K scale 向量。
 - `prefill-fma-retile` 沿用双 query FMA，P2 改为 8×128，P3 改为 4×128，用于隔离分块的影响。
 - `prefill-core-loop36` 是 P2 的 950DT 调度候选。采用 36 个 mixed block，每个 block 循环处理原先的 query 分组。用 `--cases P2 --variants prefill-fma-retile prefill-core-loop36` 对照。
+- P2 的 `prefill-pipe-store` 和 `prefill-pipe-mad` 分别验证 Vector 写回、Cube 装载的双槽流水。`prefill-pipe-both` 同时启用两项。对照为 `prefill-core-loop36`。
 - `decode-simd-select` 复用 `decode-wide` 打分，仅替换 Top-K kernel 的阈值查找，和索引压缩合放在同一段 SIMD 内。
 - `native` 由 `native_acl.py` 调用设备上安装的 `aclnnQuantLightningIndexerV2` 和 Metadata API。绑定使用 `libopapi_transformer.so` 与 `libnnopbase.so`。若 op API 库位于自定义位置，可设置 `INDEXER_ACL_LIB=/path/to/libopapi_transformer.so`。也可用 `--backend native` 单独跑原生或 `--backend tilelang` 单独跑 TileLang。
 
@@ -72,3 +73,4 @@ PYTHON=/path/to/venv/bin/python RUN_DIR=./indexer/measurements/950pr-run01 \
 [950PR 回传与第五轮 SIMD Top-K](reports/2026-11-28-950pr-r5.md)
 [950PR 回传与第六轮 prefill 打分优化](reports/2026-11-28-950pr-r6.md)
 [950DT 36 核调度与八例复测](reports/2026-11-28-950dt-r7.md)
+[950DT Prefill 搬运与计算重叠](reports/2026-11-28-950dt-r8.md)

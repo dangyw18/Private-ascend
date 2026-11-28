@@ -1,0 +1,57 @@
+{
+  "method": "Per sampled core/subcore, union intervals by engine then intersect transfer and compute. Sum over sampled lanes before dividing by sampled transfer time. This is a trace ratio, not device-wide utilization.",
+  "profiles": [
+    {
+      "variant": "prefill-core-loop36",
+      "capture": "OPPROF_20261128095732_NODSJMLKUUNLTBOK",
+      "task_duration_us": 84.709,
+      "clock_mhz": 1650,
+      "cube_blocks": 36,
+      "vector_subblocks": 72,
+      "sha256": {
+        "OpBasicInfo.csv": "28ae703a05a069fba430ece05ffde0a438f33ccee22901c1b0df31283a3b8547",
+        "trace.json": "b590397959beefdc98ef323abaa8050f596c048984502d87cb3a931cb4a59114",
+        "visualize_data.bin": "2e559a01a64118422dda33bdd57610a57579e45ac8b7c45e488c8eebf4aafe55",
+        "PipeUtilization.csv": "1287ec5fdf8dd1a01896ba764b704ce43aa1e31f3901a5bd69485c93696689e8"
+      },
+      "MTE1_CUBE": {
+        "sampled_lanes": 6,
+        "transfer_us": 90.74787460267544,
+        "intersection_us": 12.790923476219177,
+        "transfer_overlap_pct": 14.09501162668781
+      },
+      "MTE3_VECTOR": {
+        "sampled_lanes": 12,
+        "transfer_us": 73.41818214952946,
+        "intersection_us": 16.607878878712654,
+        "transfer_overlap_pct": 22.62093447763075
+      }
+    },
+    {
+      "variant": "prefill-pipe-both",
+      "capture": "OPPROF_20261128112851_NBMRDXOIZXTSCXOW",
+      "task_duration_us": 78.253998,
+      "clock_mhz": 1650,
+      "cube_blocks": 36,
+      "vector_subblocks": 72,
+      "sha256": {
+        "OpBasicInfo.csv": "3284c548c4b13526bbdc0f80d61a06e167633404a54b13e25daddbbf8daa93a2",
+        "trace.json": "42afeb57cdae18164af98c956806394611301ebac597028f2af0d7275254ede1",
+        "visualize_data.bin": "97b8e1438c1f566438e0bb15b487fe7d7130ccd77244341830d2f202e2824f94",
+        "PipeUtilization.csv": "9f2dcf08c55add59f68dc69b4093e4f0a49ccea64c0a838e751943f881f17189"
+      },
+      "MTE1_CUBE": {
+        "sampled_lanes": 6,
+        "transfer_us": 43.2309094555676,
+        "intersection_us": 17.1351775303483,
+        "transfer_overlap_pct": 39.636403087840904
+      },
+      "MTE3_VECTOR": {
+        "sampled_lanes": 12,
+        "transfer_us": 73.41818208992481,
+        "intersection_us": 71.67151542752981,
+        "transfer_overlap_pct": 97.62093447062523
+      }
+    }
+  ]
+}

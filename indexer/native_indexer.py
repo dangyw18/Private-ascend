@@ -35,13 +35,15 @@ class DenseNativeIndexer:
         self.pick = None
         self.workspace_types = ()
         shape = (batch, rows, keys, ratio)
-        core_loop = variant == "prefill-core-loop36"
+        pipeline_output = variant in ("prefill-pipe-store", "prefill-pipe-both")
+        pipeline_mad = variant in ("prefill-pipe-mad", "prefill-pipe-both")
+        core_loop = variant == "prefill-core-loop36" or pipeline_output or pipeline_mad
         if core_loop and shape != (1, 4096, 2048, 2):
             raise ValueError("prefill-core-loop36 requires the P2 fixture")
-        if variant in (
+        if (core_loop or variant in (
             "prefill-pipeline", "prefill-packed", "prefill-bounded", "prefill-vector", "prefill-wide",
             "prefill-simd-select", "prefill-fma", "prefill-fma-retile", "prefill-core-loop36",
-        ) and shape in (
+        )) and shape in (
             (1, 4096, 2048, 2), (4, 2048, 2048, 1)
         ):
             retiled = core_loop or variant == "prefill-fma-retile"
@@ -61,6 +63,8 @@ class DenseNativeIndexer:
                 simd_select=simd_select,
                 paired_fma=paired_fma,
                 core_count=36 if core_loop else None,
+                pipeline_output=pipeline_output,
+                pipeline_mad=pipeline_mad,
             )
         elif shape in ((1, 512, 256, 2), (4, 2048, 2048, 1)):
             self.strategy = "fused-prefill-g8"
