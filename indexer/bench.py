@@ -14,7 +14,13 @@ from datetime import datetime, timezone
 
 
 CASE_NAMES = tuple(f"P{i}" for i in range(1, 9))
-PREVIOUS_VARIANT = {"prefill-bounded": "prefill-packed", "decode-compact16": "decode-vector"}
+PREVIOUS_VARIANT = {
+    "prefill-bounded": "prefill-packed",
+    "prefill-vector": "prefill-bounded",
+    "prefill-wide": "prefill-vector",
+    "decode-compact16": "decode-vector",
+    "decode-wide": "decode-compact16",
+}
 CSV_FIELDS = (
     "case", "batch", "rows", "keys", "ratio", "top", "provider", "strategy", "status",
     "bad_cpu_rows", "raw_index_diff", "sorted_index_diff", "mean_us", "median_us",
@@ -128,8 +134,8 @@ def tile_variants(case, parent_only):
     if parent_only or case not in (2, 3, 6, 7, 8):
         return ("parent",)
     if case in (2, 3):
-        return ("parent", "prefill-pipeline", "prefill-packed", "prefill-bounded")
-    return ("parent", "packed-decode", "decode-vector", "decode-compact16")
+        return ("parent", "prefill-pipeline", "prefill-packed", "prefill-bounded", "prefill-vector", "prefill-wide")
+    return ("parent", "packed-decode", "decode-vector", "decode-compact16", "decode-wide")
 
 
 def record_error(record, stage, error):

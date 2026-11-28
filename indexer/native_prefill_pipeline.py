@@ -3,12 +3,17 @@ import tilelang.ascend.language as T
 
 from native_score_keys import select_ordered_row, store_ordered_keys
 
-def prefill_score(batch,rows,keys,ratio,top,group=4,tile=128,stages=2,pack_scores=False,bound_topk=False):
+def prefill_score(
+    batch, rows, keys, ratio, top, group=4, tile=128, stages=2,
+    pack_scores=False, bound_topk=False, vector_columns=False,
+):
     half=group//2
     lanes=128
     score_dtype = "uint16" if pack_scores else "float32"
-    if bound_topk and (not pack_scores or tile != 128 or keys % 256):
-        raise ValueError("Bounded Top-K requires packed keys and 128-wide tiles")
+    if bound_topk and (not pack_scores or tile not in (128, 256) or keys % 256):
+        raise ValueError("Bounded Top-K requires packed keys and 128- or 256-wide tiles")
+    if vector_columns and not bound_topk:
+        raise ValueError("Vector-column accumulation uses bounded packed Top-K")
     @T.macro
     def ordered(x):
         bits=T.reinterpret(x,"uint32")
@@ -49,7 +54,7 @@ def prefill_score(batch,rows,keys,ratio,top,group=4,tile=128,stages=2,pack_score
                     for g in T.serial(half):
                         for chunk in T.serial(keys // 128):
                             T.simd.vsts(y[g, chunk * 128], zero, lanes16, "NORM_B16")
-            if bound_topk:
+            if bound_topk and tile == 128:
                 # Each computed tile initializes all 128 positions. An odd
                 # number of tiles leaves half of the final histogram vector.
                 if steps % 2 != 0:
@@ -72,22 +77,42 @@ def prefill_score(batch,rows,keys,ratio,top,group=4,tile=128,stages=2,pack_score
                 T.copy(KS[kb],ks)
                 with T.SimdVF():
                     m=T.simd.pset(32)
-                    for g in T.serial(half):
-                        for j in T.serial(tile//64):
-                            acc=T.simd.alloc_var("float32")
-                            acc=T.simd.vdup(T.float32(0),"float32",m)
+                    if vector_columns:
+                        accum = T.simd.alloc_local((tile // 64,), "float32")
+                        for g in T.serial(half):
+                            for j in T.Unroll(tile // 64, explicit=True):
+                                accum[j] = T.simd.vdup(T.float32(0), "float32", m)
                             for h in T.serial(32):
-                                wh=T.simd.vld(head_weight[g,h],"BRC_B32")
-                                dot=T.simd.vmaxs(T.simd.vld(z[g*32+h,j*64],"NORM"),T.float32(0),m)
-                                acc=T.simd.vadd(acc,T.simd.vmul(dot,wh,m),m)
-                            out=T.simd.vmul(acc,T.simd.vld(ks[j*64],"NORM"),m)
-                            if pack_scores:
-                                limit = (row % rows + sid * half + g + 1) // ratio
+                                weight = T.simd.vld(head_weight[g, h], "BRC_B32")
+                                for j in T.Unroll(tile // 64, explicit=True):
+                                    dot = T.simd.vld(z[g * 32 + h, j * 64], "NORM")
+                                    relu = T.simd.vmaxs(dot, T.float32(0), m)
+                                    weighted = T.simd.vmul(relu, weight, m)
+                                    accum[j] = T.simd.vadd(accum[j], weighted, m)
+                            limit = (row % rows + sid * half + g + 1) // ratio
+                            for j in T.Unroll(tile // 64, explicit=True):
+                                scale = T.simd.vld(ks[j * 64], "NORM")
+                                out = T.simd.vmul(accum[j], scale, m)
                                 positions = T.simd.vci(col + j * 64, "int32")
                                 visible = T.simd.vcmps(positions, limit, m, "lt")
                                 store_ordered_keys(out, y, g, col + j * 64, visible)
-                            else:
-                                T.simd.vsts(y[g,col+j*64],out,m,"NORM_B32")
+                    else:
+                        for g in T.serial(half):
+                            for j in T.serial(tile//64):
+                                acc=T.simd.alloc_var("float32")
+                                acc=T.simd.vdup(T.float32(0),"float32",m)
+                                for h in T.serial(32):
+                                    wh=T.simd.vld(head_weight[g,h],"BRC_B32")
+                                    dot=T.simd.vmaxs(T.simd.vld(z[g*32+h,j*64],"NORM"),T.float32(0),m)
+                                    acc=T.simd.vadd(acc,T.simd.vmul(dot,wh,m),m)
+                                out=T.simd.vmul(acc,T.simd.vld(ks[j*64],"NORM"),m)
+                                if pack_scores:
+                                    limit = (row % rows + sid * half + g + 1) // ratio
+                                    positions = T.simd.vci(col + j * 64, "int32")
+                                    visible = T.simd.vcmps(positions, limit, m, "lt")
+                                    store_ordered_keys(out, y, g, col + j * 64, visible)
+                                else:
+                                    T.simd.vsts(y[g,col+j*64],out,m,"NORM_B32")
             for g in T.serial(half):
                 output_row=row+sid*half+g
                 valid=(output_row%rows+1)//ratio
