@@ -1,0 +1,181 @@
+{
+  "device": "Ascend950DT_9592",
+  "case": "P2",
+  "case_shape_b_s_c_ratio": [
+    1,
+    4096,
+    2048,
+    2
+  ],
+  "kernel": "main_kernel",
+  "collection": {
+    "engine": "msprof op",
+    "replay_mode": "kernel",
+    "launch_count": 1,
+    "warm_up": 1,
+    "metrics": [
+      "PipeUtilization",
+      "ArithmeticUtilization",
+      "MemoryUB",
+      "ResourceConflictRatio",
+      "PipeTimeline"
+    ],
+    "timeline_coverage": "Partial. Tool warns that instrumentation may miss subblocks above its capacity."
+  },
+  "denominators": {
+    "cube": "sum of logical Cube-block elapsed time for blocks with nonzero Cube activity",
+    "vector": "sum of elapsed time for all logical AIV subblocks"
+  },
+  "profiles": {
+    "prefill-fma": {
+      "capture": "OPPROF_20261128081112_QBPOVAHJJKSFLAQI",
+      "replay_duration_us": 193.481995,
+      "logical_blocks": 1024,
+      "clock_mhz": 1650,
+      "sha256": {
+        "OpBasicInfo.csv": "d6f98a6ca6a0f69856736e94c1b5b040351d3466e58b03e91c3a33efef962155",
+        "PipeUtilization.csv": "ce2c9168d89d37f8eaa4ef5e7c354a95e1b8943a051932d971c5bd06474a099d",
+        "trace.json": "e743873026829f40372bf2cb9e7936eaa999c45fba6c2213b1dd0572dc97d81b"
+      },
+      "generated_source_sha256": "144e0e8415d1a511ac0c89ef9eb4d2ac83f497466d3fb5d6d522829a29c04e03",
+      "cube": {
+        "logical_blocks": 769,
+        "summed_block_us": 3505.698167,
+        "summed_pipe_us": {
+          "cube": 1311.340478,
+          "fixpipe": 1667.186084,
+          "mte2": 1575.209706,
+          "scalar": 233.516371
+        },
+        "active_pct": {
+          "cube": 37.406,
+          "fixpipe": 47.5565,
+          "mte2": 44.9328,
+          "scalar": 6.6611
+        }
+      },
+      "vector": {
+        "logical_blocks": 2048,
+        "summed_block_us": 8975.681196,
+        "summed_pipe_us": {
+          "vec": 4250.390288,
+          "mte2": 1585.19456,
+          "mte3": 458.099245,
+          "scalar": 891.147869
+        },
+        "active_pct": {
+          "vec": 47.3545,
+          "mte2": 17.661,
+          "mte3": 5.1038,
+          "scalar": 9.9285
+        }
+      },
+      "timeline_complete_event_records": {
+        "CUBE": 700,
+        "VECTOR": 2036,
+        "FIXP": 700,
+        "MTE2": 2055
+      }
+    },
+    "prefill-fma-retile": {
+      "capture": "OPPROF_20261128081447_IIZWIERAHINLBTWB",
+      "replay_duration_us": 160.912994,
+      "logical_blocks": 512,
+      "clock_mhz": 1650,
+      "sha256": {
+        "OpBasicInfo.csv": "98b8f0629c1b8c3cd49d7e47438db4a6da0bfb5cd545edd6cf41545b981fd142",
+        "PipeUtilization.csv": "33edf462a1d23800d1f8c1a93d8d785129805d224399807b6cb07d541ad08d2d",
+        "trace.json": "dbb320ff2ad497e3ad8d70429439eb8c7f4d071bdf5a3417815c095b42f35816"
+      },
+      "generated_source_sha256": "db0278ff358a32189d871953150bf1552c35a2129bc989b673541c2589732081",
+      "cube": {
+        "logical_blocks": 385,
+        "summed_block_us": 2753.010902,
+        "summed_pipe_us": {
+          "cube": 1252.382972,
+          "fixpipe": 1658.19394,
+          "mte2": 1125.930297,
+          "scalar": 169.726061
+        },
+        "active_pct": {
+          "cube": 45.4914,
+          "fixpipe": 60.232,
+          "mte2": 40.8981,
+          "scalar": 6.1651
+        }
+      },
+      "vector": {
+        "logical_blocks": 1024,
+        "summed_block_us": 7386.576973,
+        "summed_pipe_us": {
+          "vec": 4018.274553,
+          "mte2": 1168.429094,
+          "mte3": 455.161769,
+          "scalar": 544.343051
+        },
+        "active_pct": {
+          "vec": 54.3997,
+          "mte2": 15.8183,
+          "mte3": 6.162,
+          "scalar": 7.3694
+        }
+      },
+      "timeline_complete_event_records": {
+        "CUBE": 678,
+        "VECTOR": 1960,
+        "FIXP": 678,
+        "MTE2": 2162
+      }
+    },
+    "prefill-simd-select": {
+      "capture": "OPPROF_20261128080934_YQCVQLDYLXBSCRID",
+      "replay_duration_us": 195.876007,
+      "logical_blocks": 1024,
+      "clock_mhz": 1650,
+      "sha256": {
+        "OpBasicInfo.csv": "9465d7cf25b15cdc10bea266390c3cfbf2da506efe93b03e19adefdcc1ae8e01",
+        "PipeUtilization.csv": "178527dd222ac9d955f9eab364008da9fddc9558374b3e6f8023cecd44c16a60",
+        "trace.json": "b6fac194952bcb1ceefc02f562c344a5d99ba2c2849d24bd7fdffbe0c3e61254"
+      },
+      "generated_source_sha256": "26c5af789510d327f66ae3a1237170eae59b729cd41541578268f9eab699fb97",
+      "cube": {
+        "logical_blocks": 769,
+        "summed_block_us": 3552.530937,
+        "summed_pipe_us": {
+          "cube": 1311.340478,
+          "fixpipe": 1671.018181,
+          "mte2": 1575.530293,
+          "scalar": 235.346064
+        },
+        "active_pct": {
+          "cube": 36.9129,
+          "fixpipe": 47.0374,
+          "mte2": 44.3495,
+          "scalar": 6.6247
+        }
+      },
+      "vector": {
+        "logical_blocks": 2048,
+        "summed_block_us": 9078.436374,
+        "summed_pipe_us": {
+          "vec": 4525.197568,
+          "mte2": 1591.378194,
+          "mte3": 458.008957,
+          "scalar": 778.19275
+        },
+        "active_pct": {
+          "vec": 49.8456,
+          "mte2": 17.5292,
+          "mte3": 5.045,
+          "scalar": 8.5719
+        }
+      },
+      "timeline_complete_event_records": {
+        "CUBE": 700,
+        "VECTOR": 2038,
+        "FIXP": 700,
+        "MTE2": 2043
+      }
+    }
+  }
+}

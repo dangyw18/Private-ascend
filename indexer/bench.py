@@ -18,6 +18,8 @@ PREVIOUS_VARIANT = {
     "prefill-bounded": "prefill-packed",
     "prefill-vector": "prefill-bounded",
     "prefill-wide": "prefill-vector",
+    "prefill-fma": "prefill-simd-select",
+    "prefill-fma-retile": "prefill-fma",
     "decode-compact16": "decode-vector",
     "decode-wide": "decode-compact16",
     "decode-simd-select": "decode-wide",
@@ -40,6 +42,7 @@ def parse_args():
     parser.add_argument("--repeat", type=int, default=10)
     parser.add_argument("--inner", type=int, default=8, help="Launches in each event interval")
     parser.add_argument("--backend", choices=("all", "tilelang", "native"), default="all")
+    parser.add_argument("--variants", nargs="+", help="TileLang providers to run for each selected case")
     parser.add_argument("--parent-only", action="store_true")
     parser.add_argument("--no-stage-timing", action="store_true")
     parser.add_argument("--compile-only", action="store_true")
@@ -48,6 +51,14 @@ def parse_args():
         parser.error("warmup and device must be nonnegative; repeat and inner must be positive")
     if args.compile_only and args.backend == "native":
         parser.error("compile-only applies to TileLang")
+    if args.variants:
+        if args.parent_only or args.backend == "native":
+            parser.error("--variants requires TileLang and cannot be used with --parent-only")
+        for case in args.cases:
+            unsupported = set(args.variants) - set(tile_variants(int(case[1:]), False))
+            if unsupported:
+                parser.error(f"{case} does not support TileLang providers: {', '.join(sorted(unsupported))}")
+        args.variants = tuple(dict.fromkeys(args.variants))
     return args
 
 
@@ -137,7 +148,7 @@ def tile_variants(case, parent_only):
     if case in (2, 3):
         return (
             "parent", "prefill-pipeline", "prefill-packed", "prefill-bounded", "prefill-vector",
-            "prefill-wide", "prefill-simd-select",
+            "prefill-wide", "prefill-simd-select", "prefill-fma", "prefill-fma-retile",
         )
     return ("parent", "packed-decode", "decode-vector", "decode-compact16", "decode-wide", "decode-simd-select")
 
@@ -177,7 +188,7 @@ def run_case(torch, fixture, builder, native, case, args, report_case):
                 except Exception as error:
                     record["schedule"] = {"status": "unavailable", "error": str(error)}
         if builder is not None:
-            for name in tile_variants(case, args.parent_only):
+            for name in args.variants or tile_variants(case, args.parent_only):
                 record = providers[name] = {}
                 try:
                     indexer = builder(*shape, variant=name)

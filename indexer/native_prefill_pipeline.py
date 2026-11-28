@@ -3,9 +3,41 @@ import tilelang.ascend.language as T
 
 from native_score_keys import select_ordered_row, select_ordered_row_simd, store_ordered_keys
 
+
+@T.macro
+def score_query_pairs(dots, head_weight, key_scale, packed, row, col, half, tile, rows, ratio):
+    mask = T.simd.pset(32)
+    vectors = tile // 64
+    accum = T.simd.alloc_local((2, vectors), "float32")
+    scales = T.simd.alloc_local((vectors,), "float32")
+    for j in T.Unroll(vectors, explicit=True):
+        scales[j] = T.simd.vld(key_scale[j * 64], "NORM")
+
+    for pair in T.serial(half // 2):
+        for q in T.Unroll(2, explicit=True):
+            for j in T.Unroll(vectors, explicit=True):
+                accum[q, j] = T.simd.vdup(T.float32(0), "float32", mask)
+        for head in T.serial(32):
+            for q in T.Unroll(2, explicit=True):
+                weight = T.simd.vld(head_weight[pair * 2 + q, head], "BRC_B32")
+                for j in T.Unroll(vectors, explicit=True):
+                    dot = T.simd.vld(dots[(pair * 2 + q) * 32 + head, j * 64], "NORM")
+                    positive = T.simd.vmaxs(dot, T.float32(0), mask)
+                    T.simd.vmula(accum[q, j], positive, weight, mask)
+        for q in T.Unroll(2, explicit=True):
+            query = pair * 2 + q
+            limit = (row % rows + query + 1) // ratio
+            for j in T.Unroll(vectors, explicit=True):
+                score = T.simd.vmul(accum[q, j], scales[j], mask)
+                position = col + j * 64
+                ids = T.simd.vci(position, "int32")
+                visible = T.simd.vcmps(ids, limit, mask, "lt")
+                store_ordered_keys(score, packed, query, position, visible)
+
+
 def prefill_score(
     batch, rows, keys, ratio, top, group=4, tile=128, stages=2,
-    pack_scores=False, bound_topk=False, vector_columns=False, simd_select=False,
+    pack_scores=False, bound_topk=False, vector_columns=False, simd_select=False, paired_fma=False,
 ):
     half=group//2
     lanes=128
@@ -16,6 +48,8 @@ def prefill_score(
         raise ValueError("Vector-column accumulation uses bounded packed Top-K")
     if simd_select and (not bound_topk or keys > 32768 or top % 64):
         raise ValueError("SIMD Top-K requires bounded keys and 16-bit compaction")
+    if paired_fma and (not simd_select or group % 4):
+        raise ValueError("Paired FMA requires two query rows per AIV and packed SIMD Top-K")
     @T.macro
     def ordered(x):
         bits=T.reinterpret(x,"uint32")
@@ -79,7 +113,11 @@ def prefill_score(
                 T.copy(KS[kb],ks)
                 with T.SimdVF():
                     m=T.simd.pset(32)
-                    if vector_columns:
+                    if paired_fma:
+                        score_query_pairs(
+                            z, head_weight, ks, y, row + sid * half, col, half, tile, rows, ratio,
+                        )
+                    elif vector_columns:
                         accum = T.simd.alloc_local((tile // 64,), "float32")
                         for g in T.serial(half):
                             for j in T.Unroll(tile // 64, explicit=True):

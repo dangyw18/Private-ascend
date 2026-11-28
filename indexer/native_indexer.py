@@ -37,14 +37,17 @@ class DenseNativeIndexer:
         shape = (batch, rows, keys, ratio)
         if variant in (
             "prefill-pipeline", "prefill-packed", "prefill-bounded", "prefill-vector", "prefill-wide",
-            "prefill-simd-select",
+            "prefill-simd-select", "prefill-fma", "prefill-fma-retile",
         ) and shape in (
             (1, 4096, 2048, 2), (4, 2048, 2048, 1)
         ):
-            simd_select = variant == "prefill-simd-select"
+            paired_fma = variant in ("prefill-fma", "prefill-fma-retile")
+            simd_select = variant == "prefill-simd-select" or paired_fma
             wide = variant == "prefill-wide" or (simd_select and batch == 1)
             group = 4 if batch == 1 or wide else 8
             tile = 256 if wide else 128
+            if variant == "prefill-fma-retile":
+                group, tile = (8 if batch == 1 else 4), 128
             packed = variant != "prefill-pipeline"
             self.strategy = f"{variant}-g{group}" if packed else f"pipelined-prefill-g{group}"
             score = pipelined_prefill(
@@ -52,6 +55,7 @@ class DenseNativeIndexer:
                 bound_topk=simd_select or variant in ("prefill-bounded", "prefill-vector", "prefill-wide"),
                 vector_columns=simd_select or variant in ("prefill-vector", "prefill-wide"),
                 simd_select=simd_select,
+                paired_fma=paired_fma,
             )
         elif shape in ((1, 512, 256, 2), (4, 2048, 2048, 1)):
             self.strategy = "fused-prefill-g8"

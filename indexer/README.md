@@ -21,6 +21,7 @@ PYTHON=/path/to/venv/bin/python RUN_DIR=./indexer/measurements/950pr-run01 \
 - `--device` 为当前进程可见的 NPU 序号。若已设置 `ASCEND_RT_VISIBLE_DEVICES`，序号按可见列表计算。
 - `--warmup 5 --repeat 10 --inner 8` 是默认值。每个样本为 8 次连续调用的事件耗时除以 8，最后对 10 个样本取算术平均，同时保存中位数与标准差。要采集 10 次单独调用，使用 `--inner 1`。
 - `--cases P2 P3` 或 `--cases P6 P7 P8` 可只重跑相关场景。`--parent-only` 只测父版和原生。`--compile-only` 可检查 TileLang 构建。`--help` 列出全部参数。
+- 可追加 `--variants prefill-simd-select prefill-fma prefill-fma-retile`，在 P2/P3 对照最近三种实现。使用 `--backend all` 时仍在同卡运行原生。
 
 ## 比较对象
 
@@ -35,6 +36,8 @@ PYTHON=/path/to/venv/bin/python RUN_DIR=./indexer/measurements/950pr-run01 \
 - `prefill-wide` 将上述 prefill 打分改为 4 个 query × 256 个 key 的块，对比项为 `prefill-vector`。
 - `decode-wide` 对 P6–P8 把打分块由 512 key 加宽至 1024，复用 `decode-compact16` 的 Top-K。
 - `prefill-simd-select` 沿用 P2 的 `prefill-wide` 和 P3 的 `prefill-vector` 打分分块，在同一段 SIMD 内完成阈值查找和 128 路索引压缩。
+- `prefill-fma` 沿用 `prefill-simd-select` 的分块，打分时每个 AIV 交错处理两条 query，用 FP32 FMA 累加并复用 K scale 向量。
+- `prefill-fma-retile` 沿用双 query FMA，P2 改为 8×128，P3 改为 4×128，用于隔离分块的影响。
 - `decode-simd-select` 复用 `decode-wide` 打分，仅替换 Top-K kernel 的阈值查找，和索引压缩合放在同一段 SIMD 内。
 - `native` 由 `native_acl.py` 调用设备上安装的 `aclnnQuantLightningIndexerV2` 和 Metadata API。绑定使用 `libopapi_transformer.so` 与 `libnnopbase.so`。若 op API 库位于自定义位置，可设置 `INDEXER_ACL_LIB=/path/to/libopapi_transformer.so`。也可用 `--backend native` 单独跑原生或 `--backend tilelang` 单独跑 TileLang。
 
@@ -66,3 +69,4 @@ PYTHON=/path/to/venv/bin/python RUN_DIR=./indexer/measurements/950pr-run01 \
 [原生 Prefill/Decode 路径与第三轮优化](reports/2026-11-28-950pr-r3.md)
 [950PR 回传与第四轮分块优化](reports/2026-11-28-950pr-r4.md)
 [950PR 回传与第五轮 SIMD Top-K](reports/2026-11-28-950pr-r5.md)
+[950PR 回传与第六轮 prefill 打分优化](reports/2026-11-28-950pr-r6.md)
