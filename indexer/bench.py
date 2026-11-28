@@ -20,6 +20,7 @@ PREVIOUS_VARIANT = {
     "prefill-wide": "prefill-vector",
     "prefill-fma": "prefill-simd-select",
     "prefill-fma-retile": "prefill-fma",
+    "prefill-core-loop36": "prefill-fma-retile",
     "decode-compact16": "decode-vector",
     "decode-wide": "decode-compact16",
     "decode-simd-select": "decode-wide",
@@ -146,10 +147,11 @@ def tile_variants(case, parent_only):
     if parent_only or case not in (2, 3, 6, 7, 8):
         return ("parent",)
     if case in (2, 3):
-        return (
+        prefill = (
             "parent", "prefill-pipeline", "prefill-packed", "prefill-bounded", "prefill-vector",
             "prefill-wide", "prefill-simd-select", "prefill-fma", "prefill-fma-retile",
         )
+        return (*prefill, "prefill-core-loop36") if case == 2 else prefill
     return ("parent", "packed-decode", "decode-vector", "decode-compact16", "decode-wide", "decode-simd-select")
 
 
