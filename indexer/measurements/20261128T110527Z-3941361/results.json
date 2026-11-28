@@ -1,0 +1,52 @@
+{
+  "schema": "private-ascend-indexer-benchmark/1",
+  "environment": {
+    "timestamp_utc": "2026-11-28T11:05:27.056630+00:00",
+    "python": "3.11.15 (main, Jun 11 2026, 15:20:16) [GCC 14.3.0]",
+    "git_head": "6e2bf416d6d85e8ee4a4a414dee89c2cf476d608",
+    "tilelang_git": null,
+    "source_sha256": {
+      "bench.py": "d6ea7e83712299bcdbe9688cec0eaa3631a7694f75c779c9f4a10c218c2949bb",
+      "cases.py": "b59e87492239db5f79ce0d68b9552715a6794798e8aa68ce97eb4bbe481ae702",
+      "native_acl.py": "9951149d90b29f122261947be237f5860d812455da8fc07a145c215f0e1e8760",
+      "native_decode_packed.py": "9b69248589212b28ad8da8d3ca693f97d61f971170d7377d434c1b73cc4e5996",
+      "native_decode_vector.py": "f3648d65abd0d97331e99725c717ae371458f38dc60d371f11a4caa4b65b9531",
+      "native_fused.py": "50eb922fc23a82a8029b8fcc04b88e324415856526c0d6daa65c7b47c349ce00",
+      "native_fused_tuned.py": "39d7c8a16629b0fd8d2fa0c22db455f616bc9619883cff6662ef72d162446945",
+      "native_indexer.py": "45ce9fb534f1a8ef5683eec97f64cff041d7d5dbcd5b066873f7d3462f03605d",
+      "native_key_pick.py": "6c02637de7b67023ee1511b0d7ae2f1a107ab5fbd5222a844de8ea83aba6ec38",
+      "native_key_score.py": "a2ebbc165a8814c4838606a991f1c7ef909a3a93241754a0226172ea85b754d2",
+      "native_prefill_pipeline.py": "bbb772068c07c0f6f6d3b86b183f6c5cfaa836cf1329689110011c38351ecbaf",
+      "native_score_keys.py": "3176ce995565f404702204549b137c1ca40961ab2e51570d60db82ba49b77647",
+      "native_single_decode.py": "2f7fed0f9d040dbb91ebd8a93939cdeff4b7cf3255494fcd45b2acb61c259c44",
+      "run.sh": "b0964309b551eb533096d0db32077b5cbc64fa4c649c4ad406241872637a47cf"
+    },
+    "arch": "dav-3510",
+    "visible_devices": null,
+    "cann_env": null,
+    "cann_info": "2026-09-15T21:54:24+08:00 clang version 15.0.5 (clang-5c68a1cb1231 flang-5c68a1cb1231)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/CANN/9.3.0.weekly.20260916/cann-9.3.0/bin",
+    "acl_library_requested": "libopapi_transformer.so"
+  },
+  "protocol": {
+    "cases": [
+      "P1",
+      "P2",
+      "P3",
+      "P4",
+      "P5",
+      "P6",
+      "P7",
+      "P8"
+    ],
+    "device": 0,
+    "warmup": 5,
+    "repeat": 10,
+    "inner": 8,
+    "backend": "all",
+    "parent_only": false,
+    "no_stage_timing": false,
+    "compile_only": false
+  },
+  "cases": [],
+  "status": "running"
+}
