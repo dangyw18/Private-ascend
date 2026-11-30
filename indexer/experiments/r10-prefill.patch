@@ -1,0 +1,172 @@
+diff --git a/indexer/experiments/r9_prefill.py b/indexer/experiments/r9_prefill.py
+index e2456c0..3eef218 100644
+--- a/indexer/experiments/r9_prefill.py
++++ b/indexer/experiments/r9_prefill.py
+@@ -20,6 +20,10 @@ OPTIONS = {
+     "resident": {"resident_scales": True},
+     "simd-prefix": {"simd_prefix": True},
+     "combined": {"resident_scales": True, "simd_prefix": True},
++    "skip-short": {"skip_short_setup": True},
++    "resident-skip-short": {"resident_scales": True, "skip_short_setup": True},
++    "rotate-batches": {"rotate_batches": True},
++    "r10-full": {"resident_scales": True, "skip_short_setup": True, "rotate_batches": True},
+ }
+
+
+diff --git a/indexer/indexer_fwd/prefill.py b/indexer/indexer_fwd/prefill.py
+index dc155ec..b54ed3d 100644
+--- a/indexer/indexer_fwd/prefill.py
++++ b/indexer/indexer_fwd/prefill.py
+@@ -5,13 +5,13 @@ from .selection import compact_topk_simd, store_ordered_keys
+
+
+ @T.macro
+-def score_query_pairs(dots, head_weight, key_scale, packed, local_row, col, half, tile, ratio):
++def score_query_pairs(dots, head_weight, key_scale, key_offset, packed, local_row, col, half, tile, ratio):
+     mask = T.simd.pset(32)
+     vectors = tile // 64
+     accum = T.simd.alloc_local((2, vectors), "float32")
+     scales = T.simd.alloc_local((vectors,), "float32")
+     for j in T.Unroll(vectors, explicit=True):
+-        scales[j] = T.simd.vld(key_scale[j * 64], "NORM")
++        scales[j] = T.simd.vld(key_scale[key_offset + j * 64], "NORM")
+
+     for pair in T.serial(half // 2):
+         for q in T.Unroll(2, explicit=True):
+@@ -35,14 +35,29 @@ def score_query_pairs(dots, head_weight, key_scale, packed, local_row, col, half
+                 store_ordered_keys(score, packed, query, position, visible)
+
+
+-def prefill_kernel(batch, rows, keys, ratio, top, launch_blocks):
++def prefill_kernel(
++    batch, rows, keys, ratio, top, launch_blocks, *,
++    resident_scales=False, simd_prefix=False, skip_short_setup=False, rotate_batches=False,
++):
+     group = 8
+     tile = 128
+     half = group // 2
+     groups_per_batch = rows // group
+
+     @T.macro
+-    def process_group(Q, K, QS, KS, W, O, batch_id, local_row, sid):
++    def prepare_group(Q, QS, W, row, sid, query, query_l0, qs, w, head_weight):
++        T.copy(Q[row * 32, 0], query)
++        T.copy(query, query_l0)
++        T.copy(QS[row + sid * half, 0], qs[:half, 0:32])
++        T.copy(W[row + sid * half, 0], w[:half, 0:32])
++        with T.SimdVF():
++            mask = T.simd.pset(32, "PAT_VL32")
++            for g in T.serial(half):
++                scaled = T.simd.vmul(T.simd.vld(qs[g, 0], "NORM"), T.simd.vld(w[g, 0], "NORM"), mask)
++                T.simd.vsts(head_weight[g, 0], scaled, mask, "NORM_B32")
++
++    @T.macro
++    def process_group(Q, K, QS, KS, W, O, batch_id, local_row, sid, batch_scales):
+         packed = T.alloc_shared((half, keys), "uint16")
+         packed_bytes = T.view(packed, shape=(half, keys * 2), dtype="uint8")
+         query = T.alloc_l1((group * 32, 128), "float8_e4m3fn")
+@@ -54,15 +69,12 @@ def prefill_kernel(batch, rows, keys, ratio, top, launch_blocks):
+         row = batch_id * rows + local_row
+         end = (local_row + group) // ratio
+         steps = T.if_then_else(local_row + group >= top * ratio, T.ceildiv(end, tile), 0)
+-        T.copy(Q[row * 32, 0], query)
+-        T.copy(query, query_l0)
+-        T.copy(QS[row + sid * half, 0], qs[:half, 0:32])
+-        T.copy(W[row + sid * half, 0], w[:half, 0:32])
+-        with T.SimdVF():
+-            mask = T.simd.pset(32, "PAT_VL32")
+-            for g in T.serial(half):
+-                scaled = T.simd.vmul(T.simd.vld(qs[g, 0], "NORM"), T.simd.vld(w[g, 0], "NORM"), mask)
+-                T.simd.vsts(head_weight[g, 0], scaled, mask, "NORM_B32")
++        if skip_short_setup:
++            # Use the same uniform predicate as the K tile loop on AIC and AIV.
++            if local_row + group >= top * ratio:
++                prepare_group(Q, QS, W, row, sid, query, query_l0, qs, w, head_weight)
++        else:
++            prepare_group(Q, QS, W, row, sid, query, query_l0, qs, w, head_weight)
+
+         # Top-K consumes 256 keys per histogram vector.
+         if keys > top:
+@@ -81,26 +93,45 @@ def prefill_kernel(batch, rows, keys, ratio, top, launch_blocks):
+             key_l0 = T.alloc_l0b((tile, 128), "float8_e4m3fn")
+             products = T.alloc_l0c((group * 32, tile), "float32")
+             dots = T.alloc_shared((half * 32, tile), "float32")
+-            scales = T.alloc_shared((tile,), "float32")
+             T.copy(K[kb, 0], key)
+             T.copy(key, key_l0)
+             T.gemm(query_l0, key_l0, products, transpose_B=True, clear_accum=True)
+             T.dual_copy(products, dots)
+-            T.copy(KS[kb], scales)
+-            with T.SimdVF():
+-                score_query_pairs(
+-                    dots, head_weight, scales, packed, local_row + sid * half, col, half, tile, ratio,
+-                )
++            if resident_scales:
++                with T.SimdVF():
++                    score_query_pairs(
++                        dots, head_weight, batch_scales, col, packed, local_row + sid * half, col, half, tile, ratio,
++                    )
++            else:
++                scales = T.alloc_shared((tile,), "float32")
++                T.copy(KS[kb], scales)
++                with T.SimdVF():
++                    score_query_pairs(
++                        dots, head_weight, scales, 0, packed, local_row + sid * half, col, half, tile, ratio,
++                    )
+
+         first_row = row + sid * half
+         first_local = local_row + sid * half
+         short_rows = T.min(half, T.max(0, top * ratio - 1 - first_local))
+-        for g in T.serial(short_rows):
+-            output_row = first_row + g
+-            valid = (first_local + g + 1) // ratio
+-            with T.SimtVF(threads=128):
+-                for i in T.Parallel(top):
+-                    O[output_row, i] = T.if_then_else(i < valid, i, -1)
++        if simd_prefix:
++            for g in T.Pipelined(short_rows, num_stages=2, annotations={"enable_offset": True}):
++                valid = (first_local + g + 1) // ratio
++                prefix = T.alloc_shared((top,), "int32")
++                with T.SimdVF():
++                    mask = T.simd.pset(32)
++                    missing = T.simd.vdup(T.int32(-1), "int32", mask)
++                    for chunk in T.Unroll(top // 64, explicit=True):
++                        ids = T.simd.vci(chunk * 64, "int32")
++                        present = T.simd.vcmps(ids, valid, mask, "lt")
++                        T.simd.vsts(prefix[chunk * 64], T.simd.vsel(ids, missing, present), mask, "NORM_B32")
++                T.copy(prefix, O[first_row + g, 0])
++        else:
++            for g in T.serial(short_rows):
++                output_row = first_row + g
++                valid = (first_local + g + 1) // ratio
++                with T.SimtVF(threads=128):
++                    for i in T.Parallel(top):
++                        O[output_row, i] = T.if_then_else(i < valid, i, -1)
+         for active in T.Pipelined(half - short_rows, num_stages=2, annotations={"enable_offset": True}):
+             g = short_rows + active
+             output_row = first_row + g
+@@ -120,10 +151,21 @@ def prefill_kernel(batch, rows, keys, ratio, top, launch_blocks):
+         O: T.Tensor((batch * rows, top), "int32"),
+     ):
+         with T.MixedKernel(launch_blocks) as (block, sid):
+-            groups_on_core = (groups_per_batch + launch_blocks - 1 - block) // launch_blocks
+             for batch_id in T.serial(batch):
++                if rotate_batches and batch > 1:
++                    shifted = block + batch_id * launch_blocks // batch
++                    lane = T.if_then_else(shifted < launch_blocks, shifted, shifted - launch_blocks)
++                else:
++                    lane = block
++                groups_on_core = (groups_per_batch + launch_blocks - 1 - lane) // launch_blocks
++                if resident_scales:
++                    batch_scales = T.alloc_shared((keys,), "float32")
++                    T.copy(KS[batch_id * keys], batch_scales)
+                 for step in T.serial(groups_on_core):
+-                    local_row = (block + step * launch_blocks) * group
+-                    process_group(Q, K, QS, KS, W, O, batch_id, local_row, sid)
++                    local_row = (lane + step * launch_blocks) * group
++                    if resident_scales:
++                        process_group(Q, K, QS, KS, W, O, batch_id, local_row, sid, batch_scales)
++                    else:
++                        process_group(Q, K, QS, KS, W, O, batch_id, local_row, sid, KS)
+
+     return main

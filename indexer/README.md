@@ -77,3 +77,4 @@ PYTHON=/path/to/venv/bin/python RUN_DIR=./indexer/measurements/950pr-run01 \
 [950DT 36 核调度与八例复测](reports/2026-11-28-950dt-r7.md)
 [950DT Prefill 搬运与计算重叠](reports/2026-11-28-950dt-r8.md)
 [950DT AIV 搬运与短前缀 SIMD 对照](reports/2026-11-30-950dt-r9.md)
+[950DT Prefill 60% MFU 目标与 P1 带宽复核](reports/2026-11-30-950dt-r10.md)

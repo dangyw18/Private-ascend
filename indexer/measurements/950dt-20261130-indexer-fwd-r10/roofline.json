@@ -1,0 +1,898 @@
+{
+  "P1": {
+    "shape": [
+      1,
+      512,
+      256,
+      2
+    ],
+    "top": 256,
+    "tiles": 2,
+    "bypassed_groups": 63,
+    "tiles_by_core": {
+      "r8": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "batch-rotated": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "prep_request_reduction_bytes": {
+      "Q": 2064384,
+      "QS": 64512,
+      "W": 64512
+    },
+    "r8_profile_task_us": 5.183400000000001,
+    "r8_event_us": 24.363824725151062,
+    "fixpipe_bytes": 262144,
+    "cube_executed_flops": 16777216,
+    "gm_payload": {
+      "Q": 2097152,
+      "K": 32768,
+      "QS": 65536,
+      "W": 65536,
+      "KS": 2048,
+      "O": 524288
+    },
+    "cold_payload": {
+      "Q": 2097152,
+      "K": 32768,
+      "QS": 65536,
+      "W": 65536,
+      "KS": 1024,
+      "O": 524288
+    },
+    "r8_cold_roofline": {
+      "input": {
+        "label": "P1",
+        "engine": "cube",
+        "dtype": "fp8",
+        "peak_tops": 973,
+        "peak_source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+        "useful_ops": 2097152,
+        "executed_ops": 16777216,
+        "measured_time_us": 5.183400000000001,
+        "resources": [
+          {
+            "name": "modeled-memory",
+            "payload_bytes": {
+              "Q": 2097152,
+              "K": 32768,
+              "QS": 65536,
+              "W": 65536,
+              "KS": 1024,
+              "O": 524288
+            },
+            "bandwidth_gbps": 4000,
+            "basis": "assumed",
+            "source": "4 TB/s nominal 950DT scenario, not a calibrated sustained bandwidth"
+          }
+        ],
+        "assumptions": [
+          "Payload modeled from source, without device HBM counters.",
+          "GM request model treats all requests as main-memory payload only for sensitivity.",
+          "Ideal overlap of modeled resources, excludes scalar, vector, cache, fill and drain."
+        ]
+      },
+      "metric": "conditional cube roofline",
+      "engine": "cube",
+      "used_peak_tops": 973,
+      "peak_unit": "TFLOPS",
+      "useful_fraction": 0.125,
+      "compute_floor_us": 0.017242770811921892,
+      "compute_only_mfu_ceiling_percent": 12.5,
+      "useful_compute_roof_tops": 121.625,
+      "time_floor_us": 0.696576,
+      "useful_tops_ceiling": 3.010657846380007,
+      "mfu_ceiling_percent": 0.3094201280966092,
+      "limiting_resources": [
+        "modeled-memory"
+      ],
+      "resources": [
+        {
+          "name": "modeled-memory",
+          "payload_bytes": {
+            "Q": 2097152,
+            "K": 32768,
+            "QS": 65536,
+            "W": 65536,
+            "KS": 1024,
+            "O": 524288
+          },
+          "bandwidth_gbps": 4000,
+          "basis": "assumed",
+          "source": "4 TB/s nominal 950DT scenario, not a calibrated sustained bandwidth",
+          "total_bytes": 2786304,
+          "time_floor_us": 0.696576,
+          "useful_ops_per_byte": 0.7526644615950019,
+          "executed_ops_per_byte": 6.021315692760015,
+          "standalone_useful_tops_ceiling": 3.010657846380007,
+          "achieved_gbps": 537.5436971871744,
+          "bwu_percent": 13.43859242967936,
+          "useful_flops_per_byte": 0.7526644615950019,
+          "standalone_useful_tflops_ceiling": 3.010657846380007
+        }
+      ],
+      "measured_mfu_percent": 0.041581709910295105,
+      "peak_source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+      "peak_selection": {
+        "source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+        "checked_on": null
+      },
+      "warnings": [
+        "Conditional bound with ideal overlap of the listed resources; omitted constraints can lower achievable performance."
+      ],
+      "measured_utilization_percent": 0.041581709910295105,
+      "measured_useful_tops": 0.4045900374271713,
+      "measured_executed_tops": 3.2367202994173705,
+      "used_cube_peak_tflops": 973,
+      "cube_peak_source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+      "cube_peak_checked_on": null,
+      "useful_compute_roof_tflops": 121.625,
+      "useful_tflops_ceiling": 3.010657846380007
+    },
+    "r8_parent_cold_event": {
+      "input": {
+        "label": "P1 historical cold-byte model",
+        "engine": "cube",
+        "dtype": "fp8",
+        "peak_tops": 973,
+        "peak_source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+        "useful_ops": 2097152,
+        "executed_ops": 16777216,
+        "measured_time_us": 30.1,
+        "resources": [
+          {
+            "name": "modeled-memory",
+            "payload_bytes": {
+              "Q": 32768,
+              "K": 32768,
+              "QS": 1024,
+              "W": 1024,
+              "KS": 1024,
+              "O": 524288
+            },
+            "bandwidth_gbps": 4000,
+            "basis": "assumed",
+            "source": "4 TB/s nominal 950DT scenario, not a calibrated sustained bandwidth"
+          }
+        ],
+        "assumptions": [
+          "Payload modeled from source, without device HBM counters.",
+          "GM request model treats all requests as main-memory payload only for sensitivity.",
+          "Ideal overlap of modeled resources, excludes scalar, vector, cache, fill and drain."
+        ]
+      },
+      "metric": "conditional cube roofline",
+      "engine": "cube",
+      "used_peak_tops": 973,
+      "peak_unit": "TFLOPS",
+      "useful_fraction": 0.125,
+      "compute_floor_us": 0.017242770811921892,
+      "compute_only_mfu_ceiling_percent": 12.5,
+      "useful_compute_roof_tops": 121.625,
+      "time_floor_us": 0.148224,
+      "useful_tops_ceiling": 14.148531951640761,
+      "mfu_ceiling_percent": 1.4541142807441685,
+      "limiting_resources": [
+        "modeled-memory"
+      ],
+      "resources": [
+        {
+          "name": "modeled-memory",
+          "payload_bytes": {
+            "Q": 32768,
+            "K": 32768,
+            "QS": 1024,
+            "W": 1024,
+            "KS": 1024,
+            "O": 524288
+          },
+          "bandwidth_gbps": 4000,
+          "basis": "assumed",
+          "source": "4 TB/s nominal 950DT scenario, not a calibrated sustained bandwidth",
+          "total_bytes": 592896,
+          "time_floor_us": 0.148224,
+          "useful_ops_per_byte": 3.53713298791019,
+          "executed_ops_per_byte": 28.29706390328152,
+          "standalone_useful_tops_ceiling": 14.148531951640761,
+          "achieved_gbps": 19.697541528239203,
+          "bwu_percent": 0.4924385382059801,
+          "useful_flops_per_byte": 3.53713298791019,
+          "standalone_useful_tflops_ceiling": 14.148531951640761
+        }
+      ],
+      "measured_mfu_percent": 0.007160619107940984,
+      "peak_source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+      "peak_selection": {
+        "source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+        "checked_on": null
+      },
+      "warnings": [
+        "Conditional bound with ideal overlap of the listed resources; omitted constraints can lower achievable performance."
+      ],
+      "measured_utilization_percent": 0.007160619107940984,
+      "measured_useful_tops": 0.06967282392026578,
+      "measured_executed_tops": 0.5573825913621262,
+      "used_cube_peak_tflops": 973,
+      "cube_peak_source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+      "cube_peak_checked_on": null,
+      "useful_compute_roof_tflops": 121.625,
+      "useful_tflops_ceiling": 14.148531951640761
+    },
+    "r8_delivery_logical_request_task": {
+      "input": {
+        "label": "P1 delivery GM-request sensitivity",
+        "engine": "cube",
+        "dtype": "fp8",
+        "peak_tops": 973,
+        "peak_source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+        "useful_ops": 2097152,
+        "executed_ops": 16777216,
+        "measured_time_us": 5.183400000000001,
+        "resources": [
+          {
+            "name": "modeled-memory",
+            "payload_bytes": {
+              "Q": 2097152,
+              "K": 32768,
+              "QS": 65536,
+              "W": 65536,
+              "KS": 2048,
+              "O": 524288
+            },
+            "bandwidth_gbps": 4000,
+            "basis": "assumed",
+            "source": "4 TB/s nominal 950DT scenario, not a calibrated sustained bandwidth"
+          }
+        ],
+        "assumptions": [
+          "Payload modeled from source, without device HBM counters.",
+          "GM request model treats all requests as main-memory payload only for sensitivity.",
+          "Ideal overlap of modeled resources, excludes scalar, vector, cache, fill and drain."
+        ]
+      },
+      "metric": "conditional cube roofline",
+      "engine": "cube",
+      "used_peak_tops": 973,
+      "peak_unit": "TFLOPS",
+      "useful_fraction": 0.125,
+      "compute_floor_us": 0.017242770811921892,
+      "compute_only_mfu_ceiling_percent": 12.5,
+      "useful_compute_roof_tops": 121.625,
+      "time_floor_us": 0.696832,
+      "useful_tops_ceiling": 3.0095518001469506,
+      "mfu_ceiling_percent": 0.30930645428026216,
+      "limiting_resources": [
+        "modeled-memory"
+      ],
+      "resources": [
+        {
+          "name": "modeled-memory",
+          "payload_bytes": {
+            "Q": 2097152,
+            "K": 32768,
+            "QS": 65536,
+            "W": 65536,
+            "KS": 2048,
+            "O": 524288
+          },
+          "bandwidth_gbps": 4000,
+          "basis": "assumed",
+          "source": "4 TB/s nominal 950DT scenario, not a calibrated sustained bandwidth",
+          "total_bytes": 2787328,
+          "time_floor_us": 0.696832,
+          "useful_ops_per_byte": 0.7523879500367376,
+          "executed_ops_per_byte": 6.019103600293901,
+          "standalone_useful_tops_ceiling": 3.0095518001469506,
+          "achieved_gbps": 537.7412509163869,
+          "bwu_percent": 13.443531272909674,
+          "useful_flops_per_byte": 0.7523879500367376,
+          "standalone_useful_tflops_ceiling": 3.0095518001469506
+        }
+      ],
+      "measured_mfu_percent": 0.041581709910295105,
+      "peak_source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+      "peak_selection": {
+        "source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+        "checked_on": null
+      },
+      "warnings": [
+        "Conditional bound with ideal overlap of the listed resources; omitted constraints can lower achievable performance."
+      ],
+      "measured_utilization_percent": 0.041581709910295105,
+      "measured_useful_tops": 0.4045900374271713,
+      "measured_executed_tops": 3.2367202994173705,
+      "used_cube_peak_tflops": 973,
+      "cube_peak_source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+      "cube_peak_checked_on": null,
+      "useful_compute_roof_tflops": 121.625,
+      "useful_tflops_ceiling": 3.0095518001469506
+    },
+    "r8_delivery_logical_request_event": {
+      "input": {
+        "label": "P1 delivery GM-request sensitivity",
+        "engine": "cube",
+        "dtype": "fp8",
+        "peak_tops": 973,
+        "peak_source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+        "useful_ops": 2097152,
+        "executed_ops": 16777216,
+        "measured_time_us": 24.363824725151062,
+        "resources": [
+          {
+            "name": "modeled-memory",
+            "payload_bytes": {
+              "Q": 2097152,
+              "K": 32768,
+              "QS": 65536,
+              "W": 65536,
+              "KS": 2048,
+              "O": 524288
+            },
+            "bandwidth_gbps": 4000,
+            "basis": "assumed",
+            "source": "4 TB/s nominal 950DT scenario, not a calibrated sustained bandwidth"
+          }
+        ],
+        "assumptions": [
+          "Payload modeled from source, without device HBM counters.",
+          "GM request model treats all requests as main-memory payload only for sensitivity.",
+          "Ideal overlap of modeled resources, excludes scalar, vector, cache, fill and drain."
+        ]
+      },
+      "metric": "conditional cube roofline",
+      "engine": "cube",
+      "used_peak_tops": 973,
+      "peak_unit": "TFLOPS",
+      "useful_fraction": 0.125,
+      "compute_floor_us": 0.017242770811921892,
+      "compute_only_mfu_ceiling_percent": 12.5,
+      "useful_compute_roof_tops": 121.625,
+      "time_floor_us": 0.696832,
+      "useful_tops_ceiling": 3.0095518001469506,
+      "mfu_ceiling_percent": 0.30930645428026216,
+      "limiting_resources": [
+        "modeled-memory"
+      ],
+      "resources": [
+        {
+          "name": "modeled-memory",
+          "payload_bytes": {
+            "Q": 2097152,
+            "K": 32768,
+            "QS": 65536,
+            "W": 65536,
+            "KS": 2048,
+            "O": 524288
+          },
+          "bandwidth_gbps": 4000,
+          "basis": "assumed",
+          "source": "4 TB/s nominal 950DT scenario, not a calibrated sustained bandwidth",
+          "total_bytes": 2787328,
+          "time_floor_us": 0.696832,
+          "useful_ops_per_byte": 0.7523879500367376,
+          "executed_ops_per_byte": 6.019103600293901,
+          "standalone_useful_tops_ceiling": 3.0095518001469506,
+          "achieved_gbps": 114.40436924185425,
+          "bwu_percent": 2.8601092310463563,
+          "useful_flops_per_byte": 0.7523879500367376,
+          "standalone_useful_tflops_ceiling": 3.0095518001469506
+        }
+      ],
+      "measured_mfu_percent": 0.008846502451091956,
+      "peak_source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+      "peak_selection": {
+        "source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+        "checked_on": null
+      },
+      "warnings": [
+        "Conditional bound with ideal overlap of the listed resources; omitted constraints can lower achievable performance."
+      ],
+      "measured_utilization_percent": 0.008846502451091956,
+      "measured_useful_tops": 0.08607646884912473,
+      "measured_executed_tops": 0.6886117507929979,
+      "used_cube_peak_tflops": 973,
+      "cube_peak_source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+      "cube_peak_checked_on": null,
+      "useful_compute_roof_tflops": 121.625,
+      "useful_tflops_ceiling": 3.0095518001469506
+    },
+    "r8_delivery_one_scoring_cube_lower_bound_us": 0.6207397492291881
+  },
+  "P2": {
+    "shape": [
+      1,
+      4096,
+      2048,
+      2
+    ],
+    "top": 512,
+    "tiles": 4036,
+    "bypassed_groups": 127,
+    "tiles_by_core": {
+      "r8": [
+        117,
+        117,
+        117,
+        117,
+        118,
+        118,
+        118,
+        118,
+        103,
+        103,
+        103,
+        103,
+        105,
+        105,
+        105,
+        105,
+        107,
+        107,
+        107,
+        111,
+        113,
+        113,
+        113,
+        113,
+        114,
+        114,
+        114,
+        114,
+        115,
+        115,
+        115,
+        115,
+        116,
+        116,
+        116,
+        116
+      ],
+      "batch-rotated": [
+        117,
+        117,
+        117,
+        117,
+        118,
+        118,
+        118,
+        118,
+        103,
+        103,
+        103,
+        103,
+        105,
+        105,
+        105,
+        105,
+        107,
+        107,
+        107,
+        111,
+        113,
+        113,
+        113,
+        113,
+        114,
+        114,
+        114,
+        114,
+        115,
+        115,
+        115,
+        115,
+        116,
+        116,
+        116,
+        116
+      ]
+    },
+    "prep_request_reduction_bytes": {
+      "Q": 4161536,
+      "QS": 130048,
+      "W": 130048
+    },
+    "r8_profile_task_us": 76.4932,
+    "r8_event_us": 78.71192321181297,
+    "target_60pct_us": 55.18405108598835,
+    "relative_cut_to_target": 0.278575728483207,
+    "fixpipe_bytes": 529006592,
+    "fixpipe_required_tbps_at_target": 9.586222497070695,
+    "cube_executed_flops": 33856421888,
+    "gm_payload": {
+      "Q": 16777216,
+      "K": 66125824,
+      "QS": 524288,
+      "W": 524288,
+      "KS": 4132864,
+      "O": 8388608
+    },
+    "cold_payload": {
+      "Q": 16777216,
+      "K": 262144,
+      "QS": 524288,
+      "W": 524288,
+      "KS": 8192,
+      "O": 8388608
+    },
+    "r8_cold_roofline": {
+      "input": {
+        "label": "P2",
+        "engine": "cube",
+        "dtype": "fp8",
+        "peak_tops": 973,
+        "peak_source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+        "useful_ops": 32216449024,
+        "executed_ops": 33856421888,
+        "measured_time_us": 76.4932,
+        "resources": [
+          {
+            "name": "modeled-memory",
+            "payload_bytes": {
+              "Q": 16777216,
+              "K": 262144,
+              "QS": 524288,
+              "W": 524288,
+              "KS": 8192,
+              "O": 8388608
+            },
+            "bandwidth_gbps": 4000,
+            "basis": "assumed",
+            "source": "4 TB/s nominal 950DT scenario, not a calibrated sustained bandwidth"
+          }
+        ],
+        "assumptions": [
+          "Payload modeled from source, without device HBM counters.",
+          "GM request model treats all requests as main-memory payload only for sensitivity.",
+          "Ideal overlap of modeled resources, excludes scalar, vector, cache, fill and drain."
+        ]
+      },
+      "metric": "conditional cube roofline",
+      "engine": "cube",
+      "used_peak_tops": 973,
+      "peak_unit": "TFLOPS",
+      "useful_fraction": 0.9515609514370664,
+      "compute_floor_us": 34.79591149845838,
+      "compute_only_mfu_ceiling_percent": 95.15609514370664,
+      "useful_compute_roof_tops": 925.8688057482657,
+      "time_floor_us": 34.79591149845838,
+      "useful_tops_ceiling": 925.8688057482656,
+      "mfu_ceiling_percent": 95.15609514370664,
+      "limiting_resources": [
+        "cube"
+      ],
+      "resources": [
+        {
+          "name": "modeled-memory",
+          "payload_bytes": {
+            "Q": 16777216,
+            "K": 262144,
+            "QS": 524288,
+            "W": 524288,
+            "KS": 8192,
+            "O": 8388608
+          },
+          "bandwidth_gbps": 4000,
+          "basis": "assumed",
+          "source": "4 TB/s nominal 950DT scenario, not a calibrated sustained bandwidth",
+          "total_bytes": 26484736,
+          "time_floor_us": 6.6211839999999995,
+          "useful_ops_per_byte": 1216.415712960099,
+          "executed_ops_per_byte": 1278.337148159604,
+          "standalone_useful_tops_ceiling": 4865.662851840396,
+          "achieved_gbps": 346.2364759220427,
+          "bwu_percent": 8.655911898051068,
+          "useful_flops_per_byte": 1216.415712960099,
+          "standalone_useful_tflops_ceiling": 4865.662851840396
+        }
+      ],
+      "measured_mfu_percent": 43.28545629100757,
+      "peak_source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+      "peak_selection": {
+        "source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+        "checked_on": null
+      },
+      "warnings": [
+        "Conditional bound with ideal overlap of the listed resources; omitted constraints can lower achievable performance."
+      ],
+      "measured_utilization_percent": 43.28545629100757,
+      "measured_useful_tops": 421.1674897115038,
+      "measured_executed_tops": 442.6069492190156,
+      "used_cube_peak_tflops": 973,
+      "cube_peak_source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+      "cube_peak_checked_on": null,
+      "useful_compute_roof_tflops": 925.8688057482657,
+      "useful_tflops_ceiling": 925.8688057482656
+    },
+    "r9_resident_exploratory_task_us": 71.05969999999999,
+    "r9_sampled_aiv_vector_active_us": {
+      "r8": [
+        48.698181331157684,
+        55.758484959602356,
+        61.039999127388
+      ],
+      "resident": [
+        48.499999821186066,
+        55.360302686691284,
+        60.00060594081879
+      ]
+    }
+  },
+  "P3": {
+    "shape": [
+      4,
+      2048,
+      2048,
+      1
+    ],
+    "top": 512,
+    "tiles": 8080,
+    "bypassed_groups": 252,
+    "tiles_by_core": {
+      "r8": [
+        256,
+        256,
+        256,
+        256,
+        196,
+        196,
+        196,
+        196,
+        204,
+        204,
+        204,
+        204,
+        208,
+        208,
+        208,
+        208,
+        212,
+        212,
+        212,
+        212,
+        216,
+        216,
+        216,
+        216,
+        224,
+        224,
+        224,
+        240,
+        248,
+        248,
+        248,
+        248,
+        252,
+        252,
+        252,
+        252
+      ],
+      "batch-rotated": [
+        228,
+        230,
+        231,
+        232,
+        217,
+        218,
+        220,
+        221,
+        223,
+        228,
+        230,
+        231,
+        232,
+        217,
+        218,
+        220,
+        221,
+        223,
+        228,
+        230,
+        231,
+        232,
+        217,
+        218,
+        220,
+        221,
+        223,
+        228,
+        230,
+        231,
+        232,
+        217,
+        218,
+        220,
+        221,
+        223
+      ]
+    },
+    "prep_request_reduction_bytes": {
+      "Q": 8257536,
+      "QS": 258048,
+      "W": 258048
+    },
+    "r8_profile_task_us": 161.6652,
+    "r8_event_us": 164.60823863744736,
+    "target_60pct_us": 110.42557807468312,
+    "relative_cut_to_target": 0.3169489904154814,
+    "fixpipe_bytes": 1059061760,
+    "fixpipe_required_tbps_at_target": 9.590728692257644,
+    "cube_executed_flops": 67779952640,
+    "gm_payload": {
+      "Q": 33554432,
+      "K": 132382720,
+      "QS": 1048576,
+      "W": 1048576,
+      "KS": 8273920,
+      "O": 16777216
+    },
+    "cold_payload": {
+      "Q": 33554432,
+      "K": 1048576,
+      "QS": 1048576,
+      "W": 1048576,
+      "KS": 32768,
+      "O": 16777216
+    },
+    "r8_cold_roofline": {
+      "input": {
+        "label": "P3",
+        "engine": "cube",
+        "dtype": "fp8",
+        "peak_tops": 973,
+        "peak_source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+        "useful_ops": 64466452480,
+        "executed_ops": 67779952640,
+        "measured_time_us": 161.6652,
+        "resources": [
+          {
+            "name": "modeled-memory",
+            "payload_bytes": {
+              "Q": 33554432,
+              "K": 1048576,
+              "QS": 1048576,
+              "W": 1048576,
+              "KS": 32768,
+              "O": 16777216
+            },
+            "bandwidth_gbps": 4000,
+            "basis": "assumed",
+            "source": "4 TB/s nominal 950DT scenario, not a calibrated sustained bandwidth"
+          }
+        ],
+        "assumptions": [
+          "Payload modeled from source, without device HBM counters.",
+          "GM request model treats all requests as main-memory payload only for sensitivity.",
+          "Ideal overlap of modeled resources, excludes scalar, vector, cache, fill and drain."
+        ]
+      },
+      "metric": "conditional cube roofline",
+      "engine": "cube",
+      "used_peak_tops": 973,
+      "peak_unit": "TFLOPS",
+      "useful_fraction": 0.9511138613861386,
+      "compute_floor_us": 69.66079408016444,
+      "compute_only_mfu_ceiling_percent": 95.11138613861387,
+      "useful_compute_roof_tops": 925.4337871287129,
+      "time_floor_us": 69.66079408016444,
+      "useful_tops_ceiling": 925.4337871287129,
+      "mfu_ceiling_percent": 95.11138613861387,
+      "limiting_resources": [
+        "cube"
+      ],
+      "resources": [
+        {
+          "name": "modeled-memory",
+          "payload_bytes": {
+            "Q": 33554432,
+            "K": 1048576,
+            "QS": 1048576,
+            "W": 1048576,
+            "KS": 32768,
+            "O": 16777216
+          },
+          "bandwidth_gbps": 4000,
+          "basis": "assumed",
+          "source": "4 TB/s nominal 950DT scenario, not a calibrated sustained bandwidth",
+          "total_bytes": 53510144,
+          "time_floor_us": 13.377536000000001,
+          "useful_ops_per_byte": 1204.751990202082,
+          "executed_ops_per_byte": 1266.6748315982854,
+          "standalone_useful_tops_ceiling": 4819.007960808328,
+          "achieved_gbps": 330.9935842716924,
+          "bwu_percent": 8.274839606792309,
+          "useful_flops_per_byte": 1204.751990202082,
+          "standalone_useful_tflops_ceiling": 4819.007960808328
+        }
+      ],
+      "measured_mfu_percent": 40.98306057507112,
+      "peak_source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+      "peak_selection": {
+        "source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+        "checked_on": null
+      },
+      "warnings": [
+        "Conditional bound with ideal overlap of the listed resources; omitted constraints can lower achievable performance."
+      ],
+      "measured_utilization_percent": 40.98306057507112,
+      "measured_useful_tops": 398.765179395442,
+      "measured_executed_tops": 419.2612426174589,
+      "used_cube_peak_tflops": 973,
+      "cube_peak_source": "950DT 36 AIC FP8 Cube 973 TFLOP/s (1 AIC proportional where selected)",
+      "cube_peak_checked_on": null,
+      "useful_compute_roof_tflops": 925.4337871287129,
+      "useful_tflops_ceiling": 925.4337871287129
+    }
+  }
+}
