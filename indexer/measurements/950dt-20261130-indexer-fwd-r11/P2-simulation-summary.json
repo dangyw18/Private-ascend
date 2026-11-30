@@ -1,0 +1,63 @@
+{
+  "profiling_type": "npusim CAmodel partial capture",
+  "model": "Ascend950PR_9592 via local Ascend950DT resolver",
+  "launch_blocks": 36,
+  "requested_display_core_ids": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "display_axis": "1 display ns per simulator tick, raw ticks are preserved",
+  "partial": true,
+  "execution_output_verified": false,
+  "lanes_with_unreadable_rows": {
+    "core1/type3": "database disk image is malformed",
+    "core4/type3": "database disk image is malformed",
+    "core5/type2": "database disk image is malformed",
+    "core5/type3": "database disk image is malformed"
+  },
+  "case": "P2",
+  "source": "/home/sym/dyw/indexer-sim-r11.iAQUfy99/sim-r11-p2-resident-skip-short-v1/npusim/npusim_20261130142017_simulate/record/0000_main.db",
+  "archive": "P2-sim-partial-core0-5.json.zip",
+  "trace_events": 189360,
+  "selected_lane_counts": {
+    "core0.AIC": 2271,
+    "core0.AIV0": 16787,
+    "core0.AIV1": 16735,
+    "core1.AIC": 2176,
+    "core1.AIV0": 16569,
+    "core1.AIV1": 13241,
+    "core2.AIC": 2176,
+    "core2.AIV0": 16569,
+    "core2.AIV1": 16559,
+    "core3.AIC": 2070,
+    "core3.AIV0": 15195,
+    "core3.AIV1": 15167,
+    "core4.AIC": 2170,
+    "core4.AIV0": 15826,
+    "core4.AIV1": 15612,
+    "core5.AIC": 2176,
+    "core5.AIV0": 13252,
+    "core5.AIV1": 4809
+  },
+  "event_categories": {
+    "SCALAR": 61928,
+    "CUBE": 378,
+    "MTE1": 456,
+    "MTE2": 544,
+    "FC": 6608,
+    "FIXP": 219,
+    "MTE3": 180,
+    "RVECEX": 81772,
+    "RVECLP": 976,
+    "RVECSU": 3260,
+    "RVECST": 4599,
+    "RVECLD": 27275,
+    "PUSHQ": 1165
+  },
+  "tick_start_min": 4305,
+  "tick_end_max": 24786
+}

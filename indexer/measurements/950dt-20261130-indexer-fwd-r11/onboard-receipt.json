@@ -1,0 +1,32 @@
+{
+  "pid": 4135930,
+  "start_ticks": 417459684,
+  "uid": 1003,
+  "pgid": 4135929,
+  "boot_id": "0f89adc0-89db-48f5-9653-33e9173d4e8c",
+  "owner": "sym/indexer-r11-onboard",
+  "device": 0,
+  "coordination_scope": "host",
+  "device_node": "/dev/davinci0",
+  "command": "bash",
+  "phase": "finished",
+  "requested_at": "2026-11-30T14:20:46.606369+00:00",
+  "queue_ticket": "00000000000000000008-w59v8bys.ticket",
+  "acquired_at": "2026-11-30T14:29:25.037821+00:00",
+  "updated_at": "2026-11-30T14:37:54.585710+00:00",
+  "child": {
+    "pid": 4148456,
+    "start_ticks": 417511972,
+    "uid": 1003,
+    "pgid": 4148456
+  },
+  "conflict_policy": "record",
+  "conflict_detected": false,
+  "visibility_lost": false,
+  "performance_valid": true,
+  "tracking": "linux-subreaper-pidfd",
+  "postflight_checked_at": "2026-11-30T14:37:54.505646+00:00",
+  "workload_exit_code": 0,
+  "workload_completed": true,
+  "exit_code": 0
+}

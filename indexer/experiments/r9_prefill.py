@@ -24,6 +24,12 @@ OPTIONS = {
     "resident-skip-short": {"resident_scales": True, "skip_short_setup": True},
     "rotate-batches": {"rotate_batches": True},
     "r10-full": {"resident_scales": True, "skip_short_setup": True, "rotate_batches": True},
+    "r11-v1": {"vf_rows": 4},
+    "resident-v1": {"resident_scales": True, "vf_rows": 4},
+    "skip-short-v1": {"skip_short_setup": True, "vf_rows": 4},
+    "resident-skip-short-v1": {"resident_scales": True, "skip_short_setup": True, "vf_rows": 4},
+    "rotate-batches-v1": {"rotate_batches": True, "vf_rows": 4},
+    "r11-full": {"resident_scales": True, "skip_short_setup": True, "rotate_batches": True, "vf_rows": 4},
 }
 
 

@@ -1,0 +1,292 @@
+{
+  "P2": {
+    "source": "/home/sym/dyw/indexer-sim-r11.iAQUfy99/onboard-p2/OPPROF_20261130142932_XLKVUBMJCGFDPOQN",
+    "task_us": 70.007004,
+    "clock_mhz": 1650,
+    "cube_blocks": 36,
+    "aiv_blocks": 72,
+    "aic_sample_count": 6,
+    "aiv_sample_count": 12,
+    "vector_active_us_min_median_max": [
+      50.98060518503189,
+      55.065758228302,
+      58.77636432647705
+    ],
+    "cube_active_us_min_median_max": [
+      39.10242313146591,
+      42.073635160923004,
+      44.51393812894821
+    ],
+    "mte2_vector_overlap_pct": 86.58182816560195,
+    "mte3_vector_overlap_pct": 97.56539712641028,
+    "aiv": {
+      "core0.veccore0": {
+        "vector_us": 55.42969596385956,
+        "mte2_us": 1.4078787788748741,
+        "mte3_us": 6.670909151434898,
+        "mte2_vector_overlap_us": 1.240000031888485,
+        "mte3_vector_overlap_us": 6.513333395123482
+      },
+      "core0.veccore1": {
+        "vector_us": 55.36181724071503,
+        "mte2_us": 1.3048484772443771,
+        "mte3_us": 6.743636429309845,
+        "mte2_vector_overlap_us": 1.1781818121671677,
+        "mte3_vector_overlap_us": 6.6000000685453415
+      },
+      "core1.veccore0": {
+        "vector_us": 53.39030385017395,
+        "mte2_us": 1.239393949508667,
+        "mte3_us": 5.81818188726902,
+        "mte2_vector_overlap_us": 1.071515142917633,
+        "mte3_vector_overlap_us": 5.6509091556072235
+      },
+      "core1.veccore1": {
+        "vector_us": 53.27636456489563,
+        "mte2_us": 1.1709090992808342,
+        "mte3_us": 5.975151523947716,
+        "mte2_vector_overlap_us": 1.0193939432501793,
+        "mte3_vector_overlap_us": 5.8224242478609085
+      },
+      "core2.veccore0": {
+        "vector_us": 55.15333390235901,
+        "mte2_us": 1.346060611307621,
+        "mte3_us": 5.6860605999827385,
+        "mte2_vector_overlap_us": 1.1763636842370033,
+        "mte3_vector_overlap_us": 5.549696959555149
+      },
+      "core2.veccore1": {
+        "vector_us": 54.978182554244995,
+        "mte2_us": 1.280606061220169,
+        "mte3_us": 5.545454569160938,
+        "mte2_vector_overlap_us": 1.0787878781557083,
+        "mte3_vector_overlap_us": 5.425454571843147
+      },
+      "core3.veccore0": {
+        "vector_us": 51.07696861028671,
+        "mte2_us": 1.2484848499298096,
+        "mte3_us": 6.020606115460396,
+        "mte2_vector_overlap_us": 1.079393982887268,
+        "mte3_vector_overlap_us": 5.869090959429741
+      },
+      "core3.veccore1": {
+        "vector_us": 50.98060518503189,
+        "mte2_us": 1.2993939518928528,
+        "mte3_us": 6.135151579976082,
+        "mte2_vector_overlap_us": 1.0690909177064896,
+        "mte3_vector_overlap_us": 5.97030308842659
+      },
+      "core4.veccore0": {
+        "vector_us": 57.892727851867676,
+        "mte2_us": 1.3472727090120316,
+        "mte3_us": 6.456363677978516,
+        "mte2_vector_overlap_us": 1.1781817227602005,
+        "mte3_vector_overlap_us": 6.3006061017513275
+      },
+      "core4.veccore1": {
+        "vector_us": 57.672728061676025,
+        "mte2_us": 1.3848484754562378,
+        "mte3_us": 6.521212175488472,
+        "mte2_vector_overlap_us": 1.1745454519987106,
+        "mte3_vector_overlap_us": 6.352727323770523
+      },
+      "core5.veccore0": {
+        "vector_us": 58.77636432647705,
+        "mte2_us": 1.2721212059259415,
+        "mte3_us": 6.184848494827747,
+        "mte2_vector_overlap_us": 1.1381818056106567,
+        "mte3_vector_overlap_us": 6.050909094512463
+      },
+      "core5.veccore1": {
+        "vector_us": 54.10727149248123,
+        "mte2_us": 1.366666667163372,
+        "mte3_us": 6.126666635274887,
+        "mte2_vector_overlap_us": 1.1624242439866066,
+        "mte3_vector_overlap_us": 5.979999974370003
+      }
+    },
+    "aic": {
+      "core0.cubecore": {
+        "cube_us": 44.51393812894821,
+        "fixpipe_us": 48.06181812286377,
+        "mte1_us": 7.350303091108799,
+        "mte1_cube_overlap_us": 4.03939351439476
+      },
+      "core1.cubecore": {
+        "cube_us": 39.10242313146591,
+        "fixpipe_us": 41.95272687077522,
+        "mte1_us": 6.4624242931604385,
+        "mte1_cube_overlap_us": 3.2303107529878616
+      },
+      "core2.cubecore": {
+        "cube_us": 40.60302913188934,
+        "fixpipe_us": 43.541817754507065,
+        "mte1_us": 6.631515212357044,
+        "mte1_cube_overlap_us": 3.3363542184233665
+      },
+      "core3.cubecore": {
+        "cube_us": 40.782423079013824,
+        "fixpipe_us": 43.930303037166595,
+        "mte1_us": 6.6939394399523735,
+        "mte1_cube_overlap_us": 3.4048527106642723
+      },
+      "core4.cubecore": {
+        "cube_us": 43.364847242832184,
+        "fixpipe_us": 46.44666624069214,
+        "mte1_us": 7.1345455050468445,
+        "mte1_cube_overlap_us": 3.5757608488202095
+      },
+      "core5.cubecore": {
+        "cube_us": 44.22060477733612,
+        "fixpipe_us": 48.26242399215698,
+        "mte1_us": 7.237575821578503,
+        "mte1_cube_overlap_us": 3.563025563955307
+      }
+    }
+  },
+  "P3": {
+    "source": "/home/sym/dyw/indexer-sim-r11.iAQUfy99/onboard-p3/OPPROF_20261130143614_CSEGTJPXJWWXLFRV",
+    "task_us": 146.527008,
+    "clock_mhz": 1650,
+    "cube_blocks": 36,
+    "aiv_blocks": 72,
+    "aic_sample_count": 6,
+    "aiv_sample_count": 12,
+    "vector_active_us_min_median_max": [
+      101.93454426527023,
+      112.69999971985817,
+      126.35697165131569
+    ],
+    "cube_active_us_min_median_max": [
+      77.11333113908768,
+      85.79908841848373,
+      97.38242149353027
+    ],
+    "mte2_vector_overlap_pct": 91.18864694906426,
+    "mte3_vector_overlap_pct": 98.64596232737016,
+    "aiv": {
+      "core0.veccore0": {
+        "vector_us": 121.58484637737274,
+        "mte2_us": 4.723030276596546,
+        "mte3_us": 14.447272881865501,
+        "mte2_vector_overlap_us": 4.337575823068619,
+        "mte3_vector_overlap_us": 14.311515301465988
+      },
+      "core0.veccore1": {
+        "vector_us": 121.22545337677002,
+        "mte2_us": 4.502424255013466,
+        "mte3_us": 14.890909180045128,
+        "mte2_vector_overlap_us": 4.203030303120613,
+        "mte3_vector_overlap_us": 14.738787963986397
+      },
+      "core1.veccore0": {
+        "vector_us": 106.35636484622955,
+        "mte2_us": 4.301212139427662,
+        "mte3_us": 11.609091028571129,
+        "mte2_vector_overlap_us": 3.9793939664959908,
+        "mte3_vector_overlap_us": 11.466060727834702
+      },
+      "core1.veccore1": {
+        "vector_us": 106.44060778617859,
+        "mte2_us": 4.305454544723034,
+        "mte3_us": 11.800606191158295,
+        "mte2_vector_overlap_us": 4.0539393946528435,
+        "mte3_vector_overlap_us": 11.643636494874954
+      },
+      "core2.veccore0": {
+        "vector_us": 110.33515310287476,
+        "mte2_us": 4.1824242398142815,
+        "mte3_us": 10.806060552597046,
+        "mte2_vector_overlap_us": 3.9157575592398643,
+        "mte3_vector_overlap_us": 10.669696912169456
+      },
+      "core2.veccore1": {
+        "vector_us": 109.69030439853668,
+        "mte2_us": 4.330302998423576,
+        "mte3_us": 11.496363572776318,
+        "mte2_vector_overlap_us": 4.029696926474571,
+        "mte3_vector_overlap_us": 11.347878716886044
+      },
+      "core3.veccore0": {
+        "vector_us": 101.93454426527023,
+        "mte2_us": 3.47272726893425,
+        "mte3_us": 12.518787905573845,
+        "mte2_vector_overlap_us": 3.0496969521045685,
+        "mte3_vector_overlap_us": 12.357575789093971
+      },
+      "core3.veccore1": {
+        "vector_us": 102.98787707090378,
+        "mte2_us": 3.958787865936756,
+        "mte3_us": 11.846666797995567,
+        "mte2_vector_overlap_us": 3.6078787818551064,
+        "mte3_vector_overlap_us": 11.698181942105293
+      },
+      "core4.veccore0": {
+        "vector_us": 121.4612135887146,
+        "mte2_us": 3.3345454558730125,
+        "mte3_us": 11.813333466649055,
+        "mte2_vector_overlap_us": 2.88727255910635,
+        "mte3_vector_overlap_us": 11.647878915071487
+      },
+      "core4.veccore1": {
+        "vector_us": 121.93030440807343,
+        "mte2_us": 3.5521211847662926,
+        "mte3_us": 12.168484926223755,
+        "mte2_vector_overlap_us": 3.0297014489769936,
+        "mte3_vector_overlap_us": 11.783643752336502
+      },
+      "core5.veccore0": {
+        "vector_us": 126.35697165131569,
+        "mte2_us": 3.5624242648482323,
+        "mte3_us": 13.53999999910593,
+        "mte2_vector_overlap_us": 3.229091040790081,
+        "mte3_vector_overlap_us": 13.384242422878742
+      },
+      "core5.veccore1": {
+        "vector_us": 115.06484633684158,
+        "mte2_us": 4.121212109923363,
+        "mte3_us": 13.09575755149126,
+        "mte2_vector_overlap_us": 3.763636365532875,
+        "mte3_vector_overlap_us": 12.952727250754833
+      }
+    },
+    "aic": {
+      "core0.cubecore": {
+        "cube_us": 97.38242149353027,
+        "fixpipe_us": 105.42787855863571,
+        "mte1_us": 16.843030460178852,
+        "mte1_cube_overlap_us": 9.140619233250618
+      },
+      "core1.cubecore": {
+        "cube_us": 77.11333113908768,
+        "fixpipe_us": 83.25818115472794,
+        "mte1_us": 13.750909209251404,
+        "mte1_cube_overlap_us": 7.008457273244858
+      },
+      "core2.cubecore": {
+        "cube_us": 80.54120981693268,
+        "fixpipe_us": 86.72302955389023,
+        "mte1_us": 14.063636485487223,
+        "mte1_cube_overlap_us": 7.4775861240923405
+      },
+      "core3.cubecore": {
+        "cube_us": 80.68787652254105,
+        "fixpipe_us": 87.43454551696777,
+        "mte1_us": 14.159394066780806,
+        "mte1_cube_overlap_us": 7.766050707548857
+      },
+      "core4.cubecore": {
+        "cube_us": 90.91030031442642,
+        "fixpipe_us": 98.53878676891327,
+        "mte1_us": 15.496363766491413,
+        "mte1_cube_overlap_us": 8.073345109820366
+      },
+      "core5.cubecore": {
+        "cube_us": 96.3193911910057,
+        "fixpipe_us": 105.30424335598946,
+        "mte1_us": 16.223636511713266,
+        "mte1_cube_overlap_us": 8.446651693433523
+      }
+    }
+  }
+}

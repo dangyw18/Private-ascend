@@ -96,3 +96,4 @@ PYTHON=/path/to/venv/bin/python RUN_DIR=./indexer/measurements/950pr-run01 \
 [950DT Prefill 搬运与计算重叠](reports/2026-11-28-950dt-r8.md)
 [950DT AIV 搬运与短前缀 SIMD 对照](reports/2026-11-30-950dt-r9.md)
 [950DT Prefill 60% MFU 目标与 P1 带宽复核](reports/2026-11-30-950dt-r10.md)
+[950DT Prefill 四行 SIMD、P1 带宽实测与流水](reports/2026-11-30-950dt-r11.md)

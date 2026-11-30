@@ -1,0 +1,511 @@
+{
+  "case": "P3",
+  "shape": [
+    4,
+    2048,
+    2048,
+    1
+  ],
+  "top": 512,
+  "cores": 36,
+  "device": "Ascend950DT_9592",
+  "provenance": {
+    "timestamp_utc": "2026-11-30T13:53:42.014515+00:00",
+    "python": "3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]",
+    "git_head": null,
+    "tilelang_git": "3684ae6a7b9ef8031dfed16c59efe93e9de98c87",
+    "source_sha256": {
+      "bench.py": "9f1c6a12ebc9a7172879b7bc4597ae9c60ed60bd35c3232c177e5a27299a76a1",
+      "cases.py": "b59e87492239db5f79ce0d68b9552715a6794798e8aa68ce97eb4bbe481ae702",
+      "native_acl.py": "e5f5e6df403383ec3fa9f35ff9f6704a6dbc5d1ac323f68c7c48296e99ddbcd6",
+      "run.sh": "6a54e3ceae1a132ca03f270f5fc5a361a0adbd18c0ddad286bfe9e6dec6d4b60"
+    },
+    "arch": "dav-3510",
+    "visible_devices": "0",
+    "cann_env": null,
+    "cann_info": "2026-09-15T21:54:24+08:00 clang version 15.0.5 (clang-5c68a1cb1231 flang-5c68a1cb1231)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/sym/950dt-onboard/managed/weekly-20260916-owned-20261104/cann-9.3.0/bin",
+    "acl_library_requested": "libopapi_transformer.so"
+  },
+  "detected_aic": 36,
+  "source_sha256": {
+    "r9_prefill.py": "779664c752dd09076c016a3c51f5e52dd91ab6fa6a2911a50bc4a570dc496b90",
+    "prefill.py": "69a997d4258216db943e3d9e5ce0273d725a9d61e709d498c8a8cab0a5655df8",
+    "selection.py": "20e0b4d6de2380adb3261c9636d824b3c2c21115fc68e9468e42f734d448bc89"
+  },
+  "settings": {
+    "warmup": 5,
+    "repeat": 15,
+    "inner": 12,
+    "profile_repeat": 10
+  },
+  "variants": {
+    "r8": {
+      "bad_cpu_rows": [
+        0,
+        0
+      ],
+      "ascendc_differing_slots": 0,
+      "status": "passed",
+      "task": {
+        "r8": {
+          "mean_us": 161.7029,
+          "samples_us": [
+            162.277,
+            163.166,
+            161.365,
+            161.414,
+            161.425,
+            161.602,
+            161.525,
+            161.469,
+            161.52,
+            161.266
+          ],
+          "tasks": [
+            {
+              "name": "main_kernel",
+              "duration_us": 162.277
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 163.166
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 161.365
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 161.414
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 161.425
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 161.602
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 161.525
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 161.469
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 161.52
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 161.266
+            }
+          ]
+        }
+      }
+    },
+    "resident": {
+      "bad_cpu_rows": [
+        0,
+        0
+      ],
+      "ascendc_differing_slots": 0,
+      "status": "passed",
+      "task": {
+        "resident": {
+          "mean_us": 149.4266,
+          "samples_us": [
+            152.117,
+            148.94,
+            149.227,
+            149.263,
+            149.051,
+            148.768,
+            149.531,
+            149.327,
+            148.923,
+            149.119
+          ],
+          "tasks": [
+            {
+              "name": "main_kernel",
+              "duration_us": 152.117
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 148.94
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 149.227
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 149.263
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 149.051
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 148.768
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 149.531
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 149.327
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 148.923
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 149.119
+            }
+          ]
+        }
+      }
+    },
+    "skip-short": {
+      "bad_cpu_rows": [
+        0,
+        0
+      ],
+      "ascendc_differing_slots": 0,
+      "status": "passed",
+      "task": {
+        "skip-short": {
+          "mean_us": 159.97899999999998,
+          "samples_us": [
+            161.552,
+            159.853,
+            159.781,
+            159.57,
+            159.697,
+            160.365,
+            159.761,
+            159.965,
+            159.555,
+            159.691
+          ],
+          "tasks": [
+            {
+              "name": "main_kernel",
+              "duration_us": 161.552
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 159.853
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 159.781
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 159.57
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 159.697
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 160.365
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 159.761
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 159.965
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 159.555
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 159.691
+            }
+          ]
+        }
+      }
+    },
+    "rotate-batches": {
+      "status": "compile_error",
+      "error": "InternalError: Ascend AutoSchedule does not support synchronization between AIV0 and AIV1: uncovered AIV0.MTE3 -> AIV1.MTE3 dependency at logical distance 0. Use disjoint storage regions or an actual AIC data dependency that orders these accesses; mode-1 flags and AIC relay synchronization are not generated."
+    },
+    "r10-full": {
+      "status": "compile_error",
+      "error": "InternalError: Ascend AutoSchedule does not support synchronization between AIV0 and AIV1: uncovered AIV0.MTE3 -> AIV1.MTE3 dependency at logical distance 0. Use disjoint storage regions or an actual AIC data dependency that orders these accesses; mode-1 flags and AIC relay synchronization are not generated."
+    },
+    "ascendc": {
+      "task": {
+        "ascendc": {
+          "mean_us": 216.9219,
+          "samples_us": [
+            217.744,
+            216.949,
+            216.951,
+            215.514,
+            217.286,
+            215.558,
+            217.513,
+            216.376,
+            217.243,
+            218.085
+          ],
+          "tasks": [
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 217.744
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 216.949
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 216.951
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 215.514
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 217.286
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 215.558
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 217.513
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 216.376
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 217.243
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 218.085
+            }
+          ]
+        }
+      }
+    }
+  },
+  "event_trials": [
+    {
+      "ascendc": {
+        "mean_us": 220.2004101541307,
+        "median_us": 221.01165850957236,
+        "stdev_us": 5.865297398034655,
+        "min_us": 199.8865803082784,
+        "max_us": 225.0065008799235,
+        "samples_us": [
+          199.8865803082784,
+          220.98684310913086,
+          221.63766622543335,
+          221.55924638112387,
+          220.2369968096415,
+          225.0065008799235,
+          221.04857365290323,
+          220.5202579498291,
+          219.99025344848633,
+          221.01165850957236,
+          224.7754136721293,
+          220.4974095026652,
+          224.40749406814575,
+          221.24892473220825,
+          220.19233306248984
+        ]
+      },
+      "r8": {
+        "mean_us": 163.66437607341342,
+        "median_us": 163.46533099810281,
+        "stdev_us": 0.7299077890257082,
+        "min_us": 162.4276638031006,
+        "max_us": 165.40533304214478,
+        "samples_us": [
+          164.72341616948447,
+          163.1035010019938,
+          163.46533099810281,
+          163.3923351764679,
+          163.42674692471823,
+          162.4276638031006,
+          163.8326644897461,
+          163.28991452852884,
+          163.714329401652,
+          162.91808088620505,
+          165.40533304214478,
+          163.86016209920248,
+          163.39758038520813,
+          164.33857878049216,
+          163.67000341415405
+        ]
+      },
+      "resident": {
+        "mean_us": 151.69171690940857,
+        "median_us": 150.85808436075845,
+        "stdev_us": 2.5067538451881908,
+        "min_us": 150.26949842770895,
+        "max_us": 160.44366359710693,
+        "samples_us": [
+          150.85808436075845,
+          151.28625432650247,
+          151.42183502515158,
+          150.66183606783548,
+          150.8062481880188,
+          150.26949842770895,
+          151.30192041397095,
+          151.43624941507974,
+          150.61558286348978,
+          150.5935788154602,
+          160.44366359710693,
+          150.7876714070638,
+          150.72283148765564,
+          153.06766827901205,
+          151.1028309663137
+        ]
+      },
+      "skip-short": {
+        "mean_us": 162.22778293821548,
+        "median_us": 161.57383720080057,
+        "stdev_us": 1.3806663966353092,
+        "min_us": 161.1414154370626,
+        "max_us": 165.47433535257974,
+        "samples_us": [
+          161.97474797566733,
+          161.2314979235331,
+          161.4686648050944,
+          161.58650318781534,
+          161.32624944051108,
+          161.1414154370626,
+          165.47433535257974,
+          163.0763312180837,
+          161.39508287111917,
+          161.26583019892374,
+          164.70991571744284,
+          163.80600134531656,
+          161.9384984175364,
+          161.57383720080057,
+          161.4478329817454
+        ]
+      }
+    },
+    {
+      "ascendc": {
+        "mean_us": 253.1987812783983,
+        "median_us": 253.91008456548056,
+        "stdev_us": 13.495596481050336,
+        "min_us": 228.11766465504965,
+        "max_us": 273.36249748865765,
+        "samples_us": [
+          228.11766465504965,
+          255.79466422398886,
+          273.08515707651776,
+          241.70867602030435,
+          254.3091575304667,
+          267.4589157104492,
+          243.03442239761353,
+          237.53766218821207,
+          269.9324091275533,
+          254.18816010157266,
+          273.36249748865765,
+          253.91008456548056,
+          241.57700935999551,
+          253.89007727305093,
+          250.07516145706177
+        ]
+      },
+      "r8": {
+        "mean_us": 190.9773886203766,
+        "median_us": 191.78940852483115,
+        "stdev_us": 15.71617418065898,
+        "min_us": 163.64450256029764,
+        "max_us": 213.34524949391684,
+        "samples_us": [
+          163.64450256029764,
+          186.55749162038168,
+          206.29767576853433,
+          175.47474304835,
+          207.58575201034546,
+          209.580659866333,
+          192.50784317652383,
+          179.811159769694,
+          195.48016786575317,
+          206.9943348566691,
+          213.34524949391684,
+          191.78940852483115,
+          169.6774959564209,
+          175.63492059707642,
+          190.27942419052124
+        ]
+      },
+      "resident": {
+        "mean_us": 179.87028029229904,
+        "median_us": 180.80117305119833,
+        "stdev_us": 13.04281686012541,
+        "min_us": 159.27125016848245,
+        "max_us": 210.92575788497925,
+        "samples_us": [
+          159.27125016848245,
+          173.24292659759521,
+          194.06642516454062,
+          168.95375649134317,
+          210.92575788497925,
+          187.03709046045938,
+          181.8698247273763,
+          180.80117305119833,
+          183.00650517145792,
+          188.34932645161948,
+          171.2055802345276,
+          186.21883789698282,
+          175.99199215571085,
+          175.76309045155844,
+          161.35066747665405
+        ]
+      },
+      "skip-short": {
+        "mean_us": 194.02586221694946,
+        "median_us": 193.17458073298135,
+        "stdev_us": 12.069537181944206,
+        "min_us": 174.63499307632446,
+        "max_us": 222.4369247754415,
+        "samples_us": [
+          182.05241362253824,
+          186.42516930898032,
+          211.90007527669272,
+          185.03816922505698,
+          222.4369247754415,
+          204.39408222834268,
+          174.63499307632446,
+          185.54474910100302,
+          193.66425275802612,
+          199.16433095932007,
+          196.6710090637207,
+          195.6700086593628,
+          188.6089245478312,
+          193.17458073298135,
+          191.00824991861978
+        ]
+      }
+    }
+  ]
+}

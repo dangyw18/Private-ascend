@@ -5,27 +5,27 @@ from .selection import compact_topk_simd, store_ordered_keys
 
 
 @T.macro
-def score_query_pairs(dots, head_weight, key_scale, key_offset, packed, local_row, col, half, tile, ratio):
+def score_query_rows(dots, head_weight, key_scale, key_offset, packed, local_row, col, half, tile, ratio, vf_rows):
     mask = T.simd.pset(32)
     vectors = tile // 64
-    accum = T.simd.alloc_local((2, vectors), "float32")
+    accum = T.simd.alloc_local((vf_rows, vectors), "float32")
     scales = T.simd.alloc_local((vectors,), "float32")
     for j in T.Unroll(vectors, explicit=True):
         scales[j] = T.simd.vld(key_scale[key_offset + j * 64], "NORM")
 
-    for pair in T.serial(half // 2):
-        for q in T.Unroll(2, explicit=True):
+    for chunk in T.serial(half // vf_rows):
+        for q in T.Unroll(vf_rows, explicit=True):
             for j in T.Unroll(vectors, explicit=True):
                 accum[q, j] = T.simd.vdup(T.float32(0), "float32", mask)
         for head in T.serial(32):
-            for q in T.Unroll(2, explicit=True):
-                weight = T.simd.vld(head_weight[pair * 2 + q, head], "BRC_B32")
+            for q in T.Unroll(vf_rows, explicit=True):
+                weight = T.simd.vld(head_weight[chunk * vf_rows + q, head], "BRC_B32")
                 for j in T.Unroll(vectors, explicit=True):
-                    dot = T.simd.vld(dots[(pair * 2 + q) * 32 + head, j * 64], "NORM")
+                    dot = T.simd.vld(dots[(chunk * vf_rows + q) * 32 + head, j * 64], "NORM")
                     positive = T.simd.vmaxs(dot, T.float32(0), mask)
                     T.simd.vmula(accum[q, j], positive, weight, mask)
-        for q in T.Unroll(2, explicit=True):
-            query = pair * 2 + q
+        for q in T.Unroll(vf_rows, explicit=True):
+            query = chunk * vf_rows + q
             limit = (local_row + query + 1) // ratio
             for j in T.Unroll(vectors, explicit=True):
                 score = T.simd.vmul(accum[q, j], scales[j], mask)
@@ -37,11 +37,13 @@ def score_query_pairs(dots, head_weight, key_scale, key_offset, packed, local_ro
 
 def prefill_kernel(
     batch, rows, keys, ratio, top, launch_blocks, *,
-    resident_scales=False, simd_prefix=False, skip_short_setup=False, rotate_batches=False,
+    resident_scales=False, simd_prefix=False, skip_short_setup=False, rotate_batches=False, vf_rows=2,
 ):
     group = 8
     tile = 128
     half = group // 2
+    if vf_rows not in (2, 4):
+        raise ValueError("Prefill V1 supports two or four rows per SIMD group")
     groups_per_batch = rows // group
 
     @T.macro
@@ -99,15 +101,17 @@ def prefill_kernel(
             T.dual_copy(products, dots)
             if resident_scales:
                 with T.SimdVF():
-                    score_query_pairs(
+                    score_query_rows(
                         dots, head_weight, batch_scales, col, packed, local_row + sid * half, col, half, tile, ratio,
+                        vf_rows,
                     )
             else:
                 scales = T.alloc_shared((tile,), "float32")
                 T.copy(KS[kb], scales)
                 with T.SimdVF():
-                    score_query_pairs(
+                    score_query_rows(
                         dots, head_weight, scales, 0, packed, local_row + sid * half, col, half, tile, ratio,
+                        vf_rows,
                     )
 
         first_row = row + sid * half

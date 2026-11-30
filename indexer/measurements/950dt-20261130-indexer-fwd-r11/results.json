@@ -1,0 +1,52 @@
+{
+  "schema": "private-ascend-indexer-r10-prefill/1",
+  "device": "Ascend950DT_9592",
+  "physical_aic": 36,
+  "num_cores": 36,
+  "peak_tflops_fp8": 973,
+  "peak_gbps_hbm_nominal": 4000,
+  "cases": {
+    "P2": {
+      "returncode": 0,
+      "results": "P2/results.json"
+    },
+    "P3": {
+      "returncode": 0,
+      "results": "P3/results.json"
+    },
+    "P1": {
+      "returncode": 0,
+      "results": "P1/results.json"
+    }
+  },
+  "p1_hbm": {
+    "r8": {
+      "status": "measured",
+      "profiler_task_us": 6.63,
+      "read_bytes": 2286080.0,
+      "write_bytes": 524288.0,
+      "bandwidth_gbps": 423.8865761689291,
+      "peak_gbps": 4000,
+      "bwu_pct": 10.597164404223227,
+      "counter_unit_bytes": 1024,
+      "row_count": 108,
+      "aggregation": "lanes",
+      "memory_csv": "P1-memory-r8/OPPROF_20261130135549_REUFIJCBLYYBXQHX/Memory.csv",
+      "op_basic_info_csv": "P1-memory-r8/OPPROF_20261130135549_REUFIJCBLYYBXQHX/OpBasicInfo.csv"
+    },
+    "skip-short": {
+      "status": "measured",
+      "profiler_task_us": 5.817,
+      "read_bytes": 92672.0,
+      "write_bytes": 524288.0,
+      "bandwidth_gbps": 106.06154375107444,
+      "peak_gbps": 4000,
+      "bwu_pct": 2.651538593776861,
+      "counter_unit_bytes": 1024,
+      "row_count": 108,
+      "aggregation": "lanes",
+      "memory_csv": "P1-memory-skip-short/OPPROF_20261130135629_IFFSGXFAOWFXYMKR/Memory.csv",
+      "op_basic_info_csv": "P1-memory-skip-short/OPPROF_20261130135629_IFFSGXFAOWFXYMKR/OpBasicInfo.csv"
+    }
+  }
+}
