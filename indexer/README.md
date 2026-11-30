@@ -6,6 +6,24 @@
 
 ## 运行
 
+第十轮 Prefill 寄测直接运行以下命令。脚本从设备读取物理 Cube 核数，950PR 为 28，950DT 为 36。也可通过 `NUM_CORES=28` 或 `--r10 --cube-cores 28` 显式指定 TileLang mixed block 数。
+
+```bash
+cd indexer
+bash run.sh
+```
+
+默认跑 P1–P3。P2/P3 对照 R8、KS 常驻、跳过全短组和 P3 批次轮转等候选。P1 测 R8 与跳过全短组，并为两者采集 `msprof op Memory`。使用同卡同批的 `aclnnQuantLightningIndexerV2` 做对照。选卡或指定回传目录时可以这样运行。
+
+```bash
+NUM_CORES=28 RUN_DIR=measurements/950pr-r10 \
+  bash run.sh --r10 --device 0
+```
+
+回传该目录的 `results.json`、`summary.csv`、`P1/results.json`、`P2/results.json`、`P3/results.json`，以及两个 `P1-memory-*/OPPROF_*/` 下的 `Memory.csv` 和 `OpBasicInfo.csv`。异常时附 `run.log`。Task MFU 默认使用 950PR 28 Cube 的 756 TFLOP/s，P1 HBM BWU 以同次任务的主存读写计数、Task Duration 和 PR 的 1.6 TB/s 标称峰值计算。可用 `--r10 --help` 查看 `--cases`、`--peak-tflops`、`--hbm-gbps` 和其他参数。环境变量仍沿用下文。
+
+### 历史候选测试
+
 准备目标机的 CANN、Python 环境、PyTorch/torch_npu 和已构建的 Ascend TileLang。打包时核对的开发版本为 CANN 9.3.0 与 TileLang `3684ae6a7b9ef8031dfed16c59efe93e9de98c87`。目标为 Ascend 950 的 `dav-3510`。使用已激活的环境时，在仓库根目录执行：
 
 ```bash

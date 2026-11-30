@@ -1,4 +1,4 @@
-"""A/B test for P2 AIV key-scale residency and SIMD short-prefix writeout."""
+"""A/B test for dense prefill candidates against native V2."""
 
 import argparse
 from functools import partial
@@ -20,19 +20,25 @@ OPTIONS = {
     "resident": {"resident_scales": True},
     "simd-prefix": {"simd_prefix": True},
     "combined": {"resident_scales": True, "simd_prefix": True},
+    "skip-short": {"skip_short_setup": True},
+    "resident-skip-short": {"resident_scales": True, "skip_short_setup": True},
+    "rotate-batches": {"rotate_batches": True},
+    "r10-full": {"resident_scales": True, "skip_short_setup": True, "rotate_batches": True},
 }
 
 
-def prepare(case, device):
+def prepare(case, device, cube_cores):
     shape = cases.CASES[case - 1]
     batch, rows, keys, _ = shape
     top = min(keys, 512)
     physical = torch.npu.get_device_properties(device).multi_processor_count // 2
+    if cube_cores is not None and not 1 <= cube_cores <= physical:
+        raise ValueError(f"--cube-cores must be between 1 and the detected {physical} AICs")
     cpu = cases.make_inputs(case)
     tensors = tuple(t.npu() for t in cpu)
     q, k, qs, ks, w = tensors
     flat = q.view(-1, 128), k.view(-1, 128), qs.view(-1, 32), ks.view(-1), w.view(-1, 32)
-    return shape, top, min(physical, batch * rows // 8), cpu, tensors, flat
+    return shape, top, min(cube_cores or physical, batch * rows // 8), cpu, tensors, flat
 
 
 def bind(shape, top, cores, flat, variant):
@@ -47,7 +53,8 @@ def main():
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--case", type=int, choices=(1, 2, 3), default=2)
     parser.add_argument("--device", type=int, default=0)
-    parser.add_argument("--variants", nargs="+", choices=OPTIONS, default=list(OPTIONS))
+    parser.add_argument("--cube-cores", type=int)
+    parser.add_argument("--variants", nargs="+", choices=OPTIONS, default=["r8", "resident", "simd-prefix", "combined"])
     parser.add_argument("--launch-only", action="store_true", help="One variant for msprof op")
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--repeat", type=int, default=15)
@@ -55,7 +62,7 @@ def main():
     parser.add_argument("--profile-repeat", type=int, default=10)
     args = parser.parse_args()
     torch.npu.set_device(args.device)
-    shape, top, cores, cpu, tensors, flat = prepare(args.case, args.device)
+    shape, top, cores, cpu, tensors, flat = prepare(args.case, args.device, args.cube_cores)
 
     if args.launch_only:
         if len(args.variants) != 1:
@@ -107,6 +114,7 @@ def main():
         report = {
             "case": f"P{args.case}", "shape": shape, "top": top, "cores": cores,
             "device": torch.npu.get_device_name(args.device), "provenance": bench.provenance(),
+            "detected_aic": torch.npu.get_device_properties(args.device).multi_processor_count // 2,
             "source_sha256": {file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in sources},
             "settings": {"warmup": args.warmup, "repeat": args.repeat, "inner": args.inner,
                          "profile_repeat": args.profile_repeat},
