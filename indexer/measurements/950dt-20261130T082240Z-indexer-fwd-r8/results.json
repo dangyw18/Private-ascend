@@ -1,0 +1,1184 @@
+{
+  "schema": "private-ascend-indexer-fwd-benchmark/1",
+  "device": "Ascend950DT_9592",
+  "cube_cores": 36,
+  "provenance": {
+    "timestamp_utc": "2026-11-30T08:22:40.324881+00:00",
+    "python": "3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]",
+    "git_head": null,
+    "tilelang_git": "3684ae6a7b9ef8031dfed16c59efe93e9de98c87",
+    "source_sha256": {
+      "bench.py": "9f1c6a12ebc9a7172879b7bc4597ae9c60ed60bd35c3232c177e5a27299a76a1",
+      "cases.py": "b59e87492239db5f79ce0d68b9552715a6794798e8aa68ce97eb4bbe481ae702",
+      "native_acl.py": "e5f5e6df403383ec3fa9f35ff9f6704a6dbc5d1ac323f68c7c48296e99ddbcd6",
+      "run.sh": "b0964309b551eb533096d0db32077b5cbc64fa4c649c4ad406241872637a47cf"
+    },
+    "arch": "dav-3510",
+    "visible_devices": "0",
+    "cann_env": null,
+    "cann_info": "2026-09-15T21:54:24+08:00 clang version 15.0.5 (clang-5c68a1cb1231 flang-5c68a1cb1231)\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /home/sym/950dt-onboard/managed/weekly-20260916-owned-20261104/cann-9.3.0/bin",
+    "acl_library_requested": "libopapi_transformer.so",
+    "torch": "2.13.0+cpu",
+    "torch_npu": "2.13.0.rc1",
+    "delivery_sha256": {
+      "__init__.py": "69a9b32361d15dec47dec05b02df0b5c0e3e75f8983e47aa64437be96becfc00",
+      "decode.py": "53b3c22a45b4732fde2d5b8280c77beca0fffc0ef1bd4929a9f64fc6bbfb6ce7",
+      "prefill.py": "427b0790cc3f9f3f977011a1d379402e9ab4253d258aaaa9b0ffabb6a1cb3b3b",
+      "run.py": "8f6191eb48afba092a721508d10ad3645101425b2e156c6378d276d18f3cd45b",
+      "selection.py": "20e0b4d6de2380adb3261c9636d824b3c2c21115fc68e9468e42f734d448bc89"
+    }
+  },
+  "settings": {
+    "cases": [
+      "P1",
+      "P2",
+      "P3",
+      "P4",
+      "P5",
+      "P6",
+      "P7",
+      "P8"
+    ],
+    "device": 0,
+    "cube_cores": null,
+    "warmup": 5,
+    "repeat": 10,
+    "inner": 8,
+    "profile_repeat": 5,
+    "peak_tflops": 973
+  },
+  "cases": [
+    {
+      "case": "P1",
+      "phase": "prefill",
+      "shape": [
+        1,
+        512,
+        256,
+        2
+      ],
+      "top": 256,
+      "cpu_bad_rows": [
+        0,
+        0
+      ],
+      "ascendc_differing_slots": 0,
+      "useful_qk_flops": 2097152,
+      "event": {
+        "tilelang": {
+          "mean_us": 24.363824725151062,
+          "median_us": 23.940186947584152,
+          "stdev_us": 2.0181696397120468,
+          "min_us": 22.30837568640709,
+          "max_us": 28.276624158024788,
+          "samples_us": [
+            28.276624158024788,
+            24.512749165296555,
+            22.653499618172646,
+            26.439374312758446,
+            22.30837568640709,
+            25.29212459921837,
+            22.83562533557415,
+            25.6157498806715,
+            22.336499765515327,
+            23.36762472987175
+          ]
+        },
+        "ascendc": {
+          "mean_us": 37.275462225079536,
+          "median_us": 37.44162432849407,
+          "stdev_us": 1.3409243938096689,
+          "min_us": 35.15600040555,
+          "max_us": 39.91337493062019,
+          "samples_us": [
+            39.91337493062019,
+            37.610750645399094,
+            37.72112354636192,
+            37.216123193502426,
+            36.86612471938133,
+            37.47887536883354,
+            37.4043732881546,
+            35.36812588572502,
+            38.01975026726723,
+            35.15600040555
+          ]
+        }
+      },
+      "event_speedup": 1.5299511733311577,
+      "task": {
+        "tilelang": {
+          "mean_us": 5.183400000000001,
+          "samples_us": [
+            6.631,
+            4.739,
+            4.705,
+            5.43,
+            4.412
+          ],
+          "tasks": [
+            {
+              "name": "main_kernel",
+              "duration_us": 6.631
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 4.739
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 4.705
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 5.43
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 4.412
+            }
+          ]
+        },
+        "ascendc": {
+          "mean_us": 10.3216,
+          "samples_us": [
+            9.822,
+            10.492,
+            10.27,
+            11.472,
+            9.552
+          ],
+          "tasks": [
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 9.822
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 10.492
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 10.27
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 11.472
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 9.552
+            }
+          ]
+        }
+      },
+      "task_speedup": 1.9912798549214799,
+      "task_mfu_pct": {
+        "tilelang": 0.0415817099102951,
+        "ascendc": 0.020881901560709935
+      }
+    },
+    {
+      "case": "P2",
+      "phase": "prefill",
+      "shape": [
+        1,
+        4096,
+        2048,
+        2
+      ],
+      "top": 512,
+      "cpu_bad_rows": [
+        0,
+        0
+      ],
+      "ascendc_differing_slots": 0,
+      "useful_qk_flops": 32216449024,
+      "event": {
+        "tilelang": {
+          "mean_us": 78.71192321181297,
+          "median_us": 78.75937223434448,
+          "stdev_us": 0.7110969077994335,
+          "min_us": 77.81137526035309,
+          "max_us": 80.17662167549133,
+          "samples_us": [
+            80.17662167549133,
+            79.38462495803833,
+            77.9772475361824,
+            78.83112132549286,
+            78.25774699449539,
+            78.88337224721909,
+            77.81137526035309,
+            78.94362509250641,
+            78.16587388515472,
+            78.6876231431961
+          ]
+        },
+        "ascendc": {
+          "mean_us": 126.94057673215866,
+          "median_us": 126.90800428390503,
+          "stdev_us": 0.6563394459400504,
+          "min_us": 126.0250061750412,
+          "max_us": 128.08512151241302,
+          "samples_us": [
+            127.45638191699982,
+            126.52938067913055,
+            127.21875309944153,
+            127.10288166999817,
+            128.08512151241302,
+            126.0250061750412,
+            126.71312689781189,
+            126.48461759090424,
+            127.57575511932373,
+            126.21474266052246
+          ]
+        }
+      },
+      "event_speedup": 1.6127236072045004,
+      "task": {
+        "tilelang": {
+          "mean_us": 76.4932,
+          "samples_us": [
+            78.61,
+            75.986,
+            75.956,
+            75.958,
+            75.956
+          ],
+          "tasks": [
+            {
+              "name": "main_kernel",
+              "duration_us": 78.61
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 75.986
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 75.956
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 75.958
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 75.956
+            }
+          ]
+        },
+        "ascendc": {
+          "mean_us": 124.0248,
+          "samples_us": [
+            128.5,
+            123.474,
+            122.536,
+            123.184,
+            122.43
+          ],
+          "tasks": [
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 128.5
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 123.474
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 122.536
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 123.184
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 122.43
+            }
+          ]
+        }
+      },
+      "task_speedup": 1.62138333864971,
+      "task_mfu_pct": {
+        "tilelang": 43.28545629100758,
+        "ascendc": 26.696620878721845
+      }
+    },
+    {
+      "case": "P3",
+      "phase": "prefill",
+      "shape": [
+        4,
+        2048,
+        2048,
+        1
+      ],
+      "top": 512,
+      "cpu_bad_rows": [
+        0,
+        0
+      ],
+      "ascendc_differing_slots": 0,
+      "useful_qk_flops": 64466452480,
+      "event": {
+        "tilelang": {
+          "mean_us": 164.60823863744736,
+          "median_us": 164.4444391131401,
+          "stdev_us": 1.322195826005328,
+          "min_us": 163.1779968738556,
+          "max_us": 167.08500683307648,
+          "samples_us": [
+            165.30662775039673,
+            166.28199815750122,
+            163.24011981487274,
+            164.8462563753128,
+            163.1779968738556,
+            167.08500683307648,
+            164.622500538826,
+            164.01274502277374,
+            163.24275732040405,
+            164.26637768745422
+          ]
+        },
+        "ascendc": {
+          "mean_us": 218.90197545289993,
+          "median_us": 218.88994425535202,
+          "stdev_us": 1.351385420424826,
+          "min_us": 217.21161901950836,
+          "max_us": 221.11912071704865,
+          "samples_us": [
+            220.1482504606247,
+            218.09500455856323,
+            221.11912071704865,
+            217.85825490951538,
+            219.02987360954285,
+            217.25687384605408,
+            220.52086889743805,
+            218.7768816947937,
+            219.00300681591034,
+            217.21161901950836
+          ]
+        }
+      },
+      "event_speedup": 1.3298360839340218,
+      "task": {
+        "tilelang": {
+          "mean_us": 161.6652,
+          "samples_us": [
+            165.567,
+            161.116,
+            160.332,
+            160.363,
+            160.948
+          ],
+          "tasks": [
+            {
+              "name": "main_kernel",
+              "duration_us": 165.567
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 161.116
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 160.332
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 160.363
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 160.948
+            }
+          ]
+        },
+        "ascendc": {
+          "mean_us": 215.73359999999997,
+          "samples_us": [
+            227.443,
+            214.499,
+            212.671,
+            212.159,
+            211.896
+          ],
+          "tasks": [
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 227.443
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 214.499
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 212.671
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 212.159
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 211.896
+            }
+          ]
+        }
+      },
+      "task_speedup": 1.3344467454962476,
+      "task_mfu_pct": {
+        "tilelang": 40.983060575071114,
+        "ascendc": 30.711649388324247
+      }
+    },
+    {
+      "case": "P4",
+      "phase": "decode",
+      "shape": [
+        1,
+        1,
+        2048,
+        1
+      ],
+      "top": 512,
+      "cpu_bad_rows": [
+        0,
+        0
+      ],
+      "ascendc_differing_slots": 0,
+      "useful_qk_flops": 16777216,
+      "event": {
+        "tilelang": {
+          "mean_us": 75.83787441253662,
+          "median_us": 76.20318606495857,
+          "stdev_us": 2.3456946367279907,
+          "min_us": 72.42437452077866,
+          "max_us": 79.31337505578995,
+          "samples_us": [
+            79.31337505578995,
+            77.23512500524521,
+            76.57687366008759,
+            75.82949846982956,
+            72.94125109910965,
+            75.46649873256683,
+            73.19187372922897,
+            77.05699652433395,
+            72.42437452077866,
+            78.34287732839584
+          ]
+        },
+        "ascendc": {
+          "mean_us": 72.41547480225563,
+          "median_us": 71.56281173229218,
+          "stdev_us": 1.8683542234850328,
+          "min_us": 70.1955035328865,
+          "max_us": 75.33712685108185,
+          "samples_us": [
+            74.75549727678299,
+            70.57824730873108,
+            75.33712685108185,
+            70.1955035328865,
+            74.18525218963623,
+            71.3457465171814,
+            73.5969990491867,
+            71.08412683010101,
+            71.29637151956558,
+            71.77987694740295
+          ]
+        }
+      },
+      "event_speedup": 0.9548721580504208,
+      "task": {
+        "tilelang": {
+          "mean_us": 3.5254,
+          "samples_us": [
+            3.995,
+            3.412,
+            3.383,
+            3.439,
+            3.3979999999999997
+          ],
+          "tasks": [
+            {
+              "name": "main_kernel",
+              "duration_us": 2.608
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 1.387
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 2.102
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 1.31
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 2.082
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 1.301
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 2.126
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 1.313
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 2.094
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 1.304
+            }
+          ]
+        },
+        "ascendc": {
+          "mean_us": 9.800799999999999,
+          "samples_us": [
+            10.301,
+            9.914,
+            9.564,
+            9.586,
+            9.639
+          ],
+          "tasks": [
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 10.301
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 9.914
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 9.564
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 9.586
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 9.639
+            }
+          ]
+        }
+      },
+      "task_speedup": 2.7800533272820105,
+      "task_mfu_pct": {
+        "tilelang": 0.48910111794184746,
+        "ascendc": 0.1759322791192749
+      }
+    },
+    {
+      "case": "P5",
+      "phase": "decode",
+      "shape": [
+        16,
+        1,
+        2048,
+        2
+      ],
+      "top": 512,
+      "cpu_bad_rows": [
+        0,
+        0
+      ],
+      "ascendc_differing_slots": 0,
+      "useful_qk_flops": 268435456,
+      "event": {
+        "tilelang": {
+          "mean_us": 42.52328723669052,
+          "median_us": 42.708687484264374,
+          "stdev_us": 1.4338493502166862,
+          "min_us": 40.13187438249588,
+          "max_us": 45.609500259160995,
+          "samples_us": [
+            45.609500259160995,
+            42.19862446188927,
+            41.064124554395676,
+            41.95087403059006,
+            40.13187438249588,
+            42.75599867105484,
+            42.71162673830986,
+            43.13887655735016,
+            42.96562448143959,
+            42.70574823021889
+          ]
+        },
+        "ascendc": {
+          "mean_us": 40.294912457466125,
+          "median_us": 40.00093787908554,
+          "stdev_us": 1.7594660067740404,
+          "min_us": 38.016874343156815,
+          "max_us": 42.739126831293106,
+          "samples_us": [
+            41.57475009560585,
+            42.22562536597252,
+            40.58212414383888,
+            38.016874343156815,
+            39.4197516143322,
+            39.059873670339584,
+            42.739126831293106,
+            39.04924914240837,
+            42.059123516082764,
+            38.222625851631165
+          ]
+        }
+      },
+      "event_speedup": 0.9475963660377207,
+      "task": {
+        "tilelang": {
+          "mean_us": 6.928999999999999,
+          "samples_us": [
+            8.321,
+            6.616999999999999,
+            6.579,
+            6.504,
+            6.6240000000000006
+          ],
+          "tasks": [
+            {
+              "name": "main_kernel",
+              "duration_us": 6.489
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 1.832
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 5.076
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 1.541
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 5.029
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 1.55
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 4.933
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 1.571
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 5.081
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 1.543
+            }
+          ]
+        },
+        "ascendc": {
+          "mean_us": 11.757200000000001,
+          "samples_us": [
+            11.971,
+            11.97,
+            11.53,
+            11.513,
+            11.802
+          ],
+          "tasks": [
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 11.971
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 11.97
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 11.53
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 11.513
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 11.802
+            }
+          ]
+        }
+      },
+      "task_speedup": 1.6968105065666044,
+      "task_mfu_pct": {
+        "tilelang": 3.981589450003612,
+        "ascendc": 2.3465139062935925
+      }
+    },
+    {
+      "case": "P6",
+      "phase": "decode",
+      "shape": [
+        1,
+        1,
+        32768,
+        2
+      ],
+      "top": 512,
+      "cpu_bad_rows": [
+        0,
+        0
+      ],
+      "ascendc_differing_slots": 0,
+      "useful_qk_flops": 268435456,
+      "event": {
+        "tilelang": {
+          "mean_us": 47.121262177824974,
+          "median_us": 47.51900024712086,
+          "stdev_us": 2.26866680996778,
+          "min_us": 44.42274942994118,
+          "max_us": 50.0476248562336,
+          "samples_us": [
+            50.0476248562336,
+            47.48475179076195,
+            45.23962363600731,
+            47.57799953222275,
+            44.68037560582161,
+            49.5658740401268,
+            44.637374579906464,
+            50.00299960374832,
+            44.42274942994118,
+            47.55324870347977
+          ]
+        },
+        "ascendc": {
+          "mean_us": 45.57632505893707,
+          "median_us": 45.69056257605553,
+          "stdev_us": 1.3945691757226162,
+          "min_us": 43.46099868416786,
+          "max_us": 47.4185012280941,
+          "samples_us": [
+            46.810124069452286,
+            45.642249286174774,
+            46.665750443935394,
+            43.99212449789047,
+            47.4185012280941,
+            43.46099868416786,
+            46.96812480688095,
+            44.90237683057785,
+            45.73887586593628,
+            44.16412487626076
+          ]
+        }
+      },
+      "event_speedup": 0.9672135879328178,
+      "task": {
+        "tilelang": {
+          "mean_us": 10.2392,
+          "samples_us": [
+            11.217,
+            9.884,
+            10.142,
+            9.852,
+            10.100999999999999
+          ],
+          "tasks": [
+            {
+              "name": "main_kernel",
+              "duration_us": 5.222
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 5.995
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 4.215
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 5.669
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 4.285
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 5.857
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 4.18
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 5.672
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 4.253
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 5.848
+            }
+          ]
+        },
+        "ascendc": {
+          "mean_us": 13.3336,
+          "samples_us": [
+            13.016,
+            14.098,
+            13.005,
+            13.631,
+            12.918
+          ],
+          "tasks": [
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 13.016
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 14.098
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 13.005
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 13.631
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 12.918
+            }
+          ]
+        }
+      },
+      "task_speedup": 1.3022111102429879,
+      "task_mfu_pct": {
+        "tilelang": 2.6943934388502053,
+        "ascendc": 2.0690911156083147
+      }
+    },
+    {
+      "case": "P7",
+      "phase": "decode",
+      "shape": [
+        1,
+        1,
+        32768,
+        1
+      ],
+      "top": 512,
+      "cpu_bad_rows": [
+        0,
+        0
+      ],
+      "ascendc_differing_slots": 0,
+      "useful_qk_flops": 268435456,
+      "event": {
+        "tilelang": {
+          "mean_us": 42.89531223475933,
+          "median_us": 43.13431307673454,
+          "stdev_us": 1.0379867140624182,
+          "min_us": 41.44199937582016,
+          "max_us": 44.01462525129318,
+          "samples_us": [
+            43.87737438082695,
+            44.01462525129318,
+            41.50474816560745,
+            43.189000338315964,
+            41.59975051879883,
+            43.07962581515312,
+            41.44199937582016,
+            43.52687671780586,
+            42.72512346506119,
+            43.9939983189106
+          ]
+        },
+        "ascendc": {
+          "mean_us": 41.094449907541275,
+          "median_us": 40.96362553536892,
+          "stdev_us": 1.2836532733708914,
+          "min_us": 39.37150165438652,
+          "max_us": 43.04887354373932,
+          "samples_us": [
+            43.04887354373932,
+            40.05350172519684,
+            41.88625141978264,
+            40.27850180864334,
+            42.0638732612133,
+            39.37150165438652,
+            42.548373341560364,
+            40.07687419652939,
+            41.6487492620945,
+            39.96799886226654
+          ]
+        }
+      },
+      "event_speedup": 0.9580172696409758,
+      "task": {
+        "tilelang": {
+          "mean_us": 9.872800000000002,
+          "samples_us": [
+            10.457,
+            9.828,
+            9.615,
+            9.817,
+            9.647
+          ],
+          "tasks": [
+            {
+              "name": "main_kernel",
+              "duration_us": 4.632
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 5.825
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 3.904
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 5.924
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 3.892
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 5.723
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 3.897
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 5.92
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 3.92
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 5.727
+            }
+          ]
+        },
+        "ascendc": {
+          "mean_us": 12.9846,
+          "samples_us": [
+            12.15,
+            14.105,
+            12.664,
+            13.129,
+            12.875
+          ],
+          "tasks": [
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 12.15
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 14.105
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 12.664
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 13.129
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 12.875
+            }
+          ]
+        }
+      },
+      "task_speedup": 1.3151892067093427,
+      "task_mfu_pct": {
+        "tilelang": 2.794387944562335,
+        "ascendc": 2.1247041340568846
+      }
+    },
+    {
+      "case": "P8",
+      "phase": "decode",
+      "shape": [
+        1,
+        1,
+        32768,
+        1
+      ],
+      "top": 512,
+      "cpu_bad_rows": [
+        0,
+        0
+      ],
+      "ascendc_differing_slots": 0,
+      "useful_qk_flops": 268435456,
+      "event": {
+        "tilelang": {
+          "mean_us": 43.01728717982769,
+          "median_us": 42.92256198823452,
+          "stdev_us": 1.462119652244067,
+          "min_us": 41.14612564444542,
+          "max_us": 45.28075084090233,
+          "samples_us": [
+            45.28075084090233,
+            43.09049993753433,
+            42.16412454843521,
+            43.755125254392624,
+            41.791874915361404,
+            42.75462403893471,
+            41.14612564444542,
+            43.55499893426895,
+            41.40712320804596,
+            45.22762447595596
+          ]
+        },
+        "ascendc": {
+          "mean_us": 41.45463779568672,
+          "median_us": 41.60256311297417,
+          "stdev_us": 0.8727595340207404,
+          "min_us": 40.15662521123886,
+          "max_us": 42.52837598323822,
+          "samples_us": [
+            42.27437451481819,
+            40.51212593913078,
+            42.37449914216995,
+            41.45212471485138,
+            42.01725125312805,
+            40.15662521123886,
+            41.753001511096954,
+            41.040126234292984,
+            42.52837598323822,
+            40.43787345290184
+          ]
+        }
+      },
+      "event_speedup": 0.9636739207284613,
+      "task": {
+        "tilelang": {
+          "mean_us": 9.971,
+          "samples_us": [
+            10.508,
+            9.898,
+            9.839,
+            9.773,
+            9.837
+          ],
+          "tasks": [
+            {
+              "name": "main_kernel",
+              "duration_us": 4.488
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 6.02
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 4.026
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 5.872
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 3.977
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 5.862
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 3.999
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 5.774
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 3.983
+            },
+            {
+              "name": "main_kernel",
+              "duration_us": 5.854
+            }
+          ]
+        },
+        "ascendc": {
+          "mean_us": 12.9162,
+          "samples_us": [
+            13.609,
+            12.84,
+            12.219,
+            12.858,
+            13.055
+          ],
+          "tasks": [
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 13.609
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 12.84
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 12.219
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 12.858
+            },
+            {
+              "name": "QuantLightningIndexerV2",
+              "duration_us": 13.055
+            }
+          ]
+        }
+      },
+      "task_speedup": 1.2953765921171396,
+      "task_mfu_pct": {
+        "tilelang": 2.7668672449177643,
+        "ascendc": 2.135955877043947
+      }
+    }
+  ]
+}

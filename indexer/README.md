@@ -1,5 +1,7 @@
 # Lightning Indexer 950PR 寄测
 
+最终交付统一从 [indexer_fwd](indexer_fwd/README.md) 进入，包含 prefill / decode 两个入口和八例对照。下面保留各轮候选和历史寄测的运行方法。
+
 测 FP8 稠密 QuantLightningIndexerV2。每次使用一张指定的 950PR，TileLang 与原生 ACLNN 使用同一张卡、同一批输入、同一计时器。多卡机器可用可见设备序号选择卡。950DT 的历史结果只用于参考，回传的加速比以本机原生耗时为分母。
 
 ## 运行
