@@ -1,0 +1,82 @@
+{
+  "case": "P2",
+  "tilelang_git": "3684ae6a7b9ef8031dfed16c59efe93e9de98c87",
+  "variants": {
+    "combined": {
+      "file": "/home/sym/dyw/indexer-r9.CF7tQHtH/offline-combined.asc",
+      "sha256": "1eb15888694e1800d3449f5c7d90003ac6456fd2ed7eb1673ce9bed6cd8f3611",
+      "simt_calls": 0,
+      "ks_copies": [
+        {
+          "line": 668,
+          "bytes": 8192,
+          "position": "0",
+          "ub_offset_float32": 36864
+        },
+        {
+          "line": 671,
+          "bytes": 8192,
+          "position": "0",
+          "ub_offset_float32": 36864
+        }
+      ]
+    },
+    "r8": {
+      "file": "/home/sym/dyw/indexer-r9.CF7tQHtH/offline-r8.asc",
+      "sha256": "013808047a43f14852009d67ceeda2a7768c0c6a99c049a95c1410c40dbc6742",
+      "simt_calls": 2,
+      "ks_copies": [
+        {
+          "line": 721,
+          "bytes": 512,
+          "position": "((part_1 * 128) - 128)",
+          "ub_offset_float32": 38592
+        },
+        {
+          "line": 774,
+          "bytes": 512,
+          "position": "(part_1 * 128)",
+          "ub_offset_float32": 38592
+        }
+      ]
+    },
+    "resident": {
+      "file": "/home/sym/dyw/indexer-r9.CF7tQHtH/offline-resident.asc",
+      "sha256": "1115dc6818209619340a45fc5dcb78009dd6a3aab8a591523e90baf9867e13db",
+      "simt_calls": 2,
+      "ks_copies": [
+        {
+          "line": 632,
+          "bytes": 8192,
+          "position": "0",
+          "ub_offset_float32": 36864
+        },
+        {
+          "line": 635,
+          "bytes": 8192,
+          "position": "0",
+          "ub_offset_float32": 36864
+        }
+      ]
+    },
+    "simd-prefix": {
+      "file": "/home/sym/dyw/indexer-r9.CF7tQHtH/offline-simd-prefix.asc",
+      "sha256": "74e4b6412b28f2785f4d73fc1a10be367d9dc2951f544ff598629d0a6ef11690",
+      "simt_calls": 0,
+      "ks_copies": [
+        {
+          "line": 792,
+          "bytes": 512,
+          "position": "((part_1 * 128) - 128)",
+          "ub_offset_float32": 39616
+        },
+        {
+          "line": 845,
+          "bytes": 512,
+          "position": "(part_1 * 128)",
+          "ub_offset_float32": 39616
+        }
+      ]
+    }
+  }
+}
