@@ -10,7 +10,11 @@
 | [selection.py](selection.py) | 两个阶段共用的 BF16 排序键、阈值选择与索引压缩 |
 | [run.py](run.py) | 典型用例、精度校验和同卡对照，复用父目录的用例和 AscendC 绑定 |
 
-## 规格
+## 测试规格
+
+[FP8 FWD · BSND 测试规格与全量矩阵](TEST_SPEC.md)包含 154 例，覆盖两种 head 数、Top‑K 和量化模式，以及 Prefill、Decode、投机解码和长上下文边界。下文是当前发布入口的使用范围，运行脚本默认执行 P1–P8。
+
+## 当前发布接口
 
 | 参数 | Shape | dtype | 定义 |
 |---|---|---|---|
