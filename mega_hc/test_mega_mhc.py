@@ -6,8 +6,6 @@ import sys
 HERE = os.path.dirname(os.path.realpath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
-if '/home/sym/dyw/TileKernels' not in sys.path:
-    sys.path.insert(0, '/home/sym/dyw/TileKernels')
 
 import torch
 import torch_npu  # noqa: F401

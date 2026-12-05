@@ -5,9 +5,20 @@ Reuses existing Ascend TileLang operators from TileKernels (`tile_kernels.mhc` a
 I/O layout, and numerical precision of `deep_gemm.mega_mhc`.
 """
 
+import importlib.util
+from pathlib import Path
+import sys
 from typing import Callable, Optional
 
 import torch
+
+if importlib.util.find_spec('tile_kernels') is None:
+    _repo_parent = Path(__file__).resolve().parents[2]
+    for _dir_name in ('TileKernels', 'tilekernels', 'TileKernels-ascend'):
+        _candidate = _repo_parent / _dir_name
+        if (_candidate / 'tile_kernels').is_dir():
+            sys.path.insert(0, str(_candidate))
+            break
 
 from tile_kernels.mhc import (
     mhc_post_fwd,
