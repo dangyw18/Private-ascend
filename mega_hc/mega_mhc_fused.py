@@ -143,7 +143,7 @@ def tilelang_mega_mhc_fused(
         rmsnorm_scale=rmsnorm_scale,
         with_bf16=with_bf16,
         with_fp8=with_fp8,
-        h_blk=512,
+        h_blk=1024 if hidden % 1024 == 0 else 512,
         num_vec_cores=get_num_vec_cores(),
     )
     kernel_a(
