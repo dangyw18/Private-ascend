@@ -1,21 +1,39 @@
 # `mega_mhc_final` — 自包含高性能 TileLang Mega mHC（Ascend 950DT）
 
-本目录为**完全自包含**的最简交付包（零 `TileKernels` / `DeepGEMM-Ascend` 仓库依赖，仅需 `torch`、`torch_npu`、`tilelang` 与 CANN 9.3.0），包含 4 个文件：
+本目录为**完全自包含**的最简交付包（零 `TileKernels` / `DeepGEMM-Ascend` 仓库依赖，仅需 `torch`、`torch_npu`、`tilelang` 与 CANN 9.3.0），包含 5 个文件：
 
 | 文件 | 作用 |
 |---|---|
-| `README.md` | 算子规格、输入输出、算法改写点与 `msprof op` BWU 评测说明 |
-| `mega_mhc_kernel.py` | 自包含 2 核 `@T.macro` 融合内核（`Kernel A` + `Kernel B1` + `Kernel B2`）及统一入口 `mega_mhc_fused` |
-| `test.py` | 精度验证（`--mode acc`）、`msprof op` 极简采集入口（`--mode prof`）与 CSV 自动解析（`--parse-msprof`） |
-| `run.sh` | 一键执行 `T=4096, H=7168` 精度验证 + `msprof op` 采集 + BWU 计算 |
+| `README.md` | 算子融合边界、输入输出规格、算法改写点与 `msprof op` BWU 评测说明 |
+| `mega_mhc_kernel.py` | Prefill / 训练版（大 `T` 推荐）：自包含 3 核 `@T.macro` 融合内核（`Kernel A` + `Kernel B1` + `Kernel B2`，`h_blk=1792`）及入口 `mega_mhc_fused` |
+| `mega_mhc_kernel_decode.py` | Decode 版（小 `T <= 256` 推荐）：自包含单大核 AIC+AIV `T.MixedKernel` 及入口 `mega_mhc_decode` |
+| `test.py` | 精度验证（`--mode acc`）、独立冷 L2 Event / `msprof op` 采集入口（`--mode prof`）与 CSV 自动解析（`--parse-msprof`） |
+| `run.sh` | 一键执行 `T=4096, H=7168` 精度验证 + 冷 L2 Event + `msprof op` 采集 + BWU 计算 |
 
 ---
 
-## 1. 算子规格与架构
+## 1. 算子融合边界与架构
 
-实现 DeepSeek-V4.1-Flash / `DeepGEMM-Ascend` 等价的 **Shifted Mega mHC** 端到端算子（强 Memory-Bound）：
+实现 DeepSeek-V4.1-Flash / `DeepGEMM-Ascend` 等价的 **Shifted Mega mHC** 端到端算子（强 Memory-Bound）。
 
-1. **Kernel A (`get_mhc_post_pre_norm_quant_fused_kernel_asc`, AIV 核, `h_blk=1024`)**：
+### 融合边界（跨子层边界）
+
+单次算子调用完整覆盖以下跨子层链路：
+
+```text
+上一子层输出 x + 残差流 residual
+  ──► [1] 上一子层 HC Post（更新 4 路残差流 new_residual）
+        ├──► [2a] 下一子层 HC Pre（Shifted：复用上一步预计算的 shifted_prev_mix 坍缩残差流）
+        │      ──► [3] 下一子层 RMSNorm（+ 可选 per-32 UE8M0 FP8 E4M3 量化，输出 y_bf16 / y_fp8 / y_sf）
+        └──► [2b] 下一子层 HC Mixes（基于 new_residual 计算 Prenorm GEMM + HC RMS + Split + 20 轮 Sinkhorn，
+                   产出 new_prev_mix / new_post_mix / new_comb_res_mix 供后续子层使用）
+```
+
+> **Shifted 调度说明**：`HC Pre` 消费的是上一步已算好的 `shifted_prev_mix`（打破 `HC Mixes -> HC Pre` 的串行依赖），因此主数据流（`HC Post -> HC Pre -> RMSNorm/Quant`）与系数支路（`HC Mixes`）在数学上可解耦并行，同时外部视角等价于 **上一子层 `HC Post` → 下一子层 `HC Mixes + HC Pre` → 下一子层 `RMSNorm`（+ 可选 `FP8 量化`）**。
+
+### 内部核划分（`mega_mhc_kernel.py`）
+
+1. **Kernel A (`get_mhc_post_pre_norm_quant_fused_kernel_asc`, AIV 核, `H=7168` 自动选 `h_blk=1792`)**：
    - `@T.macro mhc_post_tile_macro` (**改写点 1**): `new_residual = residual @ comb_res_mix + post_mix * x`（舍入 BF16 写回 GM）
    - `@T.macro mhc_pre_apply_tile_macro` (**改写点 2**): `norm_in = sum_m(shifted_prev_mix * new_residual)` 并同步统计 `hc_sqr_sum`
    - `@T.macro mhc_norm_quant_tile_macro` (**改写点 3**): `RMSNorm -> y_bf16` + 可选 per-32 UE8M0 `FP8 E4M3` 量化 (`y_fp8`, `y_routed_sf`)
