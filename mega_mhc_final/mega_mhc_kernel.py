@@ -16,6 +16,7 @@
 """
 
 import math
+from functools import lru_cache
 from typing import Optional
 
 from tilelang.layout import make_ascend_compact_nz_layout
@@ -56,11 +57,13 @@ def align(a: int, b: int) -> int:
 
 
 @functools.lru_cache(maxsize=None)
+@lru_cache(maxsize=4)
 def get_num_sms() -> int:
     prop = torch.npu.get_device_properties(torch.npu.current_device())
     return prop.cube_core_num
 
 
+@lru_cache(maxsize=4)
 def get_num_vec_cores() -> int:
     return get_num_sms() * 2
 
@@ -531,7 +534,14 @@ def get_mhc_post_pre_norm_quant_fused_kernel_asc(
             sf_scratch_ub = T.alloc_shared((sf_size,), T.float32)
             y_sf_ub = T.alloc_shared((sf_size,), T.uint8)
 
-            T.annotate_buffer_versions({res_ub: 2, x_ub: 2, new_res_ub: 2})
+            T.annotate_buffer_versions({
+                res_ub: 2,
+                x_ub: 2,
+                new_res_ub: 2,
+                y_bf16_ub: 2,
+                y_fp8_ub: 2,
+                y_sf_ub: 2,
+            })
 
             # 持久化循环：72 个 AIV 核均分所有 token
             for tok in T.Persistent([num_tokens], num_vec_cores, core_id, group_size=1):
@@ -539,8 +549,7 @@ def get_mhc_post_pre_norm_quant_fused_kernel_asc(
                 T.copy(post_mix[tok, 0:mhc], post_ub[0:mhc])
                 T.copy(shifted_prev_mix[tok, 0:mhc], prev_ub[0:mhc])
 
-                with T.SimdVF():
-                    S.vsts(hc_sq_out_ub[0], S.vdup(0.0, T.float32), dist='ONEPT_B32')
+
 
                 # Pass 1: 沿 H 分块执行 hc_post -> shifted hc_pre -> 累加 hc_sqr_sum
                 for tile_idx in T.serial(num_h_tiles):
@@ -566,10 +575,13 @@ def get_mhc_post_pre_norm_quant_fused_kernel_asc(
                         # 调用宏 2: shifted hc_pre + hc_sqr_sum
                         mhc_pre_apply_tile_macro(new_res_ub, prev_reg, norm_in_ub, h_off, hc_sq_acc)
 
-                        # 将当前 tile 的 hc_sqr_sum 归约并累加到 token 总和
+                        # 将当前 tile 的 hc_sqr_sum 归约并累加到 token 总和（首块直接覆写，省去额外 SimdVF）
                         tile_sq = S.vcadd(hc_sq_acc[0])
-                        prev_sq = S.vld(hc_sq_out_ub[0], dist='BRC_B32')
-                        S.vsts(hc_sq_out_ub[0], S.vadd(prev_sq, tile_sq), dist='ONEPT_B32')
+                        if tile_idx == 0:
+                            S.vsts(hc_sq_out_ub[0], tile_sq, dist='ONEPT_B32')
+                        else:
+                            prev_sq = S.vld(hc_sq_out_ub[0], dist='BRC_B32')
+                            S.vsts(hc_sq_out_ub[0], S.vadd(prev_sq, tile_sq), dist='ONEPT_B32')
 
                     T.copy(new_res_ub, new_residual[tok, 0:mhc, h_off : h_off + h_blk])
 
@@ -1354,9 +1366,21 @@ def _validate_mega_mhc_inputs(
 
 
 # =============================================================================
-# 统一调用入口: mega_mhc_fused（与 deep_gemm.mega_mhc 接口完全一致）
+# 统一调用入口: mega_mhc_fused（Workspace 复用 + 零额外分配热路径 + 最优 h_blk）
 # =============================================================================
 
+_WORKSPACE_CACHE: dict = {}
+
+
+def _choose_h_blk(hidden: int) -> int:
+    """选择整除 hidden 且不超 UB 的最大 H-tile（7168->1792, 5120->1280, 其余->1024/512）。"""
+    for cand in (1792, 1280, 1024, 512, 256):
+        if hidden % cand == 0:
+            return cand
+    return 256
+
+
+@lru_cache(maxsize=64)
 def _choose_prenorm_splits(num_tokens: int, hidden_k: int) -> int:
     num_aic_cores = get_num_sms()
     block_m = 64 if num_tokens <= 128 else 128
@@ -1367,6 +1391,29 @@ def _choose_prenorm_splits(num_tokens: int, hidden_k: int) -> int:
     while splits * 2 <= target:
         splits *= 2
     return splits
+
+
+def _get_workspace(device, num_tokens: int, hidden: int, n_splits: int, num_hc_outputs: int, need_dummy_bf16: bool, need_dummy_fp8: bool, need_sf_tmp: bool):
+    """按 (device, T, H, n_splits) 复用中间 workspace，热路径零 torch.empty 分配。"""
+    key = (str(device), num_tokens, hidden, n_splits)
+    ws = _WORKSPACE_CACHE.get(key)
+    if ws is None:
+        ws = {
+            'hc_sqr_sum': torch.empty((num_tokens,), dtype=torch.float32, device=device),
+            'out_mul_splitted': torch.empty((n_splits, num_tokens, num_hc_outputs), dtype=torch.float32, device=device),
+            'sqrsum_tmp': torch.empty((n_splits, num_tokens), dtype=torch.float32, device=device),
+            'dummy_bf16': None,
+            'dummy_fp8': None,
+            'sf_u8_tmp': None,
+        }
+        _WORKSPACE_CACHE[key] = ws
+    if need_dummy_bf16 and ws['dummy_bf16'] is None:
+        ws['dummy_bf16'] = torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device=device)
+    if need_dummy_fp8 and ws['dummy_fp8'] is None:
+        ws['dummy_fp8'] = torch.empty((num_tokens, hidden), dtype=torch.float8_e4m3fn, device=device)
+    if need_sf_tmp and ws['sf_u8_tmp'] is None:
+        ws['sf_u8_tmp'] = torch.empty((num_tokens, hidden // 32), dtype=torch.uint8, device=device)
+    return ws
 
 
 def mega_mhc_fused(
@@ -1397,66 +1444,85 @@ def mega_mhc_fused(
     y_routed_sf: Optional[torch.Tensor] = None,
     y_shared_sf: Optional[torch.Tensor] = None,
     shared_sf_block_m: int = 0,
+    validate: bool = False,
 ) -> None:
-    """执行 2 核 `@T.macro` 融合版 TileLang shifted Mega mHC。"""
-    num_tokens, hidden = _validate_mega_mhc_inputs(
-        x=x,
-        residual=residual,
-        shifted_prev_mix=shifted_prev_mix,
-        post_mix=post_mix,
-        comb_res_mix=comb_res_mix,
-        fn=fn,
-        mix_scales=mix_scales,
-        mix_bases=mix_bases,
-        hc_mult=hc_mult,
-        num_sinkhorn_iters=num_sinkhorn_iters,
-        rmsnorm_weight=rmsnorm_weight,
-        new_residual=new_residual,
-        new_prev_mix=new_prev_mix,
-        new_post_mix=new_post_mix,
-        new_comb_res_mix=new_comb_res_mix,
-        y_bf16=y_bf16,
-        y_fp8=y_fp8,
-        y_gemm_sf=y_gemm_sf,
-        y_routed_sf=y_routed_sf,
-        y_shared_sf=y_shared_sf,
-        shared_sf_block_m=shared_sf_block_m,
-    )
+    """执行 3 核 `@T.macro` 融合版 TileLang shifted Mega mHC（支持零分配热路径）。"""
+    if validate:
+        num_tokens, hidden = _validate_mega_mhc_inputs(
+            x=x,
+            residual=residual,
+            shifted_prev_mix=shifted_prev_mix,
+            post_mix=post_mix,
+            comb_res_mix=comb_res_mix,
+            fn=fn,
+            mix_scales=mix_scales,
+            mix_bases=mix_bases,
+            hc_mult=hc_mult,
+            num_sinkhorn_iters=num_sinkhorn_iters,
+            rmsnorm_weight=rmsnorm_weight,
+            new_residual=new_residual,
+            new_prev_mix=new_prev_mix,
+            new_post_mix=new_post_mix,
+            new_comb_res_mix=new_comb_res_mix,
+            y_bf16=y_bf16,
+            y_fp8=y_fp8,
+            y_gemm_sf=y_gemm_sf,
+            y_routed_sf=y_routed_sf,
+            y_shared_sf=y_shared_sf,
+            shared_sf_block_m=shared_sf_block_m,
+        )
+    else:
+        num_tokens, hidden = x.shape
+
     if num_tokens == 0:
         return
 
-    device = x.device
     hc_hidden = hc_mult * hidden
     num_hc_outputs = hc_mult * (hc_mult + 2)
     with_bf16 = y_bf16 is not None
     with_fp8 = y_fp8 is not None
-
-    # --- Kernel A: hc_post + hc_pre + hc_sqr_sum + RMSNorm + FP8 Quant ---
-    hc_sqr_sum = torch.empty((num_tokens,), dtype=torch.float32, device=device)
-    dummy_bf16 = y_bf16 if with_bf16 else torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device=device)
-    dummy_fp8 = y_fp8 if with_fp8 else torch.empty((num_tokens, hidden), dtype=torch.float8_e4m3fn, device=device)
+    n_splits = _choose_prenorm_splits(num_tokens, hc_hidden)
 
     direct_sf_target = None
     if with_fp8:
-        if y_gemm_sf is not None and y_gemm_sf.is_contiguous() and y_gemm_sf.stride(-1) == 1:
-            sf_u8 = y_gemm_sf.view(torch.uint8)
-            direct_sf_target = 'gemm'
-        elif y_routed_sf is not None and y_routed_sf.is_contiguous() and y_routed_sf.stride(-1) == 1:
-            sf_u8 = y_routed_sf.view(torch.uint8)
+        if y_routed_sf is not None and y_routed_sf.is_contiguous() and y_routed_sf.stride(-1) == 1:
             direct_sf_target = 'routed'
-        else:
-            sf_u8 = torch.empty((num_tokens, hidden // 32), dtype=torch.uint8, device=device)
-    else:
-        sf_u8 = torch.empty((num_tokens, hidden // 32), dtype=torch.uint8, device=device)
+        elif y_gemm_sf is not None and y_gemm_sf.is_contiguous() and y_gemm_sf.stride(-1) == 1:
+            direct_sf_target = 'gemm'
 
+    ws = _get_workspace(
+        x.device,
+        num_tokens,
+        hidden,
+        n_splits,
+        num_hc_outputs,
+        need_dummy_bf16=not with_bf16,
+        need_dummy_fp8=not with_fp8,
+        need_sf_tmp=(direct_sf_target is None),
+    )
+    hc_sqr_sum = ws['hc_sqr_sum']
+    out_mul_splitted = ws['out_mul_splitted']
+    sqrsum_tmp = ws['sqrsum_tmp']
+    bf16_arg = y_bf16 if with_bf16 else ws['dummy_bf16']
+    fp8_arg = y_fp8 if with_fp8 else ws['dummy_fp8']
+    if direct_sf_target == 'routed':
+        sf_u8 = y_routed_sf.view(torch.uint8)
+    elif direct_sf_target == 'gemm':
+        sf_u8 = y_gemm_sf.view(torch.uint8)
+    else:
+        sf_u8 = ws['sf_u8_tmp']
+
+    num_vec_cores = get_num_vec_cores()
+
+    # --- Kernel A: hc_post + hc_pre + hc_sqr_sum + RMSNorm + FP8 Quant ---
     kernel_a = get_mhc_post_pre_norm_quant_fused_kernel_asc(
         hidden=hidden,
         rmsnorm_eps=rmsnorm_eps,
         rmsnorm_scale=rmsnorm_scale,
         with_bf16=with_bf16,
         with_fp8=with_fp8,
-        h_blk=1024 if hidden % 1024 == 0 else 512,
-        num_vec_cores=get_num_vec_cores(),
+        h_blk=_choose_h_blk(hidden),
+        num_vec_cores=num_vec_cores,
     )
     kernel_a(
         x,
@@ -1467,8 +1533,8 @@ def mega_mhc_fused(
         rmsnorm_weight,
         new_residual,
         hc_sqr_sum,
-        dummy_bf16,
-        dummy_fp8,
+        bf16_arg,
+        fp8_arg,
         sf_u8,
     )
     if with_fp8:
@@ -1479,21 +1545,21 @@ def mega_mhc_fused(
         if y_shared_sf is not None:
             y_shared_sf[:num_tokens].copy_(sf_u8.view(y_shared_sf.dtype))
 
-    # --- Kernel B1: TF32 Cube Prenorm GEMM (new_residual.view(T, 4*H) @ fn.T) ---
-    n_splits = _choose_prenorm_splits(num_tokens, hc_hidden)
-    out_mul_splitted = torch.empty((n_splits, num_tokens, num_hc_outputs), dtype=torch.float32, device=device)
-    sqrsum_tmp = torch.empty((n_splits, num_tokens), dtype=torch.float32, device=device)
-    tf32_hc_prenorm_gemm(new_residual.view(num_tokens, hc_hidden), fn, out_mul_splitted, sqrsum_tmp, num_splits=n_splits)
+    # --- Kernel B1: TF32 Cube Prenorm GEMM (直调编译核，省去 Python 校验胶水) ---
+    x_dtype_tl = T.bfloat16 if new_residual.dtype == torch.bfloat16 else T.float32
+    cfg = get_config(num_tokens, n_splits, x_dtype_tl)
+    tf32_hc_prenorm_gemm_kernel(
+        new_residual.view(num_tokens, hc_hidden),
+        fn,
+        out_mul_splitted,
+        sqrsum_tmp,
+        cfg['block_num_tokens'],
+        cfg['num_aic_cores'],
+        cfg['x_dtype'],
+    )
 
     # --- Kernel B2: Reduce + HC RMSNorm + SplitMixes + Sinkhorn ---
-    mhc_shifted_mix_epilogue_asc(
-        out_mul_splitted,
-        hc_sqr_sum,
-        mix_scales,
-        mix_bases,
-        new_prev_mix.squeeze(-1),
-        new_post_mix.squeeze(-1),
-        new_comb_res_mix.view(num_tokens, hc_mult * hc_mult),
+    kernel_b2 = get_mhc_shifted_mix_epilogue_kernel_asc(
         rms_group_size=hc_hidden,
         hc_norm_eps=hc_norm_eps,
         hc_pre_eps=hc_pre_eps,
@@ -1503,5 +1569,14 @@ def mega_mhc_fused(
         n_splits=n_splits,
         token_block=16,
         num_stages=2,
-        num_vec_cores=get_num_vec_cores(),
+        num_vec_cores=num_vec_cores,
+    )
+    kernel_b2(
+        out_mul_splitted,
+        hc_sqr_sum,
+        mix_scales,
+        mix_bases,
+        new_prev_mix.squeeze(-1),
+        new_post_mix.squeeze(-1),
+        new_comb_res_mix.view(num_tokens, hc_mult * hc_mult),
     )

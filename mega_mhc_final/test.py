@@ -237,7 +237,7 @@ def parse_msprof(out_dir: str, T: int, H: int, spec_bw_gbps: float = 4000.0):
     print('\n--- Mega mHC End-to-End BWU Summary ---')
     print(f'  Shape:                      T={T}, H={H}, hc_mult=4 (row-major)')
     print(f'  Sum Task Duration:          {total_us:.2f} us')
-    print(f'  [1] Logical HBM (620.3 MB): {logical_mb:6.1f} MB -> Effective BW = {log_bw:7.1f} GB/s | Spec BWU (4TB/s) = {log_bw/spec_bw_gbps*100:5.1f}%')
+    print(f'  [1] Logical HBM Total:      {logical_mb:6.1f} MB -> Effective BW = {log_bw:7.1f} GB/s | Spec BWU (4TB/s) = {log_bw/spec_bw_gbps*100:5.1f}%')
     print(f'  [2] PMU Memory.csv Total:   {pmu_total_mb:6.1f} MB -> Physical  BW = {pmu_bw:7.1f} GB/s | Spec BWU (4TB/s) = {pmu_bw/spec_bw_gbps*100:5.1f}%')
 
 

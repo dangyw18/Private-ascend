@@ -14,12 +14,17 @@ echo "============================================================"
 
 echo ""
 echo "============================================================"
-echo " Step 2: msprof op 硬件采集 (T=${TOKENS}, H=${HIDDEN})"
+echo " Step 2: 独立冷 L2 Event 端到端性能测试 (T=${TOKENS}, H=${HIDDEN})"
+echo "============================================================"
+"${PYTHON}" test.py --mode prof --tokens "${TOKENS}" --hidden "${HIDDEN}" --warmup 3 --iters 7
+
+echo ""
+echo "============================================================"
+echo " Step 3: msprof op 硬件采集 (T=${TOKENS}, H=${HIDDEN})"
 echo "============================================================"
 rm -rf "${OUT_DIR}"
 mkdir -p "${OUT_DIR}"
 
-# 仅采集 mega_mhc 相关的 3 个内核，避免采集输入初始化算子
 msprof op \
   --output="${OUT_DIR}" \
   --aic-metrics=BasicInfo,Memory \
@@ -31,6 +36,6 @@ msprof op \
 
 echo ""
 echo "============================================================"
-echo " Step 3: 解析 Task Duration、Memory.csv 流量与 BWU"
+echo " Step 4: 解析 Task Duration、Memory_*.csv 流量与 BWU"
 echo "============================================================"
 "${PYTHON}" test.py --parse-msprof "${OUT_DIR}" --tokens "${TOKENS}" --hidden "${HIDDEN}"
