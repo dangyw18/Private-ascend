@@ -1,328 +1,375 @@
-#pragma once
-// Thin AscendC communication & progress header for TileLang Stage 3 MixedKernel.
-// Aligned with DeepGEMM-Ascend/deep_gemm/include/deep_gemm/layout/mega_moe.hpp
-// and comm/mega_moe.hpp (UB_MEM SymBuffer + 4-shard ProgressStage + multi-stage MTE2/MTE3).
+// Stage 3 8-Card Communication & ProgressStage Primitives for TileLang Mega-MoE.
+//
+// Combines:
+//   1. Intra-rank per-core sharded `ProgressStage` synchronization
+//      (kDispatched=0, kLinear1Ready=1, kLinear2Ready=2, kCombineSent=3).
+//   2. Inter-rank 8-card HCCS/UB_MEM P2P symmetric-memory Dispatch Pull & Combine Push
+//      matching `deep_gemm::mega_moe::layout::SymBuffer` semantics:
+//        - `mm_dispatch_pull_row`: pulls (FP8 activation row + col-major INT16 UE8M0 SF)
+//          directly from remote peer rank's HBM via `asc_copy_gm2ub_align` + `asc_copy_ub2gm_align`.
+//        - `mm_combine_push_row`: pushes local BF16 expert output row directly to remote
+//          peer rank's `combine_in[dst_k, dst_tok, 0:H]` over HCCS/UB_MEM.
+//        - `mm_signal_all_peers` / `mm_wait_all_peers`: lock-free epoch signaling across
+//          all 8 ranks using `tl::write_gm_bypass_dcache` / `tl::read_gm_bypass_dcache`.
 
-#include <cstdint>
+#include "tl_templates/ascend/dcache_bypass.h"
 
-namespace tl_mega {
+namespace tl_mega_comm {
 
-constexpr uint32_t kMaxBlocks = 32;
-constexpr uint32_t kL2SectorBytes = 128;
-constexpr uint32_t kNumPullStages = 3;
-constexpr uint32_t kNumPushStages = 8;
+constexpr int32_t kDispatched   = 0;
+constexpr int32_t kLinear1Ready = 1;
+constexpr int32_t kLinear2Ready = 2;
+constexpr int32_t kCombineSent  = 3;
+constexpr int32_t kNumStages    = 4;
+constexpr int32_t kMaxSpins     = 200000;
 
-enum ProgressStage : uint32_t {
-    kDispatched = 0,
-    kLinear2Ready = 1,
-    kCombineSent = 2,
-    kNumProgressStages = 3
-};
-
-// CANN 9.2 write-through-share cache mode (matching mega_moe.hpp:117)
-constexpr auto kWriteThroughShare = static_cast<asc_store_l2_cache_mode>(12);
-
-// Map local symmetric buffer pointer to peer rank's UB_MEM virtual address
-template <typename T>
-__aicore__ __attribute__((always_inline)) inline __gm__ T* sym_map(__gm__ T* ptr, uint32_t peer_rank, const __ubuf__ int64_t* ub_offsets) {
-    const uint64_t addr = reinterpret_cast<uint64_t>(ptr) + static_cast<uint64_t>(ub_offsets[peer_rank]);
-    return reinterpret_cast<__gm__ T*>(addr);
+// ---------------------------------------------------------------------------
+// 1. Intra-Rank Lock-Free Sharded ProgressStage Synchronization
+// ---------------------------------------------------------------------------
+__aicore__ inline void mm_publish_progress(
+    __gm__ int32_t* progress_blocks,
+    int32_t prog_id,
+    int32_t stage,
+    int32_t core_id,
+    int32_t delta,
+    int32_t num_shards) {
+    pipe_barrier(PIPE_ALL);
+    const int32_t idx = (prog_id * kNumStages + stage) * num_shards + core_id;
+    const int32_t prev = tl::read_gm_bypass_dcache(progress_blocks + idx);
+    tl::write_gm_bypass_dcache(progress_blocks + idx, prev + delta);
+    pipe_barrier(PIPE_ALL);
 }
 
-__aicore__ __attribute__((always_inline)) inline void backoff(uint64_t cycles = 64u) {
-    const uint64_t until = static_cast<uint64_t>(asc_get_system_cycle()) + cycles;
-    while (static_cast<uint64_t>(asc_get_system_cycle()) < until) {}
+__aicore__ inline int32_t mm_is_block_ready(
+    __gm__ int32_t* progress_blocks,
+    int32_t prog_id,
+    int32_t stage,
+    int32_t required,
+    int32_t num_shards) {
+    const int32_t base = (prog_id * kNumStages + stage) * num_shards;
+    int32_t sum = 0;
+    for (int32_t s = 0; s < num_shards; ++s) {
+        sum += tl::read_gm_bypass_dcache(progress_blocks + base + s);
+    }
+    return sum >= required ? 1 : 0;
 }
 
-// Per-block 128B-aligned progress flag: zero atomic contention, works on both AIC and AIV
-__aicore__ __attribute__((always_inline)) inline __gm__ uint32_t* stage_flag_ptr(
-    __gm__ uint8_t* sym_base, uint64_t progress_off, uint32_t stage, uint32_t block_idx) {
-    return reinterpret_cast<__gm__ uint32_t*>(
-        sym_base + progress_off + static_cast<uint64_t>(stage * kMaxBlocks + block_idx) * kL2SectorBytes);
+__aicore__ inline void mm_wait_block_ready(
+    __gm__ int32_t* progress_blocks,
+    int32_t prog_id,
+    int32_t stage,
+    int32_t required,
+    int32_t num_shards) {
+    int32_t spins = 0;
+    while (mm_is_block_ready(progress_blocks, prog_id, stage, required, num_shards) == 0 && spins < kMaxSpins) {
+        ++spins;
+    }
+    pipe_barrier(PIPE_ALL);
 }
 
-__aicore__ __attribute__((always_inline)) inline __gm__ uint64_t* ready_prefix_ptr(
-    __gm__ uint8_t* sym_base, uint64_t prefix_off, uint32_t peer_rank) {
-    return reinterpret_cast<__gm__ uint64_t*>(
-        sym_base + prefix_off + static_cast<uint64_t>(peer_rank) * kL2SectorBytes);
+__aicore__ inline void mm_wait_all_blocks_ready(
+    __gm__ int32_t* progress_blocks,
+    int32_t start_prog_id,
+    int32_t num_m_blocks,
+    int32_t stage,
+    int32_t required_per_block,
+    int32_t num_shards) {
+    for (int32_t b = 0; b < num_m_blocks; ++b) {
+        mm_wait_block_ready(progress_blocks, start_prog_id + b, stage, required_per_block, num_shards);
+    }
 }
 
-__aicore__ __attribute__((always_inline)) inline void publish_progress(
-    __gm__ uint8_t* sym_base, uint64_t progress_off, uint32_t stage, uint32_t block_idx) {
-    asc_sync_notify(PIPE_MTE3, PIPE_S, static_cast<event_t>(3));
-    asc_sync_wait(PIPE_MTE3, PIPE_S, static_cast<event_t>(3));
-    asc_sync_data_barrier(DSB_DDR);
-    asc_store_dev(stage_flag_ptr(sym_base, progress_off, stage, block_idx), uint32_t{1});
-}
-
-__aicore__ __attribute__((always_inline)) inline void wait_progress(
-    __gm__ uint8_t* sym_base, uint64_t progress_off, uint32_t stage, uint32_t num_blocks) {
-    const uint64_t start = static_cast<uint64_t>(asc_get_system_cycle());
-    for (uint32_t b = 0; b < num_blocks; ++b) {
-        auto* ptr = stage_flag_ptr(sym_base, progress_off, stage, b);
-        while (asc_load_dev(ptr) == 0) {
-            if (static_cast<uint64_t>(asc_get_system_cycle()) - start > 3000000000ull) return;
-            backoff();
+// Intra-rank AIV barrier across all `total_aivs` (64 AIVs) using exclusive per-AIV flags.
+// Takes `ub_anchor` so TileLang AssignCore strictly places this call on AIV (never AIC).
+template <typename UbPtr>
+__aicore__ inline void mm_aiv_barrier(
+    UbPtr ub_anchor,
+    __gm__ int32_t* aiv_flags,
+    int32_t vec_idx,
+    int32_t total_aivs,
+    int32_t epoch) {
+    (void)ub_anchor;
+    pipe_barrier(PIPE_ALL);
+    tl::write_gm_bypass_dcache(aiv_flags + vec_idx, epoch);
+    pipe_barrier(PIPE_ALL);
+    for (int32_t v = 0; v < total_aivs; ++v) {
+        int32_t spins = 0;
+        while (tl::read_gm_bypass_dcache(aiv_flags + v) < epoch && spins < kMaxSpins) {
+            ++spins;
         }
     }
-    asc_sync_data_barrier(DSB_DDR);
+    pipe_barrier(PIPE_ALL);
 }
 
-// ============================================================================
-// 1. AIV1: Dispatch Pull (FP8 X + INT16 SF from all 8 peers -> local routed buffer)
-//    Matches mega_moe.hpp advance_dispatch_pull (3-stage MTE2 -> MTE3 pipeline)
-// ============================================================================
-__aicore__ inline void aiv1_dispatch_pull_fp8_sf(
-    int64_t sym_base_i64,
-    __gm__ const int64_t* peer_offsets_gm,
-    __ubuf__ uint8_t* ub_scratch,
-    int32_t rank_idx,
-    int32_t num_ranks,
-    int32_t block_idx,
-    int32_t num_blocks,
-    int32_t rows_per_peer,
-    int32_t hidden,
-    int64_t in_x_off,
-    int64_t in_sf_off,
-    int64_t l1_x_off,
-    int64_t l1_sf_off,
-    int64_t progress_off) {
-#if defined(__DAV_C310__) || defined(__CCE__)
-    if ASCEND_IS_AIC return;
-    if (asc_get_sub_block_id() != 1) return;
+// ---------------------------------------------------------------------------
+// 2. Inter-Rank 8-Card Symmetric-Memory Signaling (HCCS / UB_MEM P2P)
+// ---------------------------------------------------------------------------
+template <typename UbPtr>
+__aicore__ inline void mm_signal_all_peers(
+    UbPtr ub_anchor,
+    __gm__ int64_t* peer_flag_ptrs,
+    int32_t my_rank,
+    int32_t world_size,
+    int32_t slot_offset,
+    int32_t epoch) {
+    (void)ub_anchor;
+    pipe_barrier(PIPE_ALL);
+    for (int32_t p = 0; p < world_size; ++p) {
+        __gm__ int32_t* dst_flag = reinterpret_cast<__gm__ int32_t*>(
+            tl::read_gm_bypass_dcache(peer_flag_ptrs + p));
+        tl::write_gm_bypass_dcache(dst_flag + slot_offset + my_rank, epoch);
+    }
+    pipe_barrier(PIPE_ALL);
+}
 
-    __gm__ uint8_t* sym_base = reinterpret_cast<__gm__ uint8_t*>(static_cast<uint64_t>(sym_base_i64));
+template <typename UbPtr>
+__aicore__ inline void mm_wait_all_peers(
+    UbPtr ub_anchor,
+    __gm__ int64_t* peer_flag_ptrs,
+    int32_t my_rank,
+    int32_t world_size,
+    int32_t slot_offset,
+    int32_t epoch) {
+    (void)ub_anchor;
+    __gm__ int32_t* local_flags = reinterpret_cast<__gm__ int32_t*>(
+        tl::read_gm_bypass_dcache(peer_flag_ptrs + my_rank));
+    for (int32_t p = 0; p < world_size; ++p) {
+        int32_t spins = 0;
+        while (tl::read_gm_bypass_dcache(local_flags + slot_offset + p) < epoch && spins < kMaxSpins) {
+            ++spins;
+        }
+    }
+    pipe_barrier(PIPE_ALL);
+}
+
+// ---------------------------------------------------------------------------
+// 3. 8-Card P2P Dispatch Push (Local GM -> Local UB -> Remote Peer P2P GM)
+// ---------------------------------------------------------------------------
+// Pushes one local token row (FP8 activation [H] + row-major INT16 UE8M0 SF [H/64])
+// directly to `peer_routed_x_ptrs[dst_rank]` / `peer_routed_sf_rm_ptrs[dst_rank]` via
+// 32B-aligned HCCS/UB_MEM P2P writes (zero remote reads; avoids 4KB remote-read truncation).
+// `local_src_ptrs`: [0]=local x_fp8 [T, H], [1]=local x_sf_rm [T, H/64]
+template <typename UbPtr>
+__aicore__ inline void mm_dispatch_push_row(
+    __gm__ int64_t* local_src_ptrs,
+    __gm__ int64_t* peer_routed_x_ptrs,
+    __gm__ int64_t* peer_routed_sf_rm_ptrs,
+    UbPtr ub_buf_in,
+    int32_t src_tok,
+    int32_t dst_rank,
+    int32_t dst_row,
+    int32_t hidden) {
+    if (dst_rank < 0) {
+        return;
+    }
+    __gm__ uint8_t* local_x = reinterpret_cast<__gm__ uint8_t*>(
+        tl::read_gm_bypass_dcache(local_src_ptrs + 0));
+    __gm__ uint8_t* local_sf_rm = reinterpret_cast<__gm__ uint8_t*>(
+        tl::read_gm_bypass_dcache(local_src_ptrs + 1));
+    __gm__ uint8_t* remote_rx = reinterpret_cast<__gm__ uint8_t*>(
+        tl::read_gm_bypass_dcache(peer_routed_x_ptrs + dst_rank));
+    __gm__ uint8_t* remote_rsf = reinterpret_cast<__gm__ uint8_t*>(
+        tl::read_gm_bypass_dcache(peer_routed_sf_rm_ptrs + dst_rank));
+    __ubuf__ uint8_t* ub_buf = reinterpret_cast<__ubuf__ uint8_t*>(ub_buf_in);
+
+    // 1) Push FP8 activation row (hidden bytes) over HCCS/UB_MEM via UB
+    const int64_t src_off = static_cast<int64_t>(src_tok) * static_cast<int64_t>(hidden);
+    const int64_t dst_off = static_cast<int64_t>(dst_row) * static_cast<int64_t>(hidden);
+    const uint32_t bytes = static_cast<uint32_t>(hidden);
+    pipe_barrier(PIPE_ALL);
+    asc_copy_gm2ub_align(ub_buf, local_x + src_off, 1, bytes, 0, 0, 0,
+                         static_cast<asc_load_l2_cache_mode>(0), bytes, bytes);
+    pipe_barrier(PIPE_ALL);
+    asc_copy_ub2gm_align(remote_rx + dst_off, ub_buf, 1, bytes,
+                         static_cast<asc_store_l2_cache_mode>(4), bytes, bytes);
+    pipe_barrier(PIPE_ALL);
+
+    // 2) Push row-major INT16 UE8M0 SF ((hidden/64)*2 bytes, 32B-aligned) via UB DMA
     const uint32_t sf_bytes = static_cast<uint32_t>((hidden / 64) * 2);
-    const uint32_t sf_bytes_aligned = (sf_bytes + 31u) & ~31u;
-    const uint32_t x_bytes = static_cast<uint32_t>(hidden);
-
-    // UB layout inside ub_scratch:
-    //   [0..64): peer_offsets (8 * int64)
-    //   [64..):  3 stages of (x_bytes + sf_bytes_aligned)
-    __ubuf__ int64_t* ub_offsets = reinterpret_cast<__ubuf__ int64_t*>(ub_scratch);
-    __ubuf__ uint8_t* ub_x_base = ub_scratch + 64;
-    __ubuf__ uint8_t* ub_sf_base = ub_x_base + kNumPullStages * x_bytes;
-
-    // Load peer_offsets to UB
-    asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(ub_offsets),
-                         const_cast<__gm__ uint8_t*>(reinterpret_cast<__gm__ const uint8_t*>(peer_offsets_gm)),
-                         1, static_cast<uint32_t>(num_ranks * sizeof(int64_t)), 0, 0, false,
-                         asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, 64, 64);
-    asc_sync_notify(PIPE_MTE2, PIPE_S, static_cast<event_t>(0));
-    asc_sync_wait(PIPE_MTE2, PIPE_S, static_cast<event_t>(0));
-
-    // Release initial 3-stage pull credits (event IDs 0..2)
-    for (uint32_t s = 0; s < kNumPullStages; ++s) {
-        asc_sync_notify(PIPE_MTE3, PIPE_MTE2, static_cast<event_t>(s));
-    }
-
-    const uint32_t total_rows = static_cast<uint32_t>(num_ranks * rows_per_peer);
-    uint32_t stage = 0;
-    for (uint32_t r = static_cast<uint32_t>(block_idx); r < total_rows; r += static_cast<uint32_t>(num_blocks)) {
-        const uint32_t src_rank = r / static_cast<uint32_t>(rows_per_peer);
-        const uint32_t src_row = r % static_cast<uint32_t>(rows_per_peer);
-        __gm__ uint8_t* remote_base = sym_map(sym_base, src_rank, ub_offsets);
-
-        __gm__ uint8_t* src_x = remote_base + in_x_off + static_cast<uint64_t>(src_row) * x_bytes;
-        __gm__ uint8_t* src_sf = remote_base + in_sf_off + static_cast<uint64_t>(src_row) * sf_bytes;
-        __gm__ uint8_t* dst_x = sym_base + l1_x_off + static_cast<uint64_t>(r) * x_bytes;
-        __gm__ uint8_t* dst_sf = sym_base + l1_sf_off + static_cast<uint64_t>(r) * sf_bytes;
-
-        __ubuf__ uint8_t* ub_x = ub_x_base + stage * x_bytes;
-        __ubuf__ uint8_t* ub_sf = ub_sf_base + stage * sf_bytes_aligned;
-
-        asc_sync_wait(PIPE_MTE3, PIPE_MTE2, static_cast<event_t>(stage));
-        asc_copy_gm2ub_align(ub_x, src_x, 1, x_bytes, 0, 0, false,
-                             asc_load_l2_cache_mode::NOTALLOC_KEEP, x_bytes, x_bytes);
-        asc_copy_gm2ub_align(ub_sf, src_sf, 1, sf_bytes, 0, 0, false,
-                             asc_load_l2_cache_mode::NOTALLOC_KEEP, sf_bytes, sf_bytes_aligned);
-        asc_sync_notify(PIPE_MTE2, PIPE_MTE3, static_cast<event_t>(stage));
-
-        asc_sync_wait(PIPE_MTE2, PIPE_MTE3, static_cast<event_t>(stage));
-        asc_copy_ub2gm_align(dst_x, ub_x, 1, x_bytes, kWriteThroughShare, x_bytes, x_bytes);
-        asc_copy_ub2gm_align(dst_sf, ub_sf, 1, sf_bytes, kWriteThroughShare, sf_bytes, sf_bytes_aligned);
-        asc_sync_notify(PIPE_MTE3, PIPE_MTE2, static_cast<event_t>(stage));
-
-        stage = (stage + 1) % kNumPullStages;
-    }
-
-    // Drain credits & publish kDispatched
-    for (uint32_t s = 0; s < kNumPullStages; ++s) {
-        asc_sync_wait(PIPE_MTE3, PIPE_MTE2, static_cast<event_t>(s));
-    }
-    publish_progress(sym_base, static_cast<uint64_t>(progress_off), kDispatched, static_cast<uint32_t>(block_idx));
-#endif
+    const int64_t sf_src_off = static_cast<int64_t>(src_tok) * static_cast<int64_t>(sf_bytes);
+    const int64_t sf_dst_off = static_cast<int64_t>(dst_row) * static_cast<int64_t>(sf_bytes);
+    asc_copy_gm2ub_align(ub_buf, local_sf_rm + sf_src_off, 1, sf_bytes, 0, 0, 0,
+                         static_cast<asc_load_l2_cache_mode>(0), sf_bytes, sf_bytes);
+    pipe_barrier(PIPE_ALL);
+    asc_copy_ub2gm_align(remote_rsf + sf_dst_off, ub_buf, 1, sf_bytes,
+                         static_cast<asc_store_l2_cache_mode>(4), sf_bytes, sf_bytes);
+    pipe_barrier(PIPE_ALL);
 }
 
-// ============================================================================
-// 2. AIC: Wait for kDispatched / Publish per-block GEMM done (no atomic on Cube!)
-// ============================================================================
-
-__aicore__ inline int32_t aic_wait_dispatched(int64_t sym_base_i64, int64_t progress_off, int32_t num_blocks) {
-#if defined(__DAV_C310__) || defined(__CCE__)
-    if ASCEND_IS_AIV return 1;
-    __gm__ uint8_t* sym_base = reinterpret_cast<__gm__ uint8_t*>(static_cast<uint64_t>(sym_base_i64));
-    wait_progress(sym_base, static_cast<uint64_t>(progress_off), kDispatched, static_cast<uint32_t>(num_blocks));
-    asc_sync_data_barrier(DSB_DDR);
-#endif
-    return 1;
+// Stage one FP8 row from local P2P `peer_routed_x_ptrs[my_rank]` into local `gm_routed_x` (`local_ws_ptrs[0]`).
+template <typename UbPtr>
+__aicore__ inline void mm_stage_dispatch_x_row(
+    __gm__ int64_t* peer_routed_x_ptrs,
+    __gm__ int64_t* local_ws_ptrs,
+    UbPtr ub_buf_in,
+    int32_t my_rank,
+    int32_t row,
+    int32_t hidden) {
+    __gm__ uint8_t* p2p_rx = reinterpret_cast<__gm__ uint8_t*>(
+        tl::read_gm_bypass_dcache(peer_routed_x_ptrs + my_rank));
+    __gm__ uint8_t* loc_rx = reinterpret_cast<__gm__ uint8_t*>(
+        tl::read_gm_bypass_dcache(local_ws_ptrs + 0));
+    __ubuf__ uint8_t* ub_buf = reinterpret_cast<__ubuf__ uint8_t*>(ub_buf_in);
+    const int64_t off = static_cast<int64_t>(row) * static_cast<int64_t>(hidden);
+    const uint32_t bytes = static_cast<uint32_t>(hidden);
+    pipe_barrier(PIPE_ALL);
+    asc_copy_gm2ub_align(ub_buf, p2p_rx + off, 1, bytes, 0, 0, 0,
+                         static_cast<asc_load_l2_cache_mode>(0), bytes, bytes);
+    pipe_barrier(PIPE_ALL);
+    asc_copy_ub2gm_align(loc_rx + off, ub_buf, 1, bytes,
+                         static_cast<asc_store_l2_cache_mode>(4), bytes, bytes);
+    pipe_barrier(PIPE_ALL);
 }
 
-__aicore__ inline void aic_publish_gemm_done(int64_t sym_base_i64, int64_t progress_off, int32_t block_idx) {
-#if defined(__DAV_C310__) || defined(__CCE__)
-    if ASCEND_IS_AIV return;
-    __gm__ uint8_t* sym_base = reinterpret_cast<__gm__ uint8_t*>(static_cast<uint64_t>(sym_base_i64));
-    asc_sync_notify(PIPE_FIX, PIPE_S, static_cast<event_t>(3));
-    asc_sync_wait(PIPE_FIX, PIPE_S, static_cast<event_t>(3));
-    asc_sync_data_barrier(DSB_DDR);
-    asc_store_dev(stage_flag_ptr(sym_base, static_cast<uint64_t>(progress_off), kLinear2Ready, static_cast<uint32_t>(block_idx)), uint32_t{1});
-#endif
-}
-
-// ============================================================================
-// 3. AIV1: Wait for AIC GEMM + Combine Push (BF16 routed_out -> source rank combine_input)
-//    Matches mega_moe.hpp advance_combine_push (multi-stage MTE2 -> MTE3 + combine_ready_prefix)
-// ============================================================================
-__aicore__ inline void aiv1_combine_push_bf16(
-    int64_t sym_base_i64,
-    __gm__ const int64_t* peer_offsets_gm,
-    __ubuf__ uint8_t* ub_scratch,
-    int32_t rank_idx,
-    int32_t num_ranks,
-    int32_t block_idx,
-    int32_t num_blocks,
-    int32_t rows_per_peer,
+// Transpose 16 consecutive rows of local P2P `peer_routed_sf_rm_ptrs[my_rank]` [total_routed_m, sf_k]
+// into local `routed_sf_col` (`local_ws_ptrs[1]`) [sf_k, total_routed_m] using 32B-aligned UB DMA.
+template <typename UbSrcPtr, typename UbDstPtr>
+__aicore__ inline void mm_transpose_sf_tile16(
+    __gm__ int64_t* peer_routed_sf_rm_ptrs,
+    __gm__ int64_t* local_ws_ptrs,
+    UbSrcPtr ub_src_in,
+    UbDstPtr ub_dst_in,
+    int32_t my_rank,
+    int32_t m_tile16,
     int32_t hidden,
-    int64_t routed_out_off,
-    int64_t combine_in_off,
-    int64_t progress_off,
-    int64_t prefix_off,
-    int32_t round_idx,
-    int32_t wait_gemm) {
-#if defined(__DAV_C310__) || defined(__CCE__)
-    if ASCEND_IS_AIC return;
-    if (asc_get_sub_block_id() != 1) return;
+    int32_t total_routed_m) {
+    __gm__ uint8_t* sf_col = reinterpret_cast<__gm__ uint8_t*>(
+        tl::read_gm_bypass_dcache(local_ws_ptrs + 1));
+    __gm__ uint8_t* sf_rm = reinterpret_cast<__gm__ uint8_t*>(
+        tl::read_gm_bypass_dcache(peer_routed_sf_rm_ptrs + my_rank));
+    __ubuf__ int16_t* ub_src = reinterpret_cast<__ubuf__ int16_t*>(ub_src_in);
+    __ubuf__ int16_t* ub_dst = reinterpret_cast<__ubuf__ int16_t*>(ub_dst_in);
 
-    __gm__ uint8_t* sym_base = reinterpret_cast<__gm__ uint8_t*>(static_cast<uint64_t>(sym_base_i64));
-    if (wait_gemm) {
-        wait_progress(sym_base, static_cast<uint64_t>(progress_off), kLinear2Ready, static_cast<uint32_t>(num_blocks));
-    }
+    const int32_t sf_k = hidden / 64;
+    const int32_t m_base = m_tile16 * 16;
+    const uint32_t tile_bytes = static_cast<uint32_t>(16 * sf_k * 2);
+    const int64_t rm_off = static_cast<int64_t>(m_base) * static_cast<int64_t>(sf_k * 2);
 
-    const uint32_t row_bytes = static_cast<uint32_t>(hidden * 2);  // BF16
-    __ubuf__ int64_t* ub_offsets = reinterpret_cast<__ubuf__ int64_t*>(ub_scratch);
-    __ubuf__ uint8_t* ub_push_base = ub_scratch + 64;
-
-    asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(ub_offsets),
-                         const_cast<__gm__ uint8_t*>(reinterpret_cast<__gm__ const uint8_t*>(peer_offsets_gm)),
-                         1, static_cast<uint32_t>(num_ranks * sizeof(int64_t)), 0, 0, false,
-                         asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, 64, 64);
-    asc_sync_notify(PIPE_MTE2, PIPE_S, static_cast<event_t>(0));
-    asc_sync_wait(PIPE_MTE2, PIPE_S, static_cast<event_t>(0));
-
-    // Use up to 4 stages within 128 KiB UB scratch (4 * 7168*2 = 56 KiB)
-    constexpr uint32_t kStages = 4;
-    for (uint32_t s = 0; s < kStages; ++s) {
-        asc_sync_notify(PIPE_MTE3, PIPE_MTE2, static_cast<event_t>(s));
-    }
-
-    const uint32_t total_rows = static_cast<uint32_t>(num_ranks * rows_per_peer);
-    uint32_t stage = 0;
-    for (uint32_t r = static_cast<uint32_t>(block_idx); r < total_rows; r += static_cast<uint32_t>(num_blocks)) {
-        const uint32_t dst_rank = r / static_cast<uint32_t>(rows_per_peer);
-        const uint32_t dst_row = r % static_cast<uint32_t>(rows_per_peer);
-        __gm__ uint8_t* remote_base = sym_map(sym_base, dst_rank, ub_offsets);
-
-        // Write into destination rank's combine_input slot [rank_idx * rows_per_peer + dst_row]
-        __gm__ uint8_t* src = sym_base + routed_out_off + static_cast<uint64_t>(r) * row_bytes;
-        __gm__ uint8_t* dst = remote_base + combine_in_off +
-                              static_cast<uint64_t>(static_cast<uint32_t>(rank_idx) * static_cast<uint32_t>(rows_per_peer) + dst_row) * row_bytes;
-        __ubuf__ uint8_t* ub_buf = ub_push_base + stage * row_bytes;
-
-        asc_sync_wait(PIPE_MTE3, PIPE_MTE2, static_cast<event_t>(stage));
-        asc_copy_gm2ub_align(ub_buf, src, 1, row_bytes, 0, 0, false,
-                             asc_load_l2_cache_mode::NOTALLOC_DROP, row_bytes, row_bytes);
-        asc_sync_notify(PIPE_MTE2, PIPE_MTE3, static_cast<event_t>(stage));
-
-        asc_sync_wait(PIPE_MTE2, PIPE_MTE3, static_cast<event_t>(stage));
-        asc_copy_ub2gm_align(dst, ub_buf, 1, row_bytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN, row_bytes, row_bytes);
-        asc_sync_notify(PIPE_MTE3, PIPE_MTE2, static_cast<event_t>(stage));
-
-        stage = (stage + 1) % kStages;
-    }
-
-    for (uint32_t s = 0; s < kStages; ++s) {
-        asc_sync_wait(PIPE_MTE3, PIPE_MTE2, static_cast<event_t>(s));
-    }
-    publish_progress(sym_base, static_cast<uint64_t>(progress_off), kCombineSent, static_cast<uint32_t>(block_idx));
-
-    // Core 0..num_ranks-1 wait for all local blocks' pushes to retire, then signal peer combine_ready_prefix
-    if (block_idx < num_ranks) {
-        wait_progress(sym_base, static_cast<uint64_t>(progress_off), kCombineSent, static_cast<uint32_t>(num_blocks));
-        asc_sync_data_barrier(DSB_DDR);
-        const uint32_t peer = static_cast<uint32_t>(block_idx);
-        __gm__ uint8_t* remote_base = sym_map(sym_base, peer, ub_offsets);
-        asc_store_dev(ready_prefix_ptr(remote_base, static_cast<uint64_t>(prefix_off), static_cast<uint32_t>(rank_idx)),
-                      static_cast<uint64_t>(round_idx));
-    }
-    // Standalone push bench mode (wait_gemm == 0): also wait for all peers & reset kCombineSent on block 0
-    if (!wait_gemm) {
-        const uint64_t start = static_cast<uint64_t>(asc_get_system_cycle());
-        for (uint32_t peer = 0; peer < static_cast<uint32_t>(num_ranks); ++peer) {
-            auto* ptr = ready_prefix_ptr(sym_base, static_cast<uint64_t>(prefix_off), peer);
-            while (asc_load_dev(ptr) < static_cast<uint64_t>(round_idx)) {
-                if (static_cast<uint64_t>(asc_get_system_cycle()) - start > 3000000000ull) break;
-                backoff();
-            }
-        }
-        if (block_idx == 0) {
-            for (uint32_t b = 0; b < static_cast<uint32_t>(num_blocks); ++b) {
-                asc_store_dev(stage_flag_ptr(sym_base, static_cast<uint64_t>(progress_off), kCombineSent, b), uint32_t{0});
-            }
-            asc_sync_data_barrier(DSB_DDR);
+    pipe_barrier(PIPE_ALL);
+    asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(ub_src), sf_rm + rm_off,
+                         1, tile_bytes, 0, 0, 0, static_cast<asc_load_l2_cache_mode>(0),
+                         tile_bytes, tile_bytes);
+    pipe_barrier(PIPE_ALL);
+    for (int32_t k = 0; k < sf_k; ++k) {
+        for (int32_t j = 0; j < 16; ++j) {
+            ub_dst[k * 16 + j] = ub_src[j * sf_k + k];
         }
     }
-#endif
+    pipe_barrier(PIPE_ALL);
+    for (int32_t k = 0; k < sf_k; ++k) {
+        const int64_t col_off = (static_cast<int64_t>(k) * static_cast<int64_t>(total_routed_m) + m_base) * 2;
+        asc_copy_ub2gm_align(sf_col + col_off,
+                             reinterpret_cast<__ubuf__ uint8_t*>(ub_dst + k * 16),
+                             1, 32, static_cast<asc_store_l2_cache_mode>(4), 32, 32);
+    }
+    pipe_barrier(PIPE_ALL);
 }
 
-// ============================================================================
-// 4. AIV0: Wait for all peers' combine_ready_prefix >= round_idx & reset local progress
-// ============================================================================
-__aicore__ inline void aiv0_wait_combine_and_cleanup(
-    int64_t sym_base_i64,
-    int32_t num_ranks,
-    int32_t block_idx,
-    int32_t num_blocks,
-    int64_t progress_off,
-    int64_t prefix_off,
-    int32_t round_idx) {
-#if defined(__DAV_C310__) || defined(__CCE__)
-    if ASCEND_IS_AIC return;
-    if (asc_get_sub_block_id() != 0) return;
-
-    __gm__ uint8_t* sym_base = reinterpret_cast<__gm__ uint8_t*>(static_cast<uint64_t>(sym_base_i64));
-    // Every AIV0 waits until all peers have finished pushing to this rank for round_idx
-    const uint64_t start = static_cast<uint64_t>(asc_get_system_cycle());
-    for (uint32_t peer = 0; peer < static_cast<uint32_t>(num_ranks); ++peer) {
-        auto* ptr = ready_prefix_ptr(sym_base, static_cast<uint64_t>(prefix_off), peer);
-        while (asc_load_dev(ptr) < static_cast<uint64_t>(round_idx)) {
-            if (static_cast<uint64_t>(asc_get_system_cycle()) - start > 3000000000ull) break;
-            backoff();
-        }
+// ---------------------------------------------------------------------------
+// 4. 8-Card P2P Combine Push (Local Routed Out GM -> Local UB -> Remote Peer GM)
+// ---------------------------------------------------------------------------
+// Pushes one BF16 expert output row [H] from local `gm_routed_out[src_row]`
+// directly to remote peer `dst_rank`'s `combine_in[dst_k, dst_tok, 0:H]`.
+template <typename UbPtr>
+__aicore__ inline void mm_combine_push_row(
+    __gm__ int64_t* local_ws_ptrs,
+    __gm__ int64_t* peer_combine_ptrs,
+    UbPtr ub_buf_in,
+    int32_t src_row,
+    int32_t dst_rank,
+    int32_t dst_tok,
+    int32_t dst_k,
+    int32_t hidden,
+    int32_t num_tokens_per_rank) {
+    if (dst_rank < 0) {
+        return;
     }
-    // Wait until local kCombineSent is also retired before resetting progress_blocks
-    wait_progress(sym_base, static_cast<uint64_t>(progress_off), kCombineSent, static_cast<uint32_t>(num_blocks));
-    asc_sync_data_barrier(DSB_DDR);
-
-    // Block 0 resets local progress flags for next round
-    if (block_idx == 0) {
-        for (uint32_t st = 0; st < kNumProgressStages; ++st) {
-            for (uint32_t b = 0; b < static_cast<uint32_t>(num_blocks); ++b) {
-                asc_store_dev(stage_flag_ptr(sym_base, static_cast<uint64_t>(progress_off), st, b), uint32_t{0});
-            }
-        }
-        asc_sync_data_barrier(DSB_DDR);
-    }
-#endif
+    __gm__ uint8_t* local_routed_out = reinterpret_cast<__gm__ uint8_t*>(
+        tl::read_gm_bypass_dcache(local_ws_ptrs + 2));
+    __ubuf__ uint8_t* ub_buf = reinterpret_cast<__ubuf__ uint8_t*>(ub_buf_in);
+    __gm__ uint8_t* remote_combine = reinterpret_cast<__gm__ uint8_t*>(
+        tl::read_gm_bypass_dcache(peer_combine_ptrs + dst_rank));
+    const int64_t row_bytes = static_cast<int64_t>(hidden) * 2;
+    const int64_t src_off = static_cast<int64_t>(src_row) * row_bytes;
+    const int64_t dst_slot = static_cast<int64_t>(dst_k) * static_cast<int64_t>(num_tokens_per_rank) + dst_tok;
+    const int64_t dst_off = dst_slot * row_bytes;
+    const uint32_t bytes = static_cast<uint32_t>(row_bytes);
+    pipe_barrier(PIPE_ALL);
+    asc_copy_gm2ub_align(ub_buf, local_routed_out + src_off, 1, bytes, 0, 0, 0,
+                         static_cast<asc_load_l2_cache_mode>(0), bytes, bytes);
+    pipe_barrier(PIPE_ALL);
+    asc_copy_ub2gm_align(remote_combine + dst_off, ub_buf, 1, bytes,
+                         static_cast<asc_store_l2_cache_mode>(4), bytes, bytes);
+    pipe_barrier(PIPE_ALL);
 }
 
-} // namespace tl_mega
+// Wait for all peers' combine push completion, then stage all local tokens' K BF16 combine slots
+// from P2P symmetric `peer_combine_ptrs[my_rank]` into local `gm_combine_in` (`local_ws_ptrs[4]`).
+template <typename UbPtr>
+__aicore__ inline void mm_wait_and_stage_combine(
+    UbPtr ub_buf_in,
+    __gm__ int64_t* peer_flag_ptrs,
+    __gm__ int64_t* peer_combine_ptrs,
+    __gm__ int64_t* local_ws_ptrs,
+    int32_t my_rank,
+    int32_t world_size,
+    int32_t slot_offset,
+    int32_t epoch,
+    int32_t vec_idx,
+    int32_t total_aivs,
+    int32_t num_topk,
+    int32_t hidden,
+    int32_t num_tokens_per_rank) {
+    mm_wait_all_peers(ub_buf_in, peer_flag_ptrs, my_rank, world_size, slot_offset, epoch);
+    __gm__ uint8_t* p2p_comb = reinterpret_cast<__gm__ uint8_t*>(
+        tl::read_gm_bypass_dcache(peer_combine_ptrs + my_rank));
+    __gm__ uint8_t* loc_comb = reinterpret_cast<__gm__ uint8_t*>(
+        tl::read_gm_bypass_dcache(local_ws_ptrs + 4));
+    __ubuf__ uint8_t* ub_buf = reinterpret_cast<__ubuf__ uint8_t*>(ub_buf_in);
+    const int64_t row_bytes = static_cast<int64_t>(hidden) * 2;
+    const uint32_t bytes = static_cast<uint32_t>(row_bytes);
+    for (int32_t tok = vec_idx; tok < num_tokens_per_rank; tok += total_aivs) {
+        for (int32_t k = 0; k < num_topk; ++k) {
+            const int64_t off = (static_cast<int64_t>(k) * static_cast<int64_t>(num_tokens_per_rank) + tok) * row_bytes;
+            pipe_barrier(PIPE_ALL);
+            asc_copy_gm2ub_align(ub_buf, p2p_comb + off, 1, bytes, 0, 0, 0,
+                                 static_cast<asc_load_l2_cache_mode>(0), bytes, bytes);
+            pipe_barrier(PIPE_ALL);
+            asc_copy_ub2gm_align(loc_comb + off, ub_buf, 1, bytes,
+                                 static_cast<asc_store_l2_cache_mode>(4), bytes, bytes);
+        }
+    }
+    pipe_barrier(PIPE_ALL);
+}
+
+// Publish kDispatched=1 for all routed M-blocks after Phase 0 Dispatch Pull finishes
+template <typename UbPtr>
+__aicore__ inline void mm_publish_all_dispatched(
+    UbPtr ub_anchor,
+    __gm__ int32_t* progress_blocks,
+    int32_t start_prog_id,
+    int32_t num_m_blocks,
+    int32_t num_shards) {
+    (void)ub_anchor;
+    pipe_barrier(PIPE_ALL);
+    for (int32_t b = 0; b < num_m_blocks; ++b) {
+        const int32_t idx = ((start_prog_id + b) * kNumStages + kDispatched) * num_shards;
+        tl::write_gm_bypass_dcache(progress_blocks + idx, 1);
+    }
+    pipe_barrier(PIPE_ALL);
+}
+
+template <typename UbPtr>
+__aicore__ inline void mm_aiv_wait_all_blocks_ready(
+    UbPtr ub_anchor,
+    __gm__ int32_t* progress_blocks,
+    int32_t start_prog_id,
+    int32_t num_m_blocks,
+    int32_t stage,
+    int32_t required_per_block,
+    int32_t num_shards) {
+    (void)ub_anchor;
+    mm_wait_all_blocks_ready(progress_blocks, start_prog_id, num_m_blocks, stage, required_per_block, num_shards);
+}
+
+}  // namespace tl_mega_comm

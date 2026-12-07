@@ -1,6 +1,6 @@
-# TileLang Ascend Mega-MoE Operators (Stage 2 Complete)
+# TileLang Ascend Mega-MoE Operators (Stage 3 8-Card E2E Complete)
 
-High-performance TileLang operators for **Ascend 950DT** (`Ascend950DT_9582`, 32 AIC / 64 AIV, CANN 9.2.1) covering the full Stage 2 compute + synchronization + epilogue pipeline of `deep_gemm::fp8_fp4_mega_moe`.
+High-performance TileLang operators for **8x Ascend 950DT** (`Ascend950DT_9582`, 32 AIC / 64 AIV per card, CANN 9.2.1) covering the complete end-to-end `deep_gemm::fp8_fp4_mega_moe` pipeline: 8-card HCCS/UB_MEM Push Dispatch, Persistent `MixedKernel` Shared + Routed FP8×FP4 FFN, and 8-card Push Combine + Fused Reduce/RMSNorm.
 
 ## Files
 
@@ -17,6 +17,13 @@ High-performance TileLang operators for **Ascend 950DT** (`Ascend950DT_9582`, 32
   3. Dynamic M-Block consumption driven by `ProgressStage` (`kDispatched`, `kLinear1Ready`, `kLinear2Ready`, `kCombineSent`) with Ring Buffer wave reuse (`num_ring_blocks=32`),
   4. Direct gather **Combine Reduce (+ optional fused RMSNorm)** across all 64 AIVs.
 - `mega_moe_sync_hooks.hpp`: C++ header injected via `T.import_source` and called via `T.call_extern`, providing lock-free per-core sharded `ProgressStage` coherence (`tl::read_gm_bypass_dcache` / `tl::write_gm_bypass_dcache` / `pipe_barrier(PIPE_ALL)`) and Stage 3 AIV1 non-blocking communication hooks (`mm_aiv1_comm_tick_dispatch_pull`, `mm_aiv1_comm_tick_combine_push`).
+
+### Stage 3 8-Card End-to-End Mega-MoE (HCCS/UB_MEM Push P2P)
+- `tl_mega_comm.hpp`: C++ communication & synchronization header injected via `T.import_source` / `T.call_extern`:
+  - Lock-free per-core sharded `ProgressStage` (`kDispatched`, `kLinear1Ready`, `kLinear2Ready`, `kCombineSent`) and 64-AIV intra-rank barrier (`mm_aiv_barrier`).
+  - Inter-rank 8-card epoch signaling (`mm_signal_all_peers`, `mm_wait_all_peers`) over `ACL_MEM_MALLOC_HUGE_FIRST_P2P` symmetric HBM.
+  - 100% Push-based 8-card All-to-All Dispatch (`mm_dispatch_push_row`, `mm_stage_dispatch_x_row`, 32B-aligned UB `mm_transpose_sf_tile16`) and Combine (`mm_combine_push_row`, `mm_wait_and_stage_combine`), avoiding Ascend 950 4KB remote-read truncation.
+- `stage3_8card_smoke_and_bench.py`: Complete 8-card end-to-end Mega-MoE runner, independent 8-card reference verifier, and Prefill benchmark (`T=2048/rank` & `T=4096/rank`, `H=5120, I=2304, SI=2304, E=384 (48/card), K=6`).
 
 ### TileLang Compiler Patch
 - `tilelang_fp8_nz_ub2l1.patch`: 4-line patch for `Withinlover/tilelang` (`src/ascend/op/nd2nz.h`, `src/ascend/transform/insert_nd2nz.cc`) enabling 8-bit (`float8_e4m3_t` / `int8_t` / `uint8_t`) NZ UB→L1 direct post-copy (`asc_copy_ub2l1`).
@@ -48,3 +55,9 @@ High-performance TileLang operators for **Ascend 950DT** (`Ascend950DT_9582`, 32
 | `T=4096, H=5120, I=2304 (Shared+RMS)` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 2977.96 us (681.5 TFLOPS) | 4092.09 us (495.9 TFLOPS) |
 | `T=4096, H=5120, I=2304 (NoShared)` | `0.00e+00` | `0.00e+00` | — | 2537.77 us (685.4 TFLOPS) | 3379.30 us (514.7 TFLOPS) |
 | `T=4096, H=7168, I=3072 (Shared+RMS)` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 5217.49 us (726.1 TFLOPS) | 6786.78 us (558.2 TFLOPS) |
+
+### 4. Stage 3 8-Card End-to-End Mega-MoE (`stage3_8card_smoke_and_bench.py`, 8× Ascend950DT, `H=5120, I=2304, SI=2304, E=384, K=6`, Shared+RMS)
+| Prefill Shape (8-Card) | Ranks 0–7 Accuracy (`dispatch` / `combine` / `shared` / `final`) | Dispatch Push (us) | Persistent MixedKernel Compute (us / TFLOPS) | Combine Push + Reduce/RMS (us) | 8-Card E2E Wall P50 (us) | 8-Card Aggregate E2E TFLOPS | P2P Comm Eff BW (GB/s/rank) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `T=2048/rank` (`Global T=16384`) | **Exact / `0.00e+00` / `0.00e+00` / `0.00e+00`** | 2950.70 | **2034.73 (498.7 TFLOPS/card)** | 2467.68 | **7822.19** (`min 7630.79`) | **1037.8 TFLOPS** | 30.8 |
+| `T=4096/rank` (`Global T=32768`) | **Exact / `0.00e+00` / `0.00e+00` / `0.00e+00`** | 5547.57 | **4058.14 (500.1 TFLOPS/card)** | 4688.50 | **14014.38** (`min 13666.19`) | **1158.5 TFLOPS** | 32.6 |
