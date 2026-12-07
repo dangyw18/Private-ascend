@@ -1,27 +1,50 @@
-# TileLang Ascend Mega-MoE Operators (FP8 × FP4)
+# TileLang Ascend Mega-MoE Operators (Stage 2 Complete)
 
-High-performance TileLang operators for Ascend 950DT (`Ascend950DT_9572`, 28 AIC / 56 AIV) targeting the compute path between Dispatch and Combine in `fp8_fp4_mega_moe`.
+High-performance TileLang operators for **Ascend 950DT** (`Ascend950DT_9582`, 32 AIC / 64 AIV, CANN 9.2.1) covering the full Stage 2 compute + synchronization + epilogue pipeline of `deep_gemm::fp8_fp4_mega_moe`.
 
 ## Files
 
+### Standalone Building-Block Operators
 - `fp8_fp4_grouped_gemm.py`: Optimized FP8 activation × Packed FP4 weight M-Grouped GEMM using AIV0 bit-shift FP4→FP8 NZ dequantization + direct `asc_copy_ub2l1` into AIC L1B + offline `+6` UE8M0 weight SF compensation.
-- `tilelang_moe_ffn.py`: Complete Dispatch-to-Combine MoE FFN (`Fused[FP8×FP4 GroupedGEMM1 + Clamp + SwiGLU + TopK Weight + FP8 Quant]` + `FP8×FP4 GroupedGEMM2`), keeping Linear1 BF16 intermediate on-chip (L0C → AIV1 UB) and emitting col-major `INT16` UE8M0 SF directly for GEMM2.
-- `tilelang_fp8_nz_ub2l1.patch`: 4-line patch for TileLang (`src/ascend/op/nd2nz.h`, `src/ascend/transform/insert_nd2nz.cc`) enabling 8-bit (`float8_e4m3_t`) NZ UB→L1 direct post-copy (`asc_copy_ub2l1`).
+- `tilelang_moe_ffn.py`: 2-kernel Routed MoE FFN (`Fused[FP8×FP4 GroupedGEMM1 + Clamp + SwiGLU + TopK Weight + MXFP8 Quant]` + `FP8×FP4 GroupedGEMM2`), keeping Linear1 BF16 intermediate on-chip (`L0C → AIV1 UB`).
+- `shared_expert_ffn.py`: Standalone **Shared Expert FFN (FP8 × FP8)** (`Fused[Shared GEMM1 + Clamp + SwiGLU (no route weight) + 1×32 MXFP8 Quant]` + `Shared GEMM2`), with PyTorch 1×32 MXFP8 reference and unfused NPU baseline benchmark.
+- `combine_reduce_rmsnorm.py`: Standalone **Combine Reduce (+ optional fused RMSNorm)** running across all `2 * num_blocks` AIVs (64 AIVs), supporting sparse `valid_mask`, FP32 accumulation, on-chip UB RMSNorm, and `BF16` / `FP32` output.
 
-## Benchmark Summary (Ascend 950DT, 28 AIC, `E_local=48`, `diff=0.00e+00`)
+### Stage 2 Single Persistent Megakernel & Sync/Comm Hooks
+- `tilelang_mega_moe_stage2.py`: **Single Persistent `T.MixedKernel`** unifying:
+  1. Optional Shared Expert FFN (FP8×FP8 Linear1+SwiGLU+Quant → Linear2, using dedicated AIC-only `l1b_sh`),
+  2. Routed Expert FFN (FP8×Packed FP4 Linear1+SwiGLU×TopK+Quant → Ring Buffer → Linear2, using AIV0 `ub2l1` → `l1b`),
+  3. Dynamic M-Block consumption driven by `ProgressStage` (`kDispatched`, `kLinear1Ready`, `kLinear2Ready`, `kCombineSent`) with Ring Buffer wave reuse (`num_ring_blocks=32`),
+  4. Direct gather **Combine Reduce (+ optional fused RMSNorm)** across all 64 AIVs.
+- `mega_moe_sync_hooks.hpp`: C++ header injected via `T.import_source` and called via `T.call_extern`, providing lock-free per-core sharded `ProgressStage` coherence (`tl::read_gm_bypass_dcache` / `tl::write_gm_bypass_dcache` / `pipe_barrier(PIPE_ALL)`) and Stage 3 AIV1 non-blocking communication hooks (`mm_aiv1_comm_tick_dispatch_pull`, `mm_aiv1_comm_tick_combine_push`).
 
-### 1. Single GroupedGEMM (`H=5120, I=2304`)
-| Shape | DeepGEMM-Ascend FP8×FP4 | TileLang Opt FP8×FP4 | Ratio (TL/DG) |
-| :--- | :---: | :---: | :---: |
-| GEMM1 T=256 (`m/exp=32, N=4608, K=5120`) | 436.33 us (166.1 TFLOPS) | **428.00 us (169.3 TFLOPS)** | **0.981x** |
-| GEMM2 T=256 (`m/exp=32, N=5120, K=2304`) | 225.09 us (161.0 TFLOPS) | **218.66 us (165.7 TFLOPS)** | **0.971x** |
-| GEMM1 T=4096 (`m/exp=512, N=4608, K=5120`) | 1548.87 us (748.7 TFLOPS) | **1545.16 us (750.5 TFLOPS)** | **0.998x** |
-| GEMM2 T=4096 (`m/exp=512, N=5120, K=2304`) | 777.07 us (746.2 TFLOPS) | **782.93 us (740.6 TFLOPS)** | **1.008x** |
+### TileLang Compiler Patch
+- `tilelang_fp8_nz_ub2l1.patch`: 4-line patch for `Withinlover/tilelang` (`src/ascend/op/nd2nz.h`, `src/ascend/transform/insert_nd2nz.cc`) enabling 8-bit (`float8_e4m3_t` / `int8_t` / `uint8_t`) NZ UB→L1 direct post-copy (`asc_copy_ub2l1`).
 
-### 2. Dispatch-to-Combine MoE FFN (`clamp=7.0`)
-| Config | AscendC Unfused (G1 + SwiGLU + G2) | TileLang Fused (K1 + K2) | Speedup |
-| :--- | :---: | :---: | :---: |
-| `H=5120, I=2304, m/exp=32 (T=256)` | 707.59 us (153.6 TFLOPS) | 747.67 us (145.4 TFLOPS) | 0.946x |
-| `H=5120, I=2304, m/exp=512 (T=4096)` | 3463.26 us (502.3 TFLOPS) | **3060.29 us (568.4 TFLOPS)** | **1.132x** |
-| `H=7168, I=3072, m/exp=32 (T=256)` | 1279.81 us (158.6 TFLOPS) | 1948.85 us (104.1 TFLOPS) | 0.657x |
-| `H=7168, I=3072, m/exp=512 (T=4096)` | 5997.19 us (541.4 TFLOPS) | **5399.08 us (601.4 TFLOPS)** | **1.111x** |
+---
+
+## Benchmark Summary (`Ascend950DT_9582`, 32 AIC / 64 AIV)
+
+### 1. Standalone Shared Expert FFN (`shared_expert_ffn.py`, FP8×FP8, `clamp=7.0`)
+| Config | `diff_vs_torch` | `diff_vs_unfused` | Unfused (G1+SwiGLU+G2) | TileLang Fused (K1+K2) | Speedup |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `T=256, H=5120, SI=2304` | `8.64e-08` | `0.00e+00` | 104.06 us (174.1 TFLOPS) | **53.99 us (335.6 TFLOPS)** | **1.927x** |
+| `T=4096, H=5120, SI=2304` | `0.00e+00` | `0.00e+00` | 432.68 us (670.0 TFLOPS) | **364.90 us (794.5 TFLOPS)** | **1.186x** |
+| `T=256, H=7168, SI=3072` | `0.00e+00` | `0.00e+00` | 118.57 us (285.3 TFLOPS) | **70.14 us (482.2 TFLOPS)** | **1.690x** |
+| `T=4096, H=7168, SI=3072` | `0.00e+00` | `0.00e+00` | 746.92 us (724.5 TFLOPS) | **660.14 us (819.8 TFLOPS)** | **1.131x** |
+
+### 2. Standalone Combine Reduce + RMSNorm (`combine_reduce_rmsnorm.py`, 64 AIV, sparse mask)
+| Config | `diff` | PyTorch NPU Ref | TileLang Fused (64 AIV) | Speedup |
+| :--- | :---: | :---: | :---: | :---: |
+| `T=256, H=5120, N=7 (BF16+RMS)` | `0.00e+00` | 113.78 us (164.7 GB/s) | **10.82 us (1732.0 GB/s)** | **10.52x** |
+| `T=4096, H=5120, N=7 (BF16+RMS)` | `0.00e+00` | 1070.40 us (278.1 GB/s) | **182.54 us (1630.9 GB/s)** | **5.86x** |
+| `T=4096, H=5120, N=7 (BF16-Only)` | `0.00e+00` | 902.96 us (329.7 GB/s) | **151.23 us (1968.4 GB/s)** | **5.97x** |
+| `T=4096, H=7168, N=9 (BF16+RMS)` | `0.00e+00` | 1873.89 us (275.3 GB/s) | **272.32 us (1894.4 GB/s)** | **6.88x** |
+| `T=4096, H=7168, N=9 (FP32+RMS)` | `0.00e+00` | 1817.44 us (316.2 GB/s) | **288.58 us (1991.2 GB/s)** | **6.30x** |
+
+### 3. Stage 2 Single Persistent `MixedKernel` (`tilelang_mega_moe_stage2.py`, `E=48, K=6`)
+| Config | `final_diff` | `routed_diff` | `shared_diff` | Multi-Kernel (5 launches) | Stage 2 Persistent (1 launch) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `T=4096, H=5120, I=2304 (Shared+RMS)` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 2977.96 us (681.5 TFLOPS) | 4092.09 us (495.9 TFLOPS) |
+| `T=4096, H=5120, I=2304 (NoShared)` | `0.00e+00` | `0.00e+00` | — | 2537.77 us (685.4 TFLOPS) | 3379.30 us (514.7 TFLOPS) |
+| `T=4096, H=7168, I=3072 (Shared+RMS)` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 5217.49 us (726.1 TFLOPS) | 6786.78 us (558.2 TFLOPS) |
