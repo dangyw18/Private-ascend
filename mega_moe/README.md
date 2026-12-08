@@ -1,30 +1,31 @@
-# TileLang Ascend Mega-MoE (`Ascend950DT_9582`, 8-Card E2E — Stage 3c Single Mega-Kernel)
+# TileLang Ascend Mega-MoE (`Ascend950DT_9582`, 8-Card E2E — Stage 3d Single Mega-Kernel)
 
 High-performance TileLang implementation of `deep_gemm::fp8_fp4_mega_moe` on **8× Ascend 950DT** (`Ascend950DT_9582`, 32 AIC / 64 AIV per card, CANN 9.3.0 + HCCL UBMEM `SymmBuffer`).
 
 ## Architecture Confirmation & Directory Layout
 
 - **Single Fused End-to-End Mega-Kernel (`tilelang_mega_moe_stage2.py` → `build_mega_moe_stage2_persistent(..., enable_single_megakernel=True)`)**: **100% 单一完全融合的 Persistent `T.MixedKernel(32)`（`1 launch / rank`）**，将 8 卡通信与全部计算融合进单次 kernel 启动中：
-  - **Phase 0（Pull-Based Wave Dispatch + 核内 `asc_transto5hd_b16` 硬件 SF 转置）**：`t=0` 时空闲 `AIV0` 立即经 HCCS UBMEM 零拷贝拉取前 `aiv0_pull_waves` 个 Wave（直接与 Shared Expert FFN 完全重叠，**消除全卡 Dispatch 屏障与 `sf_rm` HBM 往返**）；后续 Wave 由 `AIV1` 在 Shared Linear2 与 Routed Linear1/Linear2 间隙按 64-row 4-quarter 流水拉取。
-  - **Phase 1 + Phase 2（Shared FFN + Routed FFN + 核内 Combine Push 重叠）**：**2-Domain L2 局部性 N 切分** + **N-Outer / M-Inner L2 Swizzle** + `l1a:2, l1b:3, l1b_sh:2, l1_sfa:2, l1_sfb:2`（480 KiB L1，零 `MTE1_MTE2` 硬件 flag 溢出）+ `num_ring_blocks=16` Ring Buffer；`AIV1` 在发布 `kLinear1Ready` 后于 Routed Linear2 期间将 Wave `w-1` BF16 输出经 8-stage `asc_lock` UB 流水线推送至目标卡（隐藏 **83.3% Combine** 通信）。
-  - **Phase 3（零额外 UB 融合 Epilogue）**：64 个 AIV 复用 `ub_aiv0_comm (56 KB)` / `ub_comb_push (80 KB)` 完成尾 Wave Combine Push → 64-AIV 屏障 + 8 卡 Peer Signal/Wait → **真 2-stage 双缓冲 `__simd_vf__` FP32 Reduce + 常驻权重 UB RMSNorm** → `gm_progress` 自复位 + 跨卡 buffer 回收屏障。
-- **对比模式 (`--mode stage3b`)**：同时保留 Stage 3b 的 3-kernel/rank（Dispatch Push + Persistent MixedKernel + Combine Epilogue）模式与单进程 `--comm-backend p2p` 兼容模式，便于消融对标。
+  - **Phase 0 + Phase 1（Pull-Based Wave Dispatch + Shared Linear1 重叠）**：`t=0` 时空闲 `AIV0` 经 HCCS UBMEM 零拷贝拉取初始 Wave（核内 `asc_transto5hd_b16` 硬件 SF 转置，双缓冲 16-row SF + 连续环 `asc_lock` X Pull，消除全卡 Dispatch 屏障与 `sf_rm` HBM 往返），与 AIC + AIV1 的 **Shared Linear1** 完全重叠。
+  - **Phase 2（Routed FFN + AIV0/AIV1 双核协同异步 Combine Push）**：`l1b_sh = l1b` L1 槽位复用恢复 **`l1a:3, l1b:3, l1_sfa:4, l1_sfb:4`**（`448 KiB <= 512 KiB`，**零 `MTE1_MTE2` 硬件 flag 溢出**）+ **`ring_blks=16`**（波次与全芯片屏障减半、L2 激活复用翻倍、0% tile 不均）+ **2-Domain L2 N 切分 & N-Outer/M-Inner L2 Swizzle**；`AIV1` 使用全 84 KB UB 在 L1 间隙完成 Pull-during-L1 并以非阻塞 `drain_mte3=false` 推送 Combine，空闲 `AIV0` 协同异步推送 `16` 行/核 Combine。
+  - **Phase 3（并发 Shared Linear2 + 尾波 Combine 长尾隐藏 + 2D-DMA 展开 Epilogue）**：纯 AIC 计算的 **Shared Linear2（FP8×FP8）** 后移至 Phase 3 与 64 AIV 的末波 Combine Push + Peer Barrier 真正并发执行；随后 64 AIV 复用单版本 UB（AIV0 `60 KB` / AIV1 `84 KB`）执行 **连续 `(T, K, H)` 2D-DMA + 展开 6+1 `__simd_vf__` FP32 Reduce + UB 常驻权重 RMSNorm**（`~233–302 us`）→ `gm_progress` 自复位 + 跨卡回收屏障。
+- **对比模式 (`--mode stage3b`)**：保留 Stage 3b 的 3-kernel/rank 模式与单进程 `--comm-backend p2p` 兼容模式，便于消融对标。
 
 ```text
 mega_moe/
 ├── tilelang_mega_moe_stage2.py      # 最终单一完全融合 8 卡 Mega-Kernel (1 launch/rank)
 ├── tl_mega_comm.hpp                 # 8 卡 UBMEM/P2P 通信 + ProgressStage 同步头文件
-├── stage3_8card_smoke_and_bench.py  # 8 卡端到端精度验证与 Prefill 性能测试脚本
+├── stage3_8card_smoke_and_bench.py  # 8 卡端到端精度验证与 Prefill 性能测试脚本 (H=7168, T=2048/4096/8192)
 ├── README.md                        # 架构流程图、数学单元级流程图与完整输入输出规格
 ├── report/                          # 各阶段 8 卡优化性能报告
 │   ├── mega_moe_stage3b_perf_report.md
-│   └── mega_moe_stage3c_perf_report.md
+│   ├── mega_moe_stage3c_perf_report.md
+│   └── mega_moe_stage3d_perf_report.md
 └── standalone_ops/                  # 中间独立算子、核内通算重叠 Hook 与编译器补丁
     ├── fp8_fp4_grouped_gemm.py      # 独立 FP8×FP4 M-Grouped GEMM
     ├── tilelang_moe_ffn.py          # 独立 2-kernel Routed MoE FFN
     ├── shared_expert_ffn.py         # 独立 Shared Expert FFN (FP8×FP8)
     ├── combine_reduce_rmsnorm.py    # 独立 64-AIV Combine Reduce (+ RMSNorm)
-    ├── mega_moe_sync_hooks.hpp      # Stage 2/3b/3c 核内 Pull Dispatch / Combine / SIMD Epilogue Hook
+    ├── mega_moe_sync_hooks.hpp      # Stage 2/3b/3c/3d 核内 Pull Dispatch / Coop Combine / 2D-DMA Epilogue Hook
     └── tilelang_fp8_nz_ub2l1.patch  # TileLang 8-bit NZ UB->L1B 补丁
 ```
 
@@ -231,55 +232,26 @@ flowchart LR
 
 ## 实测精度与性能总结（`8× Ascend950DT_9582`）
 
-### 1. Stage 3c Single Mega-Kernel vs Stage 3b vs DeepInfer / AscendC (`DeepGEMM-Ascend`) 8 卡端到端对比与 MFU（`H=5120, I=2304, SI=2304, E=384, K=6`, Shared=1, RMSNorm=1）
-| Prefill Shape (8-Card) | 版本 | Launches/Rank | 全 8 卡精度 (`dispatch` / `combine` / `shared` / `final`) | **E2E p50 / min (us)** | **E2E 吞吐 (TFLOPS/card / 8卡)** | **E2E MFU (@FP8 865T)** | 相对 Baseline 加速 | 相对 AscendC (TL/AC) |
+### 1. Stage 3d Single Mega-Kernel vs AscendC (`DeepGEMM-Ascend`) 8 卡端到端对比与 MFU（`H=7168, I=3072, SI=3072, E=384, K=6`, Shared=1, RMSNorm=1）
+> **MFU 口径**：`Ascend 950DT`（32 AIC/card）单卡 Cube 峰值 `FP8 / MXFP8 = 865 TFLOPS`（8 卡 `6,920 TFLOPS`；参考 `MXFP4 = 1,730 TFLOPS/card`）；有效 Cube 运算量 `F_useful = 1.8941 / 3.7882 / 7.5763 TFLOPs/card`（对应 `T=2048 / 4096 / 8192`）。
+
+| Prefill Shape (8-Card, `H=7168, I=3072`) | 实现版本 | Launches / Rank | 全 8 卡精度 (`dispatch` / `combine` / `shared` / `final`) | **E2E p50 / min (us)** | **E2E 吞吐 (TFLOPS/card \| 8卡)** | **Cube MFU (@FP8 865T, p50 \| min)** | 参考 MFU (@FP4 1730T) | **相对 AscendC (TL/AC)** |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`T=2048/rank`** (`Global 16384`) | TileLang Stage 3 Baseline | 6+ | Exact / `0.00` / `0.00` / `0.00` | `7822.19` / `7798.5` | `129.7` / `1037.8` | `15.00%` | `1.00×` | `5.87×` |
-| **`T=2048/rank`** (`Global 16384`) | TileLang Stage 3b (3-Launch UBMEM) | 3 | Exact / `0.00` / `0.00` / `3.82e-11` | `3028.45` / `2834.71` | `335.1` / `2680.4` | `38.73%` (`41.38%` min) | `2.58×` | `2.27×` (`2.13×` min) |
-| **`T=2048/rank`** (`Global 16384`) | **TileLang Stage 3c Single Mega-Kernel** | **1** | **Exact / `0.00` / `0.00` / `8.15e-11`** | **`2295.56` / `2063.71`** | **`442.0` / `3536.2`** | **`51.10%`** (`56.84%` min) | **`3.41×`** | **`1.72×`** (`1.55×` min) |
-| **`T=2048/rank`** (`Global 16384`) | **DeepInfer / AscendC `DeepGEMM-Ascend` (RMS=ON)** | **1** | — | **`1332.48`** | **`761.5` / `6092.0`** | **`88.03%`** (`88.43%` RMS=OFF) | — | `1.00×` |
-| **`T=4096/rank`** (`Global 32768`) | TileLang Stage 3 Baseline | 6+ | Exact / `0.00` / `0.00` / `0.00` | `14014.38` / `13961.2` | `144.8` / `1158.5` | `16.74%` | `1.00×` | `5.59×` |
-| **`T=4096/rank`** (`Global 32768`) | TileLang Stage 3b (3-Launch UBMEM) | 3 | Exact / `0.00` / `0.00` / `3.96e-11` | `4608.91` / `4376.37` | `440.3` / `3522.5` | `50.90%` (`53.61%` min) | `3.04×` | `1.84×` (`1.74×` min) |
-| **`T=4096/rank`** (`Global 32768`) | **TileLang Stage 3c Single Mega-Kernel** | **1** | **Exact / `0.00` / `0.00` / `6.54e-11`** | **`4043.95` / `3870.39`** | **`501.8` / `4014.7`** | **`58.02%`** (`60.62%` min) | **`3.47×`** | **`1.61×`** (`1.54×` min) |
-| **`T=4096/rank`** (`Global 32768`) | **DeepInfer / AscendC `DeepGEMM-Ascend` (RMS=ON)** | **1** | — | **`2508.24`** | **`809.1` / `6472.5`** | **`93.54%`** (`93.88%` RMS=OFF) | — | `1.00×` |
+| **`T=2048/rank`** (`Global 16,384`) | TileLang Stage 3d-v1 (`ring=8`) | 1 | Exact / `0.00` / `0.00` / `1.24e-10` | `3,442.69` / `3,255.25` | `550.2` \| `4,401.4` | `63.60%` \| `67.27%` | `31.80%` | `1.447×` \| `1.368×` |
+| **`T=2048/rank`** (`Global 16,384`) | **TileLang Stage 3d-v5 (`ring=16`, Final)** | **1** | **Exact / `0.00` / `0.00` / `1.24e-10`** | **`3,310.03` / `3,115.99`** | **`572.2` \| `4,577.8`** | **`66.15%` \| `70.27%`** | `33.08%` | **`1.391×` \| `1.310×`** |
+| **`T=2048/rank`** (`Global 16,384`) | **AscendC `DeepGEMM-Ascend` (RMS=ON)** | **1** | — | **`2,379.33`** (`2,373.73` OFF) | **`796.1` \| `6,368.5`** | **`92.03%`** (`92.25%` OFF) | `46.02%` | `1.000×` |
+| **`T=4096/rank`** (`Global 32,768`) | TileLang Stage 3d-v1 (`ring=8`) | 1 | Exact / `0.00` / `0.00` / `1.14e-10` | `6,562.47` / `6,462.85` | `577.2` \| `4,617.9` | `66.73%` \| `67.76%` | `33.37%` | `1.435×` \| `1.413×` |
+| **`T=4096/rank`** (`Global 32,768`) | **TileLang Stage 3d-v5 (`ring=16`, Final)** | **1** | **Exact / `0.00` / `0.00` / `1.14e-10`** | **`5,877.34` / `5,567.90`** | **`644.5` \| `5,156.3`** | **`74.51%` \| `78.65%`** | `37.26%` | **`1.285×` \| `1.217×`** |
+| **`T=4096/rank`** (`Global 32,768`) | TileLang 融合核纯计算 (`mode=0`, `ring=16`) | 1 | Exact | `4,933.92` / `4,911.92` | `767.8` \| `6,142.2` | **`88.76%` \| `89.16%`** | `44.38%` | `1.079×` \| `1.074×` |
+| **`T=4096/rank`** (`Global 32,768`) | TileLang 独立 4-GEMM (`sk1+sk2+rk1+rk2`) | 4 | Exact | `4,865.61` / **`4,572.95`** | `778.6` \| **`828.4`** | `90.01%` \| **`95.78%`** | `47.89%` | `1.064×` \| **`1.000×`** |
+| **`T=4096/rank`** (`Global 32,768`) | **AscendC `DeepGEMM-Ascend` (RMS=ON)** | **1** | — | **`4,574.12`** (`4,567.99` OFF) | **`828.2` \| `6,625.4`** | **`95.75%`** (`95.88%` OFF) | `47.87%` | `1.000×` |
+| **`T=8192/rank`** (`Global 65,536`) | TileLang Stage 3d-v1 (`ring=8`) | 1 | Exact / `0.00` / `0.00` / `1.06e-10` | `12,437.41` / `12,249.62` | `609.2` \| `4,873.2` | `70.42%` \| `71.50%` | `35.21%` | `1.385×` \| `1.364×` |
+| **`T=8192/rank`** (`Global 65,536`) | **TileLang Stage 3d-v5 (`ring=16`, Final)** | **1** | **Exact / `0.00` / `0.00` / `1.06e-10`** | **`11,549.95` / `11,186.66`** | **`656.0` \| `5,247.7`** | **`75.83%` \| `78.30%`** | `37.92%` | **`1.286×` \| `1.246×`** |
+| **`T=8192/rank`** (`Global 65,536`) | **AscendC `DeepGEMM-Ascend` (RMS=ON)** | **1** | — | **`8,979.43`** (`8,967.46` OFF) | **`843.8` \| `6,750.0`** | **`97.55%`** (`97.68%` OFF) | `48.77%` | `1.000×` |
 
-> **关键对标结论**（详见 [`report/mega_moe_stage3c_perf_report.md`](report/mega_moe_stage3c_perf_report.md)）：
-> - **端到端单 Kernel 融合收益**：Stage 3c 将 Dispatch + Shared FFN + Routed FFN + Combine Push + Reduce + RMSNorm 全部融合至 **1 次 `T.MixedKernel(32)` 启动**，相比 Stage 3b 在 `T=2048` 上再降 **`-732.89 us`（`-24.2%`）**、E2E MFU 从 `38.73%` 升至 **`51.10%`**；在 `T=4096` 上再降 **`-564.96 us`（`-12.3%`）**、8 卡总吞吐首次突破 **`4,014.7 TFLOPS`**（E2E MFU **`58.02%`** / min `60.62%`），相对 Baseline 加速 **`3.41×–3.47×`**。
-> - **纯计算原语已达 `1.00×` AscendC**：独立 4 个 TileLang 计算核（`sk1 272.3 + sk2 134.9 + rk1 1417.4 + rk2 717.4 = 2542.0 us`，min `2513.4 us`）与 AscendC 全程（`2508.2 us`）持平；融合算子纯计算经 N-Outer/M-Inner L2 Swizzle + `l1b_sh:2` 降至 `2857.5 us`（`+315 us` 来自 `dav-3510` 8-flag 硬件上限约束下 `l1a:2` 折中）。
-> - **剩余 `1.54×–1.61×` 差距根因**：受限于 `l1a:2`（`+315 us`）、`Routed Linear2` 窗口内 32 个 `AIV1` UBMEM 带宽饱和（`~900 us`）及尾 Wave Combine+RMSNorm Epilogue（`~300 us`）。
-
-### 2. Cube MFU 详细拆解（基于 `ascend-roofline` Skill，Ascend 950DT 32 AIC）
-
-- **计算口径**（依据《昇腾950 NPU架构白皮书》表 3-1，2026-11-16 核对；由 `ascend-roofline/scripts/calculate_mfu.py` 逐项复算）：
-  - `Ascend 950DT`（32 AIC / 64 AIV）单卡标称 Cube 峰值：**`FP8 / MXFP8 / HiF8 = 865 TFLOPS`**（8 卡 `6,920 TFLOPS`）、`BF16/FP16 = 432 TFLOPS`、`MXFP4 = 1,730 TFLOPS`。
-  - **主分母选择 `MXFP8/FP8 = 865 TFLOPS/card`**：Shared Expert 为原生 `MXFP8 × MXFP8` Cube MMA；Routed Expert 权重虽以 Packed FP4 存储于 HBM，但实际由 AIV0 反量化为 FP8（`ub2l1`）后再送入 Cube 执行 **`MXFP8 × MXFP8` MMA**（DeepInfer / `DeepGEMM-Ascend` 与 TileLang 路径一致），故按实际 Cube 指令精度对应 `865 TFLOPS`（同时附列 `@MXFP4 1730T` 供参考）。
-  - **有效 Cube 运算量 `F_useful`**（仅计 4 个 GEMM，不含 Vector 激活/量化/RMSNorm；均衡路由下每专家行数 `m_g = 256 / 512` 恰好 256 对齐，padding 扣除为 `0`）：
-    - `T=2048/rank`：`6 × 5120 × 2304 × (12288 + 2048) = 1,014,686,023,680 FLOPs`（`1.0147 TFLOPs/card`）
-    - `T=4096/rank`：`6 × 5120 × 2304 × (24576 + 4096) = 2,029,372,047,360 FLOPs`（`2.0294 TFLOPs/card`）
-  - 公式：$\text{MFU} = F_{\text{useful}} / (T_{\text{elapsed}} \times P_{\text{peak}})$（其中 $1\,\text{TFLOPS} = 10^{12}\,\text{FLOP/s}$）。
-
-| Shape & 统计范围 | 实现版本 | `F_useful` (TFLOPs/card) | 耗时 (us) | 实测吞吐 (TFLOPS/card) | **Cube MFU (@FP8 865T)** | 参考 MFU (@FP4 1730T) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`T=2048/rank`** (8 卡 E2E) | **DeepInfer / `DeepGEMM-Ascend` (RMS=ON)** | `1.0147` | `1332.48` | `761.50` | **`88.03%`** | `44.02%` |
-| **`T=2048/rank`** (8 卡 E2E) | DeepInfer / `DeepGEMM-Ascend` (RMS=OFF) | `1.0147` | `1326.53` | `764.92` | **`88.43%`** | `44.21%` |
-| **`T=2048/rank`** (8 卡 E2E) | TileLang Stage 3 Baseline (p50) | `1.0147` | `7822.19` | `129.72` | `15.00%` | `7.50%` |
-| **`T=2048/rank`** (8 卡 E2E) | TileLang Stage 3b (p50 / min) | `1.0147` | `3028.45` / `2834.71` | `335.05` / `357.95` | `38.73%` / `41.38%` | `19.37%` / `20.69%` |
-| **`T=2048/rank`** (8 卡 E2E) | **TileLang Stage 3c Single Mega-Kernel (p50 / min)** | `1.0147` | **`2295.56` / `2063.71`** | **`442.02` / `491.68`** | **`51.10%`** / **`56.84%`** | `25.55%` / `28.42%` |
-| **`T=2048/rank`** (融合计算核) | TileLang Stage 3b `MixedKernel` (含重叠 / 纯计算) | `1.0147` | `1656.78` / `1455.20` | `612.44` / `697.28` | **`70.80%`** / **`80.61%`** | `35.40%` / `40.31%` |
-| **`T=4096/rank`** (8 卡 E2E) | **DeepInfer / `DeepGEMM-Ascend` (RMS=ON)** | `2.0294` | `2508.24` | `809.08` | **`93.54%`** | `46.77%` |
-| **`T=4096/rank`** (8 卡 E2E) | DeepInfer / `DeepGEMM-Ascend` (RMS=OFF) | `2.0294` | `2499.15` | `812.02` | **`93.88%`** | `46.94%` |
-| **`T=4096/rank`** (8 卡 E2E) | TileLang Stage 3 Baseline (p50) | `2.0294` | `14014.38` | `144.81` | `16.74%` | `8.37%` |
-| **`T=4096/rank`** (8 卡 E2E) | TileLang Stage 3b (p50 / min) | `2.0294` | `4608.91` / `4376.37` | `440.31` / `463.71` | `50.90%` / `53.61%` | `25.45%` / `26.80%` |
-| **`T=4096/rank`** (8 卡 E2E) | **TileLang Stage 3c Single Mega-Kernel (p50 / min)** | `2.0294` | **`4043.95` / `3870.39`** | **`501.83` / `524.33`** | **`58.02%`** / **`60.62%`** | `29.01%` / `30.31%` |
-| **`T=4096/rank`** (融合计算核) | TileLang Stage 3b `MixedKernel` (含重叠 / 纯计算) | `2.0294` | `2934.42` / `2802.90` | `691.58` / `724.03` | **`79.95%`** / **`83.70%`** | `39.98%` / `41.85%` |
-| **`T=4096/rank`** (独立 4-GEMM) | TileLang Standalone (`sk1+sk2+rk1+rk2`) | `2.0294` | `2446.00` | `829.67` | **`95.92%`** | `47.96%` |
-
-### 3. Stage 2 单卡单一完全融合计算算子（`tilelang_mega_moe_stage2.py`，`E_l=48, K=6`）
-| Config | `final_diff` | `routed_diff` | `shared_diff` | Multi-Kernel (5 launches, MFU@FP8 865T) | Stage 2 Persistent (1 launch, MFU@FP8 865T) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `T=4096, H=5120, I=2304 (Shared+RMS)` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 2977.96 us (`681.5 TFLOPS`, **`78.78%`**) | 4092.09 us (`495.9 TFLOPS`, `57.33%`) → **Stage 3b 纯计算 2802.9 us (`724.0 TFLOPS`, `83.70%`)** |
-| `T=4096, H=5120, I=2304 (NoShared)` | `0.00e+00` | `0.00e+00` | — | 2537.77 us (`685.4 TFLOPS`, **`79.24%`**) | 3379.30 us (`514.7 TFLOPS`, `59.51%`) |
-| `T=4096, H=7168, I=3072 (Shared+RMS)` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 5217.49 us (`726.1 TFLOPS`, **`83.94%`**) | 6786.78 us (`558.2 TFLOPS`, `64.53%`) |
+> **关键优化结论**（详见 [`report/mega_moe_stage3d_perf_report.md`](report/mega_moe_stage3d_perf_report.md)；历史 `H=5120` Stage 3b/3c 报告保留在 [`report/mega_moe_stage3b_perf_report.md`](report/mega_moe_stage3b_perf_report.md) 与 [`report/mega_moe_stage3c_perf_report.md`](report/mega_moe_stage3c_perf_report.md)）：
+> - **端到端性能与 MFU 突破**：Stage 3d 通过 `l1b` 复用恢复 `l1a:3/l1_sf:4`（零 flag 溢出）、`ring_blks=16`（纯算 `-286.7 us`）、连续 `(T, K, H)` 2D-DMA + 展开 6+1 `__simd_vf__` Epilogue（`-402.5 us`）、AIV0/AIV1 双核协同 Combine Push（`-246~-580 us`）及 Phase 3 并发 Shared Linear2 隐藏末波 Combine 长尾（`-178~-259 us`），在 `T=4096/8192` 上将 8 卡端到端拉近至 **`1.285×` p50 / `1.217×` min AscendC**，8 卡总有效算力达 **`5,248 TFLOPS`（min `5,443 TFLOPS`）**，E2E Cube MFU 达 **`74.51%–75.83%` p50（min `78.30%–78.65%`）**。
+> - **`AutoSchedule` 实证**：生成代码与单卡实测证实 `Z3 unsat` 仅影响最外层直线块，内层 4 个 GEMM K-loop 经 L1 复用后已与 AscendC 流水等价（独立 4-GEMM `4,572.95 us` = `1.000×` AscendC），无需手插 `T.ascend_set_flag` 重写 GEMM 主循环。
 
 ---
 
@@ -288,20 +260,19 @@ flowchart LR
 ```bash
 source /mnt/share/l30058153/cann/cann-9.3.0/set_env.sh
 export LD_LIBRARY_PATH=/opt/openEuler/gcc-toolset-14/root/usr/lib64:$LD_LIBRARY_PATH
-export PYTHONPATH=/home/dyw/tilelang:/home/dyw/Private-ascend/mega_moe:$PYTHONPATH
+export PYTHONPATH=/home/dyw/tilelang:/home/dyw/DeepGEMM-Ascend:/home/dyw/Private-ascend/mega_moe:/home/dyw/Private-ascend/mega_moe/standalone_ops:$PYTHONPATH
 
-# 1) 8 卡端到端 Stage 3c Single Mega-Kernel (1 launch/rank) 精度校验 + Prefill 性能测试（默认）
+# 1) 8 卡端到端 Stage 3d Single Mega-Kernel (1 launch/rank) 精度校验 + Prefill 性能测试（默认 H=7168, I=3072, T=2048/4096/8192）
 export HCCL_NPU_SOCKET_PORT_RANGE=20000-20063
-python3 /home/dyw/Private-ascend/mega_moe/stage3_8card_smoke_and_bench.py --mode megakernel --shapes 2048 4096
+python3 /home/dyw/Private-ascend/mega_moe/stage3_8card_smoke_and_bench.py \
+  --mode megakernel --hidden 7168 --intermediate 3072 --shared-intermediate 3072 \
+  --ring-blks 16 --shapes 2048 4096 8192 --aiv0-comb-rows 16 --l1-push-step 16
 
-# 2) Stage 3b 3-Launch 对比模式（消融测试）
-python3 /home/dyw/Private-ascend/mega_moe/stage3_8card_smoke_and_bench.py --mode stage3b --ring-blks 16 --shapes 2048 4096
-
-# 3) 仅做 8 卡精度校验（跳过 Benchmark）
+# 2) 仅做 8 卡精度校验（跳过 Benchmark）
 python3 /home/dyw/Private-ascend/mega_moe/stage3_8card_smoke_and_bench.py --mode megakernel --shapes 2048 --skip-bench
 
-# 3) 单进程 P2P 兼容模式
-python3 /home/dyw/Private-ascend/mega_moe/stage3_8card_smoke_and_bench.py --comm-backend p2p --shapes 2048
+# 3) Stage 3b 3-Launch 对比模式（消融测试）
+python3 /home/dyw/Private-ascend/mega_moe/stage3_8card_smoke_and_bench.py --mode stage3b --ring-blks 32 --shapes 2048 4096
 
 # 4) 单卡完全融合 Persistent MixedKernel 校验与测试
 python3 /home/dyw/Private-ascend/mega_moe/tilelang_mega_moe_stage2.py

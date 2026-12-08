@@ -946,15 +946,19 @@ def _ubmem_worker(
     skip_bench: bool,
     master_port: int,
     mode: str = "megakernel",
-    ring_blks: int = 16,
-    aiv0_pull_waves: int = 2,
+    ring_blks: int = 8,
+    aiv0_pull_waves: int = 0,
     l1_push_step: int = 8,
+    aiv0_comb_rows: int = 16,
+    hidden: int = 7168,
+    intermediate: int = 3072,
+    shared_intermediate: int = 3072,
 ):
     """8-Process HCCL UBMEM (`SymmBuffer`) worker matching DeepGEMM-Ascend's multi-rank execution model.
     Supports:
-      - `mode="megakernel"` (Stage 3c): TRUE 1-kernel-launch/rank Mega-MoE fusing Pull-Based Wave Dispatch
-        (+ in-UB hardware `asc_transto5hd_b16` SF transpose), Shared FFN, Routed FFN, L1-gap/L2 Combine Push
-        overlap, and Tail Combine + 2-Stage Reduce + Resident-W RMSNorm!
+      - `mode="megakernel"` (Stage 3d): TRUE 1-kernel-launch/rank Mega-MoE fusing Pull-Based Wave Dispatch
+        (+ in-UB hardware `asc_transto5hd_b16` SF transpose), Shared FFN, Routed FFN (`l1a:3` L1 reuse),
+        non-blocking async AIV0/AIV1 cooperative Combine Push, and Tail Combine + 2-Stage SIMD Reduce + RMSNorm!
       - `mode="stage3b"`: 3-kernel-launch/rank baseline for direct ablation.
     """
     os.environ["MASTER_ADDR"] = "127.0.0.1"
@@ -965,7 +969,7 @@ def _ubmem_worker(
     hccl_name = dist.group.WORLD._get_backend(dev).get_hccl_comm_name(rank)
     tilelang.set_log_level("ERROR")
 
-    H, I, SI, E_local, K = 5120, 2304, 2304, 48, 6
+    H, I, SI, E_local, K = hidden, intermediate, shared_intermediate, 48, 6
     E_total = world_size * E_local
     bm, mm, mk = 256, 128, 256
     clamp_val, rms_eps = 7.0, 1e-6
@@ -976,7 +980,7 @@ def _ubmem_worker(
     # Compile once on rank 0 so all other ranks hit disk cache cleanly without race
     t_c0 = time.perf_counter()
     if rank == 0:
-        tag = f"Stage 3c Single Mega-Kernel [1 launch/rank, ring_blks={ring_blks}]" if is_mega else f"Stage 3b 3-Kernel [ring_blks={ring_blks}]"
+        tag = f"Stage 3d Single Mega-Kernel [1 launch/rank, H={H}, I={I}, ring_blks={ring_blks}]" if is_mega else f"Stage 3b 3-Kernel [H={H}, I={I}, ring_blks={ring_blks}]"
         print(f"=== {tag} 8-Card TileLang Mega-MoE [UBMEM] ({world_size}x Ascend950DT, {num_cores} AIC / {num_cores*2} AIV per card) ===", flush=True)
         disp_kern = None if is_mega else build_stage3_dispatch_push_kernel(hidden=H, num_topk=K, world_size=world_size, num_blocks=num_cores)
         comp_kern = build_mega_moe_stage2_persistent(
@@ -1019,7 +1023,7 @@ def _ubmem_worker(
     # For Stage 3c Pull Dispatch: `x` and `x_sf_rm` live inside SymmBuffer so any peer pulls directly!
     # For Stage 3b Push Dispatch: `routed_x` and `rsf_rm` live inside SymmBuffer.
     max_T = max(shapes)
-    max_trm = E_local * (((max_T * K // E_total) + 255) // 256 + 2) * 256
+    max_trm = E_local * (((max_T * K // E_local) + 255) // 256 + 1) * 256
     off_x = 0
     off_xsf = _align4k(off_x + max_T * H)
     off_rx = _align4k(off_xsf + max_T * (H // 64) * 2)
@@ -1140,7 +1144,7 @@ def _ubmem_worker(
 
         # Zero-copy normal L2-cached HBM slices inside SymmBuffer
         routed_x = buf_u8[off_rx : off_rx + trm * H].view(torch.float8_e4m3fn).view(trm, H)
-        combine_in = buf_u8[off_comb : off_comb + K * T_per_rank * H * 2].view(torch.bfloat16).view(K, T_per_rank, H)
+        combine_in = buf_u8[off_comb : off_comb + K * T_per_rank * H * 2].view(torch.bfloat16).view((T_per_rank, K, H) if is_mega else (K, T_per_rank, H))
         routed_x.zero_()
         combine_in.zero_()
         routed_sf = torch.zeros((H // 64, trm), dtype=torch.int16, device=dev)
@@ -1160,6 +1164,8 @@ def _ubmem_worker(
         aiv1_rows_per_wave = wave0_rows if num_waves > 1 else 0
         max_ready_last = int(blk_m_start[(num_waves - 1) * ring_blks].item()) if num_waves > 1 else 0
         combine_row_begin = min((num_waves - 1) * aiv1_rows_per_wave, max_ready_last) if num_waves > 1 else 0
+        num_shared_m_blks = (T_per_rank + bm - 1) // bm
+        eff_aiv0_pull_waves = aiv0_pull_waves if aiv0_pull_waves > 0 else min(num_waves, max(1, (num_shared_m_blks * 2) // ring_blks))
         flags_bits = (1 if has_sh else 0) | (2 if en_rms else 0)
         comm_ctx = torch.tensor(
             [
@@ -1171,7 +1177,7 @@ def _ubmem_worker(
                 p_src_k.data_ptr(),
                 (T_per_rank << 32) | H,
                 (aiv1_rows_per_wave << 32) | world_size,
-                # Stage 3c Single Mega-Kernel fields [8..23]
+                # Stage 3c/3d Single Mega-Kernel fields [8..23]
                 peer_x_ptrs.data_ptr(),
                 peer_xsf_ptrs.data_ptr(),
                 peer_flag_ptrs.data_ptr(),
@@ -1185,14 +1191,13 @@ def _ubmem_worker(
                 final_out.data_ptr(),
                 (trm << 32) | num_waves,
                 (rank << 32) | K,
-                (aiv0_pull_waves << 32) | (ring_blks * bm),
-                (0 << 32) | l1_push_step,
+                (eff_aiv0_pull_waves << 32) | (ring_blks * bm),
+                (aiv0_comb_rows << 32) | l1_push_step,
                 (flags_bits << 32) | 0,
             ],
             dtype=torch.int64,
             device=dev,
         )
-        num_shared_m_blks = (T_per_rank + bm - 1) // bm
         n_tot_mb = num_shared_m_blks + n_rmb
         num_prog_slots = num_waves + 4
         prog = torch.zeros((max(n_tot_mb, num_prog_slots) * 4 * num_cores,), dtype=torch.int32, device=dev)
@@ -1307,7 +1312,7 @@ def _ubmem_worker(
         del peer_rout, ref_r_out
         torch.npu.empty_cache()
 
-        comb_diff = calc_diff(combine_in, ref_comb)
+        comb_diff = calc_diff(combine_in.transpose(0, 1) if is_mega else combine_in, ref_comb)
         sh_diff = calc_diff(sh_out, ref_sh_out)
         comb_all = torch.cat([ref_comb, ref_sh_out.unsqueeze(0)], dim=0)
         vm = torch.ones((comb_all.shape[0], T_per_rank), dtype=torch.int32, device=dev)
@@ -1393,10 +1398,14 @@ def _ubmem_worker(
                 agg_tflops = (per_rank_flops * world_size) / tot_us / 1e6
                 p2p_bytes = (T_per_rank * K) * (7.0 / 8.0) * (H + (H // 64) * 2 + H * 2)
                 e2e_bw = p2p_bytes / (tot_us * 1e-6) / 1e9
+                per_rank_tflops = per_rank_flops / tot_us / 1e6
+                per_rank_tflops_min = per_rank_flops / min_us / 1e6
+                mfu_fp8_p50 = per_rank_tflops / 865.0 * 100.0
+                mfu_fp8_min = per_rank_tflops_min / 865.0 * 100.0
                 if is_mega:
-                    print(f"  >>> 8-CARD STAGE 3c SINGLE MEGA-KERNEL E2E BENCHMARK (1 Launch/Rank: Pull Dispatch + Shared + Routed + Combine + RMSNorm):", flush=True)
+                    print(f"  >>> 8-CARD STAGE 3d SINGLE MEGA-KERNEL E2E BENCHMARK (1 Launch/Rank, aiv0_pull={eff_aiv0_pull_waves}, aiv0_comb={aiv0_comb_rows}, l1_push={l1_push_step}):", flush=True)
                     print(f"      e2e_p50  = {tot_us:8.2f} us | e2e_min = {min_us:8.2f} us", flush=True)
-                    print(f"      E2E = {per_rank_flops/tot_us/1e6:5.1f} TFLOPS/card ({agg_tflops:6.1f} TFLOPS 8-card) | UBMEM E2E comm BW = {e2e_bw:5.1f} GB/s/rank", flush=True)
+                    print(f"      E2E = {per_rank_tflops:5.1f} TFLOPS/card ({agg_tflops:6.1f} TFLOPS 8-card) | MFU@FP8(865T) = {mfu_fp8_p50:5.2f}% (min {mfu_fp8_min:5.2f}%) | UBMEM E2E comm BW = {e2e_bw:5.1f} GB/s/rank", flush=True)
                 else:
                     d_list.sort(); c_list.sort(); cb_list.sort()
                     disp_us, comp_us, comb_us = d_list[mid], c_list[mid], cb_list[mid]
@@ -1413,13 +1422,17 @@ def _ubmem_worker(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-bench", action="store_true", help="Run 8-card accuracy verification only")
-    parser.add_argument("--shapes", nargs="+", type=int, default=[2048, 4096], help="T_per_rank Prefill shapes to test")
+    parser.add_argument("--shapes", nargs="+", type=int, default=[2048, 4096, 8192], help="T_per_rank Prefill shapes to test")
+    parser.add_argument("--hidden", type=int, default=7168, help="Hidden size H (default: 7168)")
+    parser.add_argument("--intermediate", type=int, default=3072, help="Routed intermediate size I (default: 3072)")
+    parser.add_argument("--shared-intermediate", type=int, default=3072, help="Shared intermediate size SI (default: 3072)")
     parser.add_argument("--comm-backend", choices=["ubmem", "p2p"], default="ubmem", help="ubmem (8-proc HCCL SymmBuffer) or p2p (single-proc fallback)")
-    parser.add_argument("--mode", choices=["megakernel", "stage3b"], default="megakernel", help="megakernel (Stage 3c 1-launch/rank) or stage3b (3-launch/rank)")
+    parser.add_argument("--mode", choices=["megakernel", "stage3b"], default="megakernel", help="megakernel (Stage 3d 1-launch/rank) or stage3b (3-launch/rank)")
     parser.add_argument("--ring-blks", type=int, default=0, help="Ring buffer blocks (default: 16 for megakernel, 32 for stage3b)")
-    parser.add_argument("--aiv0-pull-waves", type=int, default=2, help="Initial Dispatch waves pulled by AIV0 during Shared FFN")
-    parser.add_argument("--l1-push-step", type=int, default=0, help="Combine rows/core/tile pushed by AIV1 during Routed Linear1 gaps")
-    parser.add_argument("--compile-only", action="store_true", help="Pre-compile Stage 3c kernels on CPU/device 0 and exit without launching 8-card run")
+    parser.add_argument("--aiv0-pull-waves", type=int, default=0, help="Initial Dispatch waves pulled by AIV0 during Shared L1 (0 = auto)")
+    parser.add_argument("--l1-push-step", type=int, default=16, help="Async Combine rows/core/tile fired by AIV1 during post-pull Routed Linear1 gaps")
+    parser.add_argument("--aiv0-comb-rows", type=int, default=16, help="Async Combine rows/core cooperatively fired by AIV0 per wave")
+    parser.add_argument("--compile-only", action="store_true", help="Pre-compile Stage 3d kernels on CPU/device 0 and exit without launching 8-card run")
     parser.add_argument("--master-port", type=int, default=29521, help="Master port for 8-proc UBMEM launch")
     args = parser.parse_args()
 
@@ -1430,12 +1443,13 @@ def main():
         if not args.compile_only:
             torch.npu.set_device(0)
             num_cores = get_num_aic_cores()
-        H, I, SI, K = 5120, 2304, 2304, 6
+        H, I, SI, K = args.hidden, args.intermediate, args.shared_intermediate, 6
         bm, mm, mk = 256, 128, 256
         is_mega = (args.mode == "megakernel")
-        ring_blks = args.ring_blks if args.ring_blks > 0 else (16 if is_mega else 32)
+        default_ring = 16 if is_mega else 32
+        ring_blks = args.ring_blks if args.ring_blks > 0 else default_ring
         t_pre = time.perf_counter()
-        print(f"Pre-compiling/loading Stage 3c ({args.mode}, ring_blks={ring_blks}) TileLang kernels ({num_cores} AIC)...", flush=True)
+        print(f"Pre-compiling/loading Stage 3d ({args.mode}, H={H}, I={I}, SI={SI}, ring_blks={ring_blks}) TileLang kernels ({num_cores} AIC)...", flush=True)
         if not is_mega:
             build_stage3_dispatch_push_kernel(hidden=H, num_topk=K, world_size=8, num_blocks=num_cores)
         build_mega_moe_stage2_persistent(
@@ -1460,7 +1474,7 @@ def main():
         print("Spawning 8 UBMEM workers...", flush=True)
         mp.spawn(
             _ubmem_worker,
-            args=(8, args.shapes, args.skip_bench, args.master_port, args.mode, ring_blks, args.aiv0_pull_waves, args.l1_push_step),
+            args=(8, args.shapes, args.skip_bench, args.master_port, args.mode, ring_blks, args.aiv0_pull_waves, args.l1_push_step, args.aiv0_comb_rows, H, I, SI),
             nprocs=8,
             join=True,
         )
