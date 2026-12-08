@@ -228,11 +228,11 @@ flowchart LR
 
 ## 实测精度与性能总结（`8× Ascend950DT_9582`）
 
-### 1. Stage 3 8 卡端到端（`stage3_8card_smoke_and_bench.py`，`H=5120, I=2304, SI=2304, E=384, K=6`，Shared+RMS）
-| Prefill Shape (8-Card) | 全 8 卡精度（Rank 0–7：`dispatch` / `combine` / `shared` / `final`） | Dispatch Push (us) | Persistent MixedKernel Compute (us / TFLOPS) | Combine Push + Reduce/RMS (us) | 8 卡 E2E Wall P50 (us) | 8 卡聚合 E2E TFLOPS | P2P 有效通信带宽 (GB/s/rank) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `T=2048/rank` (`Global T=16384`) | **Exact / `0.00e+00` / `0.00e+00` / `0.00e+00`** | 2950.70 | **2034.73 (498.7 TFLOPS/card)** | 2467.68 | **7822.19** (`min 7630.79`) | **1037.8 TFLOPS** | 30.8 |
-| `T=4096/rank` (`Global T=32768`) | **Exact / `0.00e+00` / `0.00e+00` / `0.00e+00`** | 5547.57 | **4058.14 (500.1 TFLOPS/card)** | 4688.50 | **14014.38** (`min 13666.19`) | **1158.5 TFLOPS** | 32.6 |
+### 1. Stage 3 8 卡端到端对比 AscendC `DeepGEMM-Ascend`（`H=5120, I=2304, SI=2304, E=384, K=6`，Shared=1, RMSNorm=1）
+| Prefill Shape (8-Card) | TileLang 全 8 卡精度 (`dispatch` / `combine` / `shared` / `final`) | TileLang Stage 3 E2E (us / TFLOPS/card) | TileLang Compute `MixedKernel` (us / TFLOPS/card) | **AscendC `DeepGEMM-Ascend` E2E (RMS=ON)** | E2E 差距 (TL / AscendC) | Comm 带宽 (TL vs AscendC) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `T=2048/rank` (`Global 16384`) | **Exact / `0.00e+00` / `0.00e+00` / `0.00e+00`** | `7822.19` (`129.7`, 8卡 `1037.8`) | `2034.73` (`498.7`) | **`1332.48` (`761.5`, 8卡 `6092.0`)** | `5.87x`（纯计算 `1.53x`） | `30.8` vs **`124.7 GB/s`** |
+| `T=4096/rank` (`Global 32768`) | **Exact / `0.00e+00` / `0.00e+00` / `0.00e+00`** | `14014.38` (`144.8`, 8卡 `1158.5`) | `4058.14` (`500.1`) | **`2508.24` (`809.1`, 8卡 `6472.5`)** | `5.59x`（纯计算 `1.62x`） | `32.6` vs **`132.3 GB/s`** |
 
 ### 2. Stage 2 单卡单一完全融合计算算子（`tilelang_mega_moe_stage2.py`，`E_l=48, K=6`）
 | Config | `final_diff` | `routed_diff` | `shared_diff` | Multi-Kernel (5 launches) | Stage 2 Persistent (1 launch) |
