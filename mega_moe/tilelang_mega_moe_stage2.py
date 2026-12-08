@@ -22,6 +22,7 @@ import torch
 import torch_npu
 
 sys.path.insert(0, "/home/dyw/tilelang")
+sys.path.insert(0, str(Path(__file__).resolve().parent / "standalone_ops"))
 
 import tilelang
 import tilelang.ascend.language as T
@@ -58,7 +59,7 @@ from tilelang_moe_ffn import (
 )
 
 
-SYNC_HOOKS_PATH = Path(__file__).resolve().parent / "mega_moe_sync_hooks.hpp"
+SYNC_HOOKS_PATH = Path(__file__).resolve().parent / "standalone_ops" / "mega_moe_sync_hooks.hpp"
 SYNC_HOOKS_SRC = SYNC_HOOKS_PATH.read_text(encoding="utf-8")
 
 

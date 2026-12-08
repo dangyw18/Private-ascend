@@ -44,6 +44,7 @@ import torch_npu
 
 sys.path.insert(0, "/home/dyw/tilelang")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent / "standalone_ops"))
 
 try:
     import deep_gemm  # noqa: F401
