@@ -671,7 +671,7 @@ def run_shape(
         final_out_list.append(torch.empty((T_per_rank, H), dtype=torch.bfloat16, device=dev))
         dummy_final_list.append(torch.empty((T_per_rank, H), dtype=torch.bfloat16, device=dev))
         dummy_rows_list.append(torch.full((K, T_per_rank), -1, dtype=torch.int32, device=dev))
-        comm_ctx_list.append(torch.zeros((8,), dtype=torch.int64, device=dev))
+        comm_ctx_list.append(torch.zeros((24,), dtype=torch.int64, device=dev))
         prog_list.append(torch.zeros(((num_shared_m_blks + n_rmb) * 4 * num_cores,), dtype=torch.int32, device=dev))
         aiv_flags_list.append(torch.zeros((num_cores * 2,), dtype=torch.int32, device=dev))
 
@@ -738,7 +738,7 @@ def run_shape(
                 sh_l2_x_list[r], sh_l2_sf_list[r], sh_out_list[r],
                 ring_l2_x_list[r], ring_l2_sf_list[r], routed_out_list[r],
                 prog_list[r], comm_ctx_list[r],
-                dummy_rows_list[r], rms_w_list[r], dummy_final_list[r],
+                dummy_rows_list[r], rms_w_list[r], dummy_final_list[r], 0,
             )
         if verbose:
             for r in range(world_size):
@@ -899,7 +899,7 @@ def run_shape(
                 sh_l2_x_list[r], sh_l2_sf_list[r], sh_out_list[r],
                 ring_l2_x_list[r], ring_l2_sf_list[r], routed_out_list[r],
                 prog_list[r], comm_ctx_list[r],
-                dummy_rows_list[r], rms_w_list[r], dummy_final_list[r],
+                dummy_rows_list[r], rms_w_list[r], dummy_final_list[r], 0,
             )
             if r == 0:
                 ev2.record()
@@ -939,8 +939,24 @@ def _align4k(x: int) -> int:
     return ((x + 4095) // 4096) * 4096
 
 
-def _ubmem_worker(rank: int, world_size: int, shapes: list[int], skip_bench: bool, master_port: int):
-    """8-Process HCCL UBMEM (`SymmBuffer`) worker matching DeepGEMM-Ascend's multi-rank execution model."""
+def _ubmem_worker(
+    rank: int,
+    world_size: int,
+    shapes: list[int],
+    skip_bench: bool,
+    master_port: int,
+    mode: str = "megakernel",
+    ring_blks: int = 16,
+    aiv0_pull_waves: int = 2,
+    l1_push_step: int = 8,
+):
+    """8-Process HCCL UBMEM (`SymmBuffer`) worker matching DeepGEMM-Ascend's multi-rank execution model.
+    Supports:
+      - `mode="megakernel"` (Stage 3c): TRUE 1-kernel-launch/rank Mega-MoE fusing Pull-Based Wave Dispatch
+        (+ in-UB hardware `asc_transto5hd_b16` SF transpose), Shared FFN, Routed FFN, L1-gap/L2 Combine Push
+        overlap, and Tail Combine + 2-Stage Reduce + Resident-W RMSNorm!
+      - `mode="stage3b"`: 3-kernel-launch/rank baseline for direct ablation.
+    """
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(master_port)
     torch.npu.set_device(rank)
@@ -952,23 +968,25 @@ def _ubmem_worker(rank: int, world_size: int, shapes: list[int], skip_bench: boo
     H, I, SI, E_local, K = 5120, 2304, 2304, 48, 6
     E_total = world_size * E_local
     bm, mm, mk = 256, 128, 256
-    ring_blks = 32
     clamp_val, rms_eps = 7.0, 1e-6
     has_sh, en_rms = True, True
+    is_mega = (mode == "megakernel")
     num_cores = get_num_aic_cores()
 
     # Compile once on rank 0 so all other ranks hit disk cache cleanly without race
     t_c0 = time.perf_counter()
     if rank == 0:
-        print(f"=== Stage 3b 8-Card End-to-End TileLang Mega-MoE [UBMEM] ({world_size}x Ascend950DT, {num_cores} AIC / {num_cores*2} AIV per card) ===", flush=True)
-        disp_kern = build_stage3_dispatch_push_kernel(hidden=H, num_topk=K, world_size=world_size, num_blocks=num_cores)
+        tag = f"Stage 3c Single Mega-Kernel [1 launch/rank, ring_blks={ring_blks}]" if is_mega else f"Stage 3b 3-Kernel [ring_blks={ring_blks}]"
+        print(f"=== {tag} 8-Card TileLang Mega-MoE [UBMEM] ({world_size}x Ascend950DT, {num_cores} AIC / {num_cores*2} AIV per card) ===", flush=True)
+        disp_kern = None if is_mega else build_stage3_dispatch_push_kernel(hidden=H, num_topk=K, world_size=world_size, num_blocks=num_cores)
         comp_kern = build_mega_moe_stage2_persistent(
             hidden=H, intermediate_hidden=I, shared_intermediate=SI, num_topk=K,
             block_m=bm, mad_m=mm, mad_k=mk, num_ring_blocks=ring_blks,
-            has_shared=has_sh, enable_rmsnorm=en_rms, enable_combine_reduce=False,
+            has_shared=has_sh, enable_rmsnorm=en_rms,
+            enable_combine_reduce=False, enable_single_megakernel=is_mega,
             clamp_val=clamp_val, rms_eps=rms_eps, num_blocks=num_cores,
         )
-        comb_kern = build_stage3_combine_push_reduce_kernel(
+        comb_kern = None if is_mega else build_stage3_combine_push_reduce_kernel(
             hidden=H, num_topk=K, world_size=world_size,
             has_shared=has_sh, enable_rmsnorm=en_rms, rms_eps=rms_eps, num_blocks=num_cores,
         )
@@ -976,17 +994,18 @@ def _ubmem_worker(rank: int, world_size: int, shapes: list[int], skip_bench: boo
         rk2 = build_fp8_fp4_grouped_gemm2(H, I, bm, 256, 128, num_blocks=num_cores)
         sk1 = build_shared_gemm1_swiglu_quant(SI, H, bm, mm, mk, clamp_val=clamp_val, num_blocks=num_cores)
         sk2 = build_shared_gemm2(H, SI, bm, 256, 128, num_blocks=num_cores)
-        print(f"Compiled/loaded Stage 3b UBMEM kernels + Refs on rank 0 in {time.perf_counter() - t_c0:.1f}s", flush=True)
+        print(f"Compiled/loaded {tag} kernels + Refs on rank 0 in {time.perf_counter() - t_c0:.1f}s", flush=True)
     dist.barrier()
     if rank != 0:
-        disp_kern = build_stage3_dispatch_push_kernel(hidden=H, num_topk=K, world_size=world_size, num_blocks=num_cores)
+        disp_kern = None if is_mega else build_stage3_dispatch_push_kernel(hidden=H, num_topk=K, world_size=world_size, num_blocks=num_cores)
         comp_kern = build_mega_moe_stage2_persistent(
             hidden=H, intermediate_hidden=I, shared_intermediate=SI, num_topk=K,
             block_m=bm, mad_m=mm, mad_k=mk, num_ring_blocks=ring_blks,
-            has_shared=has_sh, enable_rmsnorm=en_rms, enable_combine_reduce=False,
+            has_shared=has_sh, enable_rmsnorm=en_rms,
+            enable_combine_reduce=False, enable_single_megakernel=is_mega,
             clamp_val=clamp_val, rms_eps=rms_eps, num_blocks=num_cores,
         )
-        comb_kern = build_stage3_combine_push_reduce_kernel(
+        comb_kern = None if is_mega else build_stage3_combine_push_reduce_kernel(
             hidden=H, num_topk=K, world_size=world_size,
             has_shared=has_sh, enable_rmsnorm=en_rms, rms_eps=rms_eps, num_blocks=num_cores,
         )
@@ -996,10 +1015,14 @@ def _ubmem_worker(rank: int, world_size: int, shapes: list[int], skip_bench: boo
         sk2 = build_shared_gemm2(H, SI, bm, 256, 128, num_blocks=num_cores)
     dist.barrier()
 
-    # Allocate a single process-lifetime HCCL UBMEM SymmBuffer sized for the largest requested T_per_rank
+    # Allocate a single process-lifetime HCCL UBMEM SymmBuffer sized for the largest requested T_per_rank.
+    # For Stage 3c Pull Dispatch: `x` and `x_sf_rm` live inside SymmBuffer so any peer pulls directly!
+    # For Stage 3b Push Dispatch: `routed_x` and `rsf_rm` live inside SymmBuffer.
     max_T = max(shapes)
     max_trm = E_local * (((max_T * K // E_total) + 255) // 256 + 2) * 256
-    off_rx = 0
+    off_x = 0
+    off_xsf = _align4k(off_x + max_T * H)
+    off_rx = _align4k(off_xsf + max_T * (H // 64) * 2)
     off_rsf = _align4k(off_rx + max_trm * H)
     off_comb = _align4k(off_rsf + max_trm * (H // 64) * 2)
     off_flag = _align4k(off_comb + K * max_T * H * 2)
@@ -1007,6 +1030,8 @@ def _ubmem_worker(rank: int, world_size: int, shapes: list[int], skip_bench: boo
 
     sym = deep_gemm._C.SymmBuffer(rank, world_size, hccl_name, total_sym_bytes)
     buf_u8 = sym.buffer.view(torch.uint8)
+    peer_x_ptrs = torch.tensor([p + off_x for p in sym.buffer_ptrs], dtype=torch.int64, device=dev)
+    peer_xsf_ptrs = torch.tensor([p + off_xsf for p in sym.buffer_ptrs], dtype=torch.int64, device=dev)
     peer_rx_ptrs = torch.tensor([p + off_rx for p in sym.buffer_ptrs], dtype=torch.int64, device=dev)
     peer_rsf_ptrs = torch.tensor([p + off_rsf for p in sym.buffer_ptrs], dtype=torch.int64, device=dev)
     peer_comb_ptrs = torch.tensor([p + off_comb for p in sym.buffer_ptrs], dtype=torch.int64, device=dev)
@@ -1017,15 +1042,19 @@ def _ubmem_worker(rank: int, world_size: int, shapes: list[int], skip_bench: boo
 
     for T_per_rank in shapes:
         if rank == 0:
-            print(f"\n================ [8-Card UBMEM Prefill T={T_per_rank}/rank (Global T={T_per_rank*world_size}), H={H}, I={I}, E={E_total}, K={K} (Shared+RMS)] ================", flush=True)
+            print(f"\n================ [8-Card UBMEM ({mode}) Prefill T={T_per_rank}/rank (Global T={T_per_rank*world_size}), H={H}, I={I}, E={E_total}, K={K} (Shared+RMS)] ================", flush=True)
 
         # Deterministic per-rank inputs & routing across all 8 ranks
         torch.manual_seed(100 + rank)
         torch.npu.manual_seed(100 + rank)
-        x = (torch.randn((T_per_rank, H), dtype=torch.bfloat16, device=dev) * 2).to(torch.float8_e4m3fn)
+        x_gen = (torch.randn((T_per_rank, H), dtype=torch.bfloat16, device=dev) * 2).to(torch.float8_e4m3fn)
         x_sf_u8 = torch.randint(123, 130, (H // 32, T_per_rank), dtype=torch.uint8, device=dev)
         x_sf = (x_sf_u8[0::2].to(torch.int16) | (x_sf_u8[1::2].to(torch.int16) << 8)).contiguous()
-        x_sf_rm = x_sf.T.contiguous()
+        # Place x and x_sf_rm in SymmBuffer (zero-copy view, normal L2-cached HBM!) for Pull Dispatch
+        x = buf_u8[off_x : off_x + T_per_rank * H].view(torch.float8_e4m3fn).view(T_per_rank, H)
+        x_sf_rm = buf_u8[off_xsf : off_xsf + T_per_rank * (H // 64) * 2].view(torch.int16).view(T_per_rank, H // 64)
+        x.copy_(x_gen)
+        x_sf_rm.copy_(x_sf.T.contiguous())
 
         # Build deterministic global routing plan identically on every rank
         topk_idx_all, topk_w_all = [], []
@@ -1127,14 +1156,14 @@ def _ubmem_worker(rank: int, world_size: int, shapes: list[int], skip_bench: boo
         n_rmb = int(blk_group.numel())
         num_waves = (n_rmb + ring_blks - 1) // ring_blks
         # Overlap prior-wave Combine Push on idle AIV1 cores while AIC + AIV0 execute Routed Linear2
-        # (`wave0_rows = 8192` for `ring_blks=32` achieves ~86% comm-compute overlap efficiency).
         wave0_rows = int(blk_m_start[ring_blks].item()) if num_waves > 1 else 0
         aiv1_rows_per_wave = wave0_rows if num_waves > 1 else 0
         max_ready_last = int(blk_m_start[(num_waves - 1) * ring_blks].item()) if num_waves > 1 else 0
         combine_row_begin = min((num_waves - 1) * aiv1_rows_per_wave, max_ready_last) if num_waves > 1 else 0
+        flags_bits = (1 if has_sh else 0) | (2 if en_rms else 0)
         comm_ctx = torch.tensor(
             [
-                1 if aiv1_rows_per_wave > 0 else 0,
+                2 if is_mega else (1 if aiv1_rows_per_wave > 0 else 0),
                 routed_out.data_ptr(),
                 peer_comb_ptrs.data_ptr(),
                 p_src_rank.data_ptr(),
@@ -1142,6 +1171,23 @@ def _ubmem_worker(rank: int, world_size: int, shapes: list[int], skip_bench: boo
                 p_src_k.data_ptr(),
                 (T_per_rank << 32) | H,
                 (aiv1_rows_per_wave << 32) | world_size,
+                # Stage 3c Single Mega-Kernel fields [8..23]
+                peer_x_ptrs.data_ptr(),
+                peer_xsf_ptrs.data_ptr(),
+                peer_flag_ptrs.data_ptr(),
+                aiv_flags.data_ptr(),
+                routed_x.data_ptr(),
+                0,  # unused: SF transpose happens in-UB via asc_transto5hd_b16 (ZERO sf_rm HBM!)
+                routed_sf.data_ptr(),
+                combine_in.data_ptr(),
+                sh_out.data_ptr(),
+                rms_w.data_ptr(),
+                final_out.data_ptr(),
+                (trm << 32) | num_waves,
+                (rank << 32) | K,
+                (aiv0_pull_waves << 32) | (ring_blks * bm),
+                (0 << 32) | l1_push_step,
+                (flags_bits << 32) | 0,
             ],
             dtype=torch.int64,
             device=dev,
@@ -1155,26 +1201,38 @@ def _ubmem_worker(rank: int, world_size: int, shapes: list[int], skip_bench: boo
         local_ws_ptrs = torch.tensor([routed_x.data_ptr(), routed_sf.data_ptr(), routed_out.data_ptr(), 0, combine_in.data_ptr()], dtype=torch.int64, device=dev)
 
         def run_once(ep: int):
-            disp_kern(
-                local_src_ptrs, peer_rx_ptrs, peer_rsf_ptrs, peer_flag_ptrs,
-                local_ws_ptrs, aiv_flags, p_dst_rank, p_dst_row, prog,
-                trm, num_prog_slots, rank, ep,
-            )
-            comp_kern(
-                routed_x, routed_sf, routed_topk_w,
-                w1_nz, w1_sf_s, w2_nz, w2_sf_s,
-                blk_group, blk_m_start, blk_actual_m,
-                x, x_sf, sh_w1_int, sh_w1_sf_int, sh_w2, sh_w2_sf,
-                sh_l2_x, sh_l2_sf, sh_out,
-                ring_l2_x, ring_l2_sf, routed_out,
-                prog, comm_ctx, dummy_rows, rms_w, dummy_final,
-            )
-            comb_kern(
-                local_ws_ptrs, peer_comb_ptrs, peer_flag_ptrs, aiv_flags,
-                p_src_rank, p_src_tok, p_src_k,
-                combine_in, sh_out, rms_w, final_out,
-                combine_row_begin, rank, ep,
-            )
+            if is_mega:
+                # Stage 3c: TRUE SINGLE KERNEL LAUNCH PER RANK!
+                comp_kern(
+                    routed_x, routed_sf, routed_topk_w,
+                    w1_nz, w1_sf_s, w2_nz, w2_sf_s,
+                    blk_group, blk_m_start, blk_actual_m,
+                    x, x_sf, sh_w1_int, sh_w1_sf_int, sh_w2, sh_w2_sf,
+                    sh_l2_x, sh_l2_sf, sh_out,
+                    ring_l2_x, ring_l2_sf, routed_out,
+                    prog, comm_ctx, dummy_rows, rms_w, final_out, ep,
+                )
+            else:
+                disp_kern(
+                    local_src_ptrs, peer_rx_ptrs, peer_rsf_ptrs, peer_flag_ptrs,
+                    local_ws_ptrs, aiv_flags, p_dst_rank, p_dst_row, prog,
+                    trm, num_prog_slots, rank, ep,
+                )
+                comp_kern(
+                    routed_x, routed_sf, routed_topk_w,
+                    w1_nz, w1_sf_s, w2_nz, w2_sf_s,
+                    blk_group, blk_m_start, blk_actual_m,
+                    x, x_sf, sh_w1_int, sh_w1_sf_int, sh_w2, sh_w2_sf,
+                    sh_l2_x, sh_l2_sf, sh_out,
+                    ring_l2_x, ring_l2_sf, routed_out,
+                    prog, comm_ctx, dummy_rows, rms_w, dummy_final, 0,
+                )
+                comb_kern(
+                    local_ws_ptrs, peer_comb_ptrs, peer_flag_ptrs, aiv_flags,
+                    p_src_rank, p_src_tok, p_src_k,
+                    combine_in, sh_out, rms_w, final_out,
+                    combine_row_begin, rank, ep,
+                )
 
         torch.npu.synchronize()
         dist.barrier()
@@ -1194,6 +1252,8 @@ def _ubmem_worker(rank: int, world_size: int, shapes: list[int], skip_bench: boo
         dist.all_gather(all_sf, x_sf)
         all_x_cpu = [t.cpu() for t in all_x_u8]
         all_sf_cpu = [t.cpu() for t in all_sf]
+        del all_x_u8, all_sf
+        torch.npu.empty_cache()
 
         ref_rx_u8 = torch.zeros((trm, H), dtype=torch.uint8)
         ref_rsf = torch.zeros((H // 64, trm), dtype=torch.int16)
@@ -1204,6 +1264,7 @@ def _ubmem_worker(rank: int, world_size: int, shapes: list[int], skip_bench: boo
                 idx_tok = st_c[m].long()
                 ref_rx_u8[m] = all_x_cpu[sr][idx_tok]
                 ref_rsf[:, m] = all_sf_cpu[sr][:, idx_tok]
+        del all_x_cpu, all_sf_cpu
 
         valid_m = sr_c >= 0
         disp_x_eq = torch.equal(routed_x.cpu().view(torch.uint8)[valid_m], ref_rx_u8[valid_m])
@@ -1224,24 +1285,27 @@ def _ubmem_worker(rank: int, world_size: int, shapes: list[int], skip_bench: boo
         sk1(x, sh_w1_int, x_sf, sh_w1_sf_int, ref_sh_l2_x, ref_sh_l2_sf)
         sk2(ref_sh_l2_x, sh_w2, ref_sh_l2_sf, sh_w2_sf, ref_sh_out)
         torch.npu.synchronize()
+        del ref_rx_u8, ref_rsf, ref_rx_d, ref_rsf_d, ref_l2_x, ref_l2_sf, ref_sh_l2_x, ref_sh_l2_sf
+        torch.npu.empty_cache()
 
-        # Gather reference routed_out across ranks to build exact reference combine_in on each rank
+        # Stream reference routed_out rank-by-rank via broadcast (1x buffer instead of 8x all_gather)
         max_trm_all = torch.tensor([trm], dtype=torch.int64, device=dev)
         dist.all_reduce(max_trm_all, op=dist.ReduceOp.MAX)
         pad_trm = int(max_trm_all.item())
-        send_rout = torch.zeros((pad_trm, H), dtype=torch.bfloat16, device=dev)
-        send_rout[:trm] = ref_r_out
-        all_rout = [torch.empty((pad_trm, H), dtype=torch.bfloat16, device=dev) for _ in range(world_size)]
-        dist.all_gather(all_rout, send_rout)
-
-        # Gather source routing metadata to construct exact ref_comb on this rank
+        peer_rout = torch.empty((pad_trm, H), dtype=torch.bfloat16, device=dev)
         ref_comb = torch.zeros((K, T_per_rank, H), dtype=torch.bfloat16, device=dev)
         for dst_r in range(world_size):
+            if rank == dst_r:
+                peer_rout.zero_()
+                peer_rout[:trm] = ref_r_out
+            dist.broadcast(peer_rout, src=dst_r)
             m = p_dst_rank == dst_r
             if m.any():
                 tok_ids, k_ids = torch.where(m)
                 row_ids = p_dst_row[tok_ids, k_ids].long()
-                ref_comb[k_ids, tok_ids] = all_rout[dst_r][row_ids]
+                ref_comb[k_ids, tok_ids] = peer_rout[row_ids]
+        del peer_rout, ref_r_out
+        torch.npu.empty_cache()
 
         comb_diff = calc_diff(combine_in, ref_comb)
         sh_diff = calc_diff(sh_out, ref_sh_out)
@@ -1249,6 +1313,8 @@ def _ubmem_worker(rank: int, world_size: int, shapes: list[int], skip_bench: boo
         vm = torch.ones((comb_all.shape[0], T_per_rank), dtype=torch.int32, device=dev)
         ref_final = ref_combine_reduce_rmsnorm(comb_all, vm, rms_w, enable_rmsnorm=en_rms, out_dtype=torch.bfloat16, rms_eps=rms_eps)
         f_diff = calc_diff(final_out, ref_final)
+        del ref_comb, ref_sh_out, comb_all, vm, ref_final
+        torch.npu.empty_cache()
 
         diffs_t = torch.tensor([comb_diff, sh_diff, f_diff], dtype=torch.float32, device=dev)
         all_diffs = [torch.empty_like(diffs_t) for _ in range(world_size)]
@@ -1273,50 +1339,72 @@ def _ubmem_worker(rank: int, world_size: int, shapes: list[int], skip_bench: boo
             d_list, c_list, cb_list, tot_list = [], [], [], []
             for _ in range(15):
                 epoch += 1
-                ev0.record()
-                disp_kern(
-                    local_src_ptrs, peer_rx_ptrs, peer_rsf_ptrs, peer_flag_ptrs,
-                    local_ws_ptrs, aiv_flags, p_dst_rank, p_dst_row, prog,
-                    trm, num_prog_slots, rank, epoch,
-                )
-                ev1.record()
-                comp_kern(
-                    routed_x, routed_sf, routed_topk_w,
-                    w1_nz, w1_sf_s, w2_nz, w2_sf_s,
-                    blk_group, blk_m_start, blk_actual_m,
-                    x, x_sf, sh_w1_int, sh_w1_sf_int, sh_w2, sh_w2_sf,
-                    sh_l2_x, sh_l2_sf, sh_out,
-                    ring_l2_x, ring_l2_sf, routed_out,
-                    prog, comm_ctx, dummy_rows, rms_w, dummy_final,
-                )
-                ev2.record()
-                comb_kern(
-                    local_ws_ptrs, peer_comb_ptrs, peer_flag_ptrs, aiv_flags,
-                    p_src_rank, p_src_tok, p_src_k,
-                    combine_in, sh_out, rms_w, final_out,
-                    combine_row_begin, rank, epoch,
-                )
-                ev3.record()
-                torch.npu.synchronize()
-                d_list.append(ev0.elapsed_time(ev1) * 1000.0)
-                c_list.append(ev1.elapsed_time(ev2) * 1000.0)
-                cb_list.append(ev2.elapsed_time(ev3) * 1000.0)
-                tot_list.append(ev0.elapsed_time(ev3) * 1000.0)
+                if is_mega:
+                    ev0.record()
+                    comp_kern(
+                        routed_x, routed_sf, routed_topk_w,
+                        w1_nz, w1_sf_s, w2_nz, w2_sf_s,
+                        blk_group, blk_m_start, blk_actual_m,
+                        x, x_sf, sh_w1_int, sh_w1_sf_int, sh_w2, sh_w2_sf,
+                        sh_l2_x, sh_l2_sf, sh_out,
+                        ring_l2_x, ring_l2_sf, routed_out,
+                        prog, comm_ctx, dummy_rows, rms_w, final_out, epoch,
+                    )
+                    ev3.record()
+                    torch.npu.synchronize()
+                    tot_list.append(ev0.elapsed_time(ev3) * 1000.0)
+                else:
+                    ev0.record()
+                    disp_kern(
+                        local_src_ptrs, peer_rx_ptrs, peer_rsf_ptrs, peer_flag_ptrs,
+                        local_ws_ptrs, aiv_flags, p_dst_rank, p_dst_row, prog,
+                        trm, num_prog_slots, rank, epoch,
+                    )
+                    ev1.record()
+                    comp_kern(
+                        routed_x, routed_sf, routed_topk_w,
+                        w1_nz, w1_sf_s, w2_nz, w2_sf_s,
+                        blk_group, blk_m_start, blk_actual_m,
+                        x, x_sf, sh_w1_int, sh_w1_sf_int, sh_w2, sh_w2_sf,
+                        sh_l2_x, sh_l2_sf, sh_out,
+                        ring_l2_x, ring_l2_sf, routed_out,
+                        prog, comm_ctx, dummy_rows, rms_w, dummy_final, 0,
+                    )
+                    ev2.record()
+                    comb_kern(
+                        local_ws_ptrs, peer_comb_ptrs, peer_flag_ptrs, aiv_flags,
+                        p_src_rank, p_src_tok, p_src_k,
+                        combine_in, sh_out, rms_w, final_out,
+                        combine_row_begin, rank, epoch,
+                    )
+                    ev3.record()
+                    torch.npu.synchronize()
+                    d_list.append(ev0.elapsed_time(ev1) * 1000.0)
+                    c_list.append(ev1.elapsed_time(ev2) * 1000.0)
+                    cb_list.append(ev2.elapsed_time(ev3) * 1000.0)
+                    tot_list.append(ev0.elapsed_time(ev3) * 1000.0)
 
-            d_list.sort(); c_list.sort(); cb_list.sort(); tot_list.sort()
+            tot_list.sort()
             mid = len(tot_list) // 2
-            disp_us, comp_us, comb_us, tot_us = d_list[mid], c_list[mid], cb_list[mid], tot_list[mid]
+            tot_us = tot_list[mid]
             min_us = tot_list[0]
             if rank == 0:
                 per_rank_flops = 6.0 * H * I * (T_per_rank * K) + 6.0 * H * SI * T_per_rank
                 agg_tflops = (per_rank_flops * world_size) / tot_us / 1e6
                 p2p_bytes = (T_per_rank * K) * (7.0 / 8.0) * (H + (H // 64) * 2 + H * 2)
-                comm_bw = p2p_bytes / ((disp_us + comb_us) * 1e-6) / 1e9
                 e2e_bw = p2p_bytes / (tot_us * 1e-6) / 1e9
-                print(f"  >>> 8-CARD UBMEM E2E BENCHMARK (Dispatch Push + Persistent MixedKernel + Combine Push/Reduce/RMS):", flush=True)
-                print(f"      e2e_p50  = {tot_us:8.2f} us | e2e_min = {min_us:8.2f} us", flush=True)
-                print(f"      breakdown (rank 0): dispatch = {disp_us:7.2f} us | compute(MixedKernel) = {comp_us:7.2f} us | combine+rms = {comb_us:7.2f} us", flush=True)
-                print(f"      compute = {per_rank_flops/comp_us/1e6:5.1f} TFLOPS/card | E2E = {per_rank_flops/tot_us/1e6:5.1f} TFLOPS/card ({agg_tflops:6.1f} TFLOPS 8-card) | UBMEM comm BW = {comm_bw:5.1f} GB/s/rank (E2E {e2e_bw:4.1f} GB/s)", flush=True)
+                if is_mega:
+                    print(f"  >>> 8-CARD STAGE 3c SINGLE MEGA-KERNEL E2E BENCHMARK (1 Launch/Rank: Pull Dispatch + Shared + Routed + Combine + RMSNorm):", flush=True)
+                    print(f"      e2e_p50  = {tot_us:8.2f} us | e2e_min = {min_us:8.2f} us", flush=True)
+                    print(f"      E2E = {per_rank_flops/tot_us/1e6:5.1f} TFLOPS/card ({agg_tflops:6.1f} TFLOPS 8-card) | UBMEM E2E comm BW = {e2e_bw:5.1f} GB/s/rank", flush=True)
+                else:
+                    d_list.sort(); c_list.sort(); cb_list.sort()
+                    disp_us, comp_us, comb_us = d_list[mid], c_list[mid], cb_list[mid]
+                    comm_bw = p2p_bytes / ((disp_us + comb_us) * 1e-6) / 1e9
+                    print(f"  >>> 8-CARD UBMEM E2E BENCHMARK (Dispatch Push + Persistent MixedKernel + Combine Push/Reduce/RMS):", flush=True)
+                    print(f"      e2e_p50  = {tot_us:8.2f} us | e2e_min = {min_us:8.2f} us", flush=True)
+                    print(f"      breakdown (rank 0): dispatch = {disp_us:7.2f} us | compute(MixedKernel) = {comp_us:7.2f} us | combine+rms = {comb_us:7.2f} us", flush=True)
+                    print(f"      compute = {per_rank_flops/comp_us/1e6:5.1f} TFLOPS/card | E2E = {per_rank_flops/tot_us/1e6:5.1f} TFLOPS/card ({agg_tflops:6.1f} TFLOPS 8-card) | UBMEM comm BW = {comm_bw:5.1f} GB/s/rank (E2E {e2e_bw:4.1f} GB/s)", flush=True)
 
     dist.barrier()
     dist.destroy_process_group()
@@ -1327,35 +1415,55 @@ def main():
     parser.add_argument("--skip-bench", action="store_true", help="Run 8-card accuracy verification only")
     parser.add_argument("--shapes", nargs="+", type=int, default=[2048, 4096], help="T_per_rank Prefill shapes to test")
     parser.add_argument("--comm-backend", choices=["ubmem", "p2p"], default="ubmem", help="ubmem (8-proc HCCL SymmBuffer) or p2p (single-proc fallback)")
+    parser.add_argument("--mode", choices=["megakernel", "stage3b"], default="megakernel", help="megakernel (Stage 3c 1-launch/rank) or stage3b (3-launch/rank)")
+    parser.add_argument("--ring-blks", type=int, default=0, help="Ring buffer blocks (default: 16 for megakernel, 32 for stage3b)")
+    parser.add_argument("--aiv0-pull-waves", type=int, default=2, help="Initial Dispatch waves pulled by AIV0 during Shared FFN")
+    parser.add_argument("--l1-push-step", type=int, default=0, help="Combine rows/core/tile pushed by AIV1 during Routed Linear1 gaps")
+    parser.add_argument("--compile-only", action="store_true", help="Pre-compile Stage 3c kernels on CPU/device 0 and exit without launching 8-card run")
     parser.add_argument("--master-port", type=int, default=29521, help="Master port for 8-proc UBMEM launch")
     args = parser.parse_args()
 
     if args.comm_backend == "ubmem":
         # Pre-compile once in parent process (populates TileLang disk cache so 8 workers never hit HCCL connect timeout)
         tilelang.set_log_level("ERROR")
-        torch.npu.set_device(0)
-        num_cores = get_num_aic_cores()
+        num_cores = 32
+        if not args.compile_only:
+            torch.npu.set_device(0)
+            num_cores = get_num_aic_cores()
         H, I, SI, K = 5120, 2304, 2304, 6
-        bm, mm, mk, ring_blks = 256, 128, 256, 32
+        bm, mm, mk = 256, 128, 256
+        is_mega = (args.mode == "megakernel")
+        ring_blks = args.ring_blks if args.ring_blks > 0 else (16 if is_mega else 32)
         t_pre = time.perf_counter()
-        print(f"Pre-compiling/loading Stage 3b TileLang kernels on device 0 ({num_cores} AIC)...", flush=True)
-        build_stage3_dispatch_push_kernel(hidden=H, num_topk=K, world_size=8, num_blocks=num_cores)
+        print(f"Pre-compiling/loading Stage 3c ({args.mode}, ring_blks={ring_blks}) TileLang kernels ({num_cores} AIC)...", flush=True)
+        if not is_mega:
+            build_stage3_dispatch_push_kernel(hidden=H, num_topk=K, world_size=8, num_blocks=num_cores)
         build_mega_moe_stage2_persistent(
             hidden=H, intermediate_hidden=I, shared_intermediate=SI, num_topk=K,
             block_m=bm, mad_m=mm, mad_k=mk, num_ring_blocks=ring_blks,
-            has_shared=True, enable_rmsnorm=True, enable_combine_reduce=False,
+            has_shared=True, enable_rmsnorm=True,
+            enable_combine_reduce=False, enable_single_megakernel=is_mega,
             clamp_val=7.0, rms_eps=1e-6, num_blocks=num_cores,
         )
-        build_stage3_combine_push_reduce_kernel(
-            hidden=H, num_topk=K, world_size=8,
-            has_shared=True, enable_rmsnorm=True, rms_eps=1e-6, num_blocks=num_cores,
-        )
+        if not is_mega:
+            build_stage3_combine_push_reduce_kernel(
+                hidden=H, num_topk=K, world_size=8,
+                has_shared=True, enable_rmsnorm=True, rms_eps=1e-6, num_blocks=num_cores,
+            )
         build_fp8_fp4_grouped_gemm1_swiglu_quant(I, H, bm, mm, mk, clamp_val=7.0, num_blocks=num_cores)
         build_fp8_fp4_grouped_gemm2(H, I, bm, 256, 128, num_blocks=num_cores)
         build_shared_gemm1_swiglu_quant(SI, H, bm, mm, mk, clamp_val=7.0, num_blocks=num_cores)
         build_shared_gemm2(H, SI, bm, 256, 128, num_blocks=num_cores)
-        print(f"Pre-compile/cache warm finished in {time.perf_counter() - t_pre:.1f}s. Spawning 8 UBMEM workers...", flush=True)
-        mp.spawn(_ubmem_worker, args=(8, args.shapes, args.skip_bench, args.master_port), nprocs=8, join=True)
+        print(f"Pre-compile/cache warm finished in {time.perf_counter() - t_pre:.1f}s.", flush=True)
+        if args.compile_only:
+            return
+        print("Spawning 8 UBMEM workers...", flush=True)
+        mp.spawn(
+            _ubmem_worker,
+            args=(8, args.shapes, args.skip_bench, args.master_port, args.mode, ring_blks, args.aiv0_pull_waves, args.l1_push_step),
+            nprocs=8,
+            join=True,
+        )
         return
 
     tilelang.set_log_level("ERROR")

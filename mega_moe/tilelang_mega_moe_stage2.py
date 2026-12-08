@@ -170,11 +170,15 @@ def build_mega_moe_stage2_persistent(
     has_shared: bool = True,
     enable_rmsnorm: bool = True,
     enable_combine_reduce: bool = True,
+    enable_single_megakernel: bool = False,
     clamp_val: float = 7.0,
     rms_eps: float = 1e-6,
     num_blocks: int = 32,
 ):
-    """Single Persistent T.MixedKernel fusing Shared FFN + Routed FFN (FP8xFP4) + optional Combine Reduce (+ RMSNorm)."""
+    """Single Persistent T.MixedKernel fusing Shared FFN + Routed FFN (FP8xFP4) + optional Combine Reduce (+ RMSNorm).
+    When `enable_single_megakernel=True` (Stage 3c), fuses 8-card Pull-Based Wave Dispatch (+ in-UB hardware
+    `asc_transto5hd_b16` SF transpose), L1-gap/L2 Combine Push overlap, and Phase 3 Tail Combine + 2-Stage
+    Reduce + Resident-W RMSNorm into ONE single kernel launch/rank."""
     block_n = 256
     block_k = 256
     mad_n = 128
@@ -280,11 +284,12 @@ def build_mega_moe_stage2_persistent(
         gm_routed_out: T.Tensor((total_routed_m, hidden), "bfloat16"),
         # ProgressStage & Stage 3 Comm Context
         gm_progress: T.Tensor((num_prog_elems,), "int32"),
-        gm_comm_ctx: T.Tensor((8,), "int64"),
+        gm_comm_ctx: T.Tensor((24,), "int64"),
         # Combine Reduce & RMSNorm
         gm_token_routed_rows: T.Tensor((num_topk, num_tokens), "int32"),
         gm_rms_w: T.Tensor((hidden,), "bfloat16"),
         gm_final_out: T.Tensor((num_tokens, hidden), "bfloat16"),
+        comm_epoch: T.int32,
     ):
         with T.MixedKernel(num_blocks) as (block_idx, sid):
             T.import_source(SYNC_HOOKS_SRC)
@@ -312,22 +317,27 @@ def build_mega_moe_stage2_persistent(
             ub_out_fp8 = T.alloc_shared((mad_m, 128), "float8_e4m3fn")
             ub_out_sf = T.alloc_shared((2, mad_m), "int16")
 
-            # Phase 3 Combine Reduce (+ RMSNorm) compact UB OR In-Kernel AIV1 Wave Combine Push UB
+            # Phase 3 Combine Reduce (+ RMSNorm) compact UB OR In-Kernel Comm/Epilogue UB
             ub_sync_anchor = T.alloc_shared((16,), "int32")
             num_comb_push_stages = min(8, (84 * 1024) // (hidden * 2))
-            if enable_combine_reduce:
+            aiv1_comm_bytes = num_comb_push_stages * hidden * 2
+            aiv0_comm_bytes = 56 * 1024
+            if enable_single_megakernel:
+                ub_aiv0_comm = T.alloc_shared((aiv0_comm_bytes,), "uint8")
+                ub_comb_push = T.alloc_shared((num_comb_push_stages * hidden,), "bfloat16")
+            elif enable_combine_reduce:
                 ub_red_buf = T.alloc_shared((hidden,), "bfloat16")
                 ub_red_acc = T.alloc_shared((hidden,), "float32")
                 ub_red_sq = T.alloc_shared((hidden // 128, 64), "float32")
             else:
                 ub_comb_push = T.alloc_shared((num_comb_push_stages * hidden,), "bfloat16")
 
-            ub_ver = 1 if enable_combine_reduce else 2
+            ub_ver = 1 if (enable_combine_reduce and not enable_single_megakernel) else 2
             T.annotate_buffer_versions(
                 {
-                    l1a: 3,
+                    l1a: 2,
                     l1b: 3,
-                    l1b_sh: 1,
+                    l1b_sh: 2,
                     l1_sfa: (2, "write_counter"),
                     l1_sfb: (2, "write_counter"),
                     l0a: 2,
@@ -348,14 +358,36 @@ def build_mega_moe_stage2_persistent(
             num_shared_m_blocks = T.ceildiv(num_tokens, block_m) if has_shared else 0
 
             # =====================================================================
+            # PHASE 0 (Stage 3c): AIV0 Pull-Based Initial Waves Overlapped with Shared FFN!
+            #   During Phase 1 Shared FFN (~365 us), AIV0 is 100% idle -> starts pulling
+            #   Waves 0..aiv0_pull_waves-1 + in-UB hardware SF transpose immediately at t=0!
+            # =====================================================================
+            if enable_single_megakernel:
+                if sid == 0:
+                    T.evaluate(
+                        T.call_extern(
+                            "void",
+                            "mega_moe_hooks::mm_stage3c_aiv0_pull_initial_waves",
+                            T.address_of(gm_comm_ctx[0]),
+                            T.address_of(gm_progress[0]),
+                            T.address_of(ub_aiv0_comm[0]),
+                            block_idx,
+                            num_blocks,
+                            aiv0_comm_bytes,
+                        )
+                    )
+
+            # =====================================================================
             # PHASE 1: Shared Expert FFN (FP8 x FP8 Linear1+SwiGLU+Quant -> Linear2)
+            #   N-Outer / M-Inner L2 swizzle: all 16 cores in each dielet broadcast-share
+            #   the same weight N-block in lockstep while keeping each core's M-block hot!
             # =====================================================================
             if has_shared:
                 total_sh_l1_dom = num_shared_m_blocks * local_shared_l1_n
                 for t_it in T.serial(T.ceildiv(T.max(total_sh_l1_dom - local_core_idx, 0), cores_per_domain)):
                     local_task = local_core_idx + t_it * cores_per_domain
-                    mb = local_task // local_shared_l1_n
-                    n_block_idx = domain_idx * local_shared_l1_n + (local_task % local_shared_l1_n)
+                    n_block_idx = domain_idx * local_shared_l1_n + (local_task // num_shared_m_blocks)
+                    mb = local_task % num_shared_m_blocks
                     m_idx = mb * block_m
                     n_idx = n_block_idx * block_n
                     actual_m = T.min(T.max(num_tokens - m_idx, 1), block_m)
@@ -401,19 +433,34 @@ def build_mega_moe_stage2_persistent(
                                         )
 
                 # Single wave-level handoff from Shared Linear1 (AIV1) -> Shared Linear2 (AIC)
+                # In Stage 3c, AIV1 ALSO pulls Wave `aiv0_pull_waves` (e.g. Wave 2) during Shared Linear2!
                 if sid == 1:
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            "mega_moe_hooks::mm_wave_publish_aiv1",
-                            T.address_of(ub_sync_anchor[0]),
-                            T.address_of(gm_progress[0]),
-                            0,  # slot 0 = Shared
-                            1,  # kLinear1Ready
-                            block_idx,
-                            num_blocks,
+                    if enable_single_megakernel:
+                        T.evaluate(
+                            T.call_extern(
+                                "void",
+                                "mega_moe_hooks::mm_stage3c_aiv1_publish_shared_and_pull",
+                                T.address_of(gm_comm_ctx[0]),
+                                T.address_of(gm_progress[0]),
+                                T.address_of(ub_comb_push[0]),
+                                block_idx,
+                                num_blocks,
+                                aiv1_comm_bytes,
+                            )
                         )
-                    )
+                    else:
+                        T.evaluate(
+                            T.call_extern(
+                                "void",
+                                "mega_moe_hooks::mm_wave_publish_aiv1",
+                                T.address_of(ub_sync_anchor[0]),
+                                T.address_of(gm_progress[0]),
+                                0,  # slot 0 = Shared
+                                1,  # kLinear1Ready
+                                block_idx,
+                                num_blocks,
+                            )
+                        )
                 T.evaluate(
                     T.call_extern(
                         "void",
@@ -425,12 +472,12 @@ def build_mega_moe_stage2_persistent(
                     )
                 )
 
-                # Shared Linear2: runs back-to-back across all tiles with zero per-tile barriers
+                # Shared Linear2: N-Outer / M-Inner L2 swizzle, zero per-tile barriers
                 total_sh_l2_dom = num_shared_m_blocks * local_l2_n
                 for t_it in T.serial(T.ceildiv(T.max(total_sh_l2_dom - local_core_idx, 0), cores_per_domain)):
                     local_task = local_core_idx + t_it * cores_per_domain
-                    mb = local_task // local_l2_n
-                    n_block_idx = domain_idx * local_l2_n + (local_task % local_l2_n)
+                    n_block_idx = domain_idx * local_l2_n + (local_task // num_shared_m_blocks)
+                    mb = local_task % num_shared_m_blocks
                     m_idx = mb * block_m
                     n_idx = n_block_idx * block_n
                     actual_m = T.min(T.max(num_tokens - m_idx, 1), block_m)
@@ -469,11 +516,12 @@ def build_mega_moe_stage2_persistent(
                                             unit_flag_ctrl=3,
                                         )
 
-                if enable_combine_reduce:
+                if enable_combine_reduce or enable_single_megakernel:
                     T.evaluate(
                         T.call_extern(
                             "void",
                             "mega_moe_hooks::mm_wave_publish_aic",
+                            T.address_of(l0c[0, 0, 0, 0]),
                             T.address_of(gm_progress[0]),
                             0,  # slot 0 = Shared
                             2,  # kLinear2Ready
@@ -484,28 +532,45 @@ def build_mega_moe_stage2_persistent(
 
             # =====================================================================
             # PHASE 2: Routed Expert FFN (FP8 x Packed FP4) in Ring-Buffer Waves
-            #   with In-Kernel AIV1 Wave Combine Push Overlap!
+            #   with In-Kernel Pull Dispatch & Wave Combine Push Overlap!
             # =====================================================================
-            T.evaluate(
-                T.call_extern(
-                    "void",
-                    "mega_moe_hooks::mm_wait_dispatched_aic",
-                    T.address_of(gm_progress[0]),
-                    0,  # kDispatched published by Phase 0
-                    num_blocks,
+            if not enable_single_megakernel:
+                T.evaluate(
+                    T.call_extern(
+                        "void",
+                        "mega_moe_hooks::mm_wait_dispatched_aic",
+                        T.address_of(gm_progress[0]),
+                        0,  # kDispatched published by Phase 0
+                        num_blocks,
+                    )
                 )
-            )
             num_waves = T.ceildiv(num_routed_m_blocks, num_ring_blocks)
             for wave in T.serial(num_waves):
                 wave_start = wave * num_ring_blocks
                 wave_m_blocks = T.min(num_routed_m_blocks - wave_start, num_ring_blocks)
 
+                if enable_single_megakernel:
+                    # Wait for per-wave kDispatched (already ready in 0 ns for overlapped waves!)
+                    T.evaluate(
+                        T.call_extern(
+                            "void",
+                            "mega_moe_hooks::mm_wave_wait_all_aic",
+                            T.address_of(gm_progress[0]),
+                            1 + wave,
+                            0,  # kDispatched
+                            num_blocks,
+                        )
+                    )
+
                 # Sub-phase 2a: Routed Linear1 + Clamp + SwiGLU * topk_w + MXFP8 Quant -> Ring Buffer
+                # N-Outer / M-Inner L2 swizzle: keeps each core's M-block hot across N-blocks while
+                # consecutive cores (same expert) lockstep-share weights in dielet L2!
                 wave_l1_tasks_dom = wave_m_blocks * local_routed_l1_n
-                for t_it in T.serial(T.ceildiv(T.max(wave_l1_tasks_dom - local_core_idx, 0), cores_per_domain)):
+                num_l1_tiles_core = T.ceildiv(T.max(wave_l1_tasks_dom - local_core_idx, 0), cores_per_domain)
+                for t_it in T.serial(num_l1_tiles_core):
                     local_task = local_core_idx + t_it * cores_per_domain
-                    local_mb = local_task // local_routed_l1_n
-                    n_block_idx = domain_idx * local_routed_l1_n + (local_task % local_routed_l1_n)
+                    n_block_idx = domain_idx * local_routed_l1_n + (local_task // wave_m_blocks)
+                    local_mb = local_task % wave_m_blocks
                     mb = wave_start + local_mb
                     group_idx = gm_block_group[mb]
                     m_idx = gm_block_m_start[mb]
@@ -557,10 +622,42 @@ def build_mega_moe_stage2_persistent(
                                             gm_ring_l2_sf[n_block_idx * 2 : n_block_idx * 2 + 2, ring_m_idx + m_mad_idx : ring_m_idx + m_mad_idx + eff_mad_m],
                                         )
 
+                    if enable_single_megakernel:
+                        if sid == 1:
+                            T.evaluate(
+                                T.call_extern(
+                                    "void",
+                                    "mega_moe_hooks::mm_stage3c_aiv1_l1_tile_comm",
+                                    T.address_of(gm_comm_ctx[0]),
+                                    T.address_of(gm_progress[0]),
+                                    T.address_of(ub_comb_push[0]),
+                                    wave,
+                                    t_it,
+                                    block_idx,
+                                    num_blocks,
+                                    aiv1_comm_bytes,
+                                )
+                            )
+
                 # Atomic-order wave handoff: FIRST publishes kLinear1Ready to release AIC for Wave `wave` Linear2,
-                # THEN overlaps Combine Push of prior wave rows on idle AIV1 while AIC+AIV0 compute Linear2!
+                # THEN overlaps Dispatch Pull / Combine Push on idle AIV1 while AIC+AIV0 compute Linear2!
                 if sid == 1:
-                    if not enable_combine_reduce:
+                    if enable_single_megakernel:
+                        T.evaluate(
+                            T.call_extern(
+                                "void",
+                                "mega_moe_hooks::mm_stage3c_aiv1_publish_and_comm_wave",
+                                T.address_of(gm_comm_ctx[0]),
+                                T.address_of(gm_progress[0]),
+                                T.address_of(ub_comb_push[0]),
+                                wave,
+                                num_l1_tiles_core,
+                                block_idx,
+                                num_blocks,
+                                aiv1_comm_bytes,
+                            )
+                        )
+                    elif not enable_combine_reduce:
                         ready_row_end = T.if_then_else(wave > 0, gm_block_m_start[wave * num_ring_blocks], 0)
                         T.evaluate(
                             T.call_extern(
@@ -601,12 +698,12 @@ def build_mega_moe_stage2_persistent(
                     )
                 )
 
-                # Sub-phase 2b: Routed Linear2 (FP8 x FP4 -> BF16) running back-to-back on AIC + AIV0
+                # Sub-phase 2b: Routed Linear2 (FP8 x FP4 -> BF16), N-Outer / M-Inner L2 swizzle
                 wave_l2_tasks_dom = wave_m_blocks * local_l2_n
                 for t_it in T.serial(T.ceildiv(T.max(wave_l2_tasks_dom - local_core_idx, 0), cores_per_domain)):
                     local_task = local_core_idx + t_it * cores_per_domain
-                    local_mb = local_task // local_l2_n
-                    n_block_idx = domain_idx * local_l2_n + (local_task % local_l2_n)
+                    n_block_idx = domain_idx * local_l2_n + (local_task // wave_m_blocks)
+                    local_mb = local_task % wave_m_blocks
                     mb = wave_start + local_mb
                     group_idx = gm_block_group[mb]
                     m_idx = gm_block_m_start[mb]
@@ -651,11 +748,12 @@ def build_mega_moe_stage2_persistent(
                                             unit_flag_ctrl=3,
                                         )
 
-                # Wave-level completion publish from AIC Linear2 -> AIV1 (for Ring Buffer reuse & next wave Combine Push)
+                # Wave-level completion publish from AIC Linear2 -> AIV1 (anchored on float32 l0c so AutoSchedule never hoists!)
                 T.evaluate(
                     T.call_extern(
                         "void",
                         "mega_moe_hooks::mm_wave_publish_aic",
+                        T.address_of(l0c[0, 0, 0, 0]),
                         T.address_of(gm_progress[0]),
                         1 + wave,
                         2,  # kLinear2Ready
@@ -678,9 +776,45 @@ def build_mega_moe_stage2_persistent(
                         )
 
             # =====================================================================
-            # PHASE 3: Combine Reduce (+ optional fused RMSNorm) across all 64 AIVs
+            # PHASE 3: Fused Epilogue across ALL 64 AIVs
+            #   - Stage 3c (`enable_single_megakernel=True`): Tail Combine Push + 8-Card Peer
+            #     Barrier + 2-Stage Double-Buffered Reduce + Resident-W RMSNorm + Self-Reset!
+            #   - Stage 2 (`enable_combine_reduce=True`): Single-card local Reduce + RMSNorm
             # =====================================================================
-            if enable_combine_reduce:
+            if enable_single_megakernel:
+                if sid == 0:
+                    T.evaluate(
+                        T.call_extern(
+                            "void",
+                            "mega_moe_hooks::mm_stage3c_epilogue_all",
+                            T.address_of(gm_comm_ctx[0]),
+                            T.address_of(gm_progress[0]),
+                            T.address_of(ub_aiv0_comm[0]),
+                            block_idx,
+                            0,
+                            num_blocks,
+                            aiv0_comm_bytes,
+                            comm_epoch,
+                            T.float32(rms_eps),
+                        )
+                    )
+                if sid == 1:
+                    T.evaluate(
+                        T.call_extern(
+                            "void",
+                            "mega_moe_hooks::mm_stage3c_epilogue_all",
+                            T.address_of(gm_comm_ctx[0]),
+                            T.address_of(gm_progress[0]),
+                            T.address_of(ub_comb_push[0]),
+                            block_idx,
+                            1,
+                            num_blocks,
+                            aiv1_comm_bytes,
+                            comm_epoch,
+                            T.float32(rms_eps),
+                        )
+                    )
+            elif enable_combine_reduce:
                 vec_idx = block_idx * 2 + sid
                 for it in T.serial(T.ceildiv(num_tokens, total_aivs)):
                     if it == 0:
@@ -846,7 +980,7 @@ if __name__ == "__main__":
         ring_l2_sf = torch.empty((I // 64, ring_blks * bm), dtype=torch.int16, device=device)
         routed_out = torch.empty((total_routed_m, H), dtype=torch.bfloat16, device=device)
         final_out = torch.empty((T_tok, H), dtype=torch.bfloat16, device=device)
-        comm_ctx = torch.zeros((8,), dtype=torch.int64, device=device)
+        comm_ctx = torch.zeros((24,), dtype=torch.int64, device=device)
 
         # Build Persistent Stage 2 MixedKernel
         mega_kern = build_mega_moe_stage2_persistent(
@@ -891,7 +1025,7 @@ if __name__ == "__main__":
                 blk_group, blk_m_start, blk_actual_m,
                 sh_x, sh_x_sf, sh_w1_int, sh_w1_sf_int, sh_w2, sh_w2_sf,
                 sh_l2_x, sh_l2_sf, sh_out, ring_l2_x, ring_l2_sf, routed_out,
-                prog, comm_ctx, token_routed_rows, rms_w, final_out,
+                prog, comm_ctx, token_routed_rows, rms_w, final_out, 0,
             )
 
         def run_multikernel():
