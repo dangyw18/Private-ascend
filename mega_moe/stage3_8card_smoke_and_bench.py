@@ -34,15 +34,19 @@ Deliverables verified:
 
 import argparse
 import ctypes
+import os
 import sys
 import time
 import types
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 import torch_npu
 
 sys.path.insert(0, "/home/dyw/tilelang")
+sys.path.insert(0, "/home/dyw/DeepGEMM-Ascend")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent / "standalone_ops"))
 
@@ -87,11 +91,19 @@ ACL_MEM_MALLOC_HUGE_FIRST_P2P = 3
 ACL_MEMCPY_DEVICE_TO_HOST = 2
 ACL_MEMCPY_DEVICE_TO_DEVICE = 3
 
+_ALLOC_CB_TYPE = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_ssize_t, ctypes.c_int, ctypes.c_void_p)
+_FREE_CB_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+_P2P_ALLOC_CB = None
+_P2P_FREE_CB = None
+_P2P_POOLS = {}
+
 
 def _get_acl():
     global _ACL
     if _ACL is None:
         acl = ctypes.CDLL("libascendcl.so")
+        acl.aclrtSetDevice.argtypes = [ctypes.c_int]
+        acl.aclrtSetDevice.restype = ctypes.c_int
         acl.aclrtMalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_int]
         acl.aclrtMalloc.restype = ctypes.c_int
         acl.aclrtFree.argtypes = [ctypes.c_void_p]
@@ -104,44 +116,78 @@ def _get_acl():
     return _ACL
 
 
-class P2PBuffer:
-    """P2P-shared device HBM allocation (`ACL_MEM_MALLOC_HUGE_FIRST_P2P`, `is_shared=1`)."""
-
-    def __init__(self, device_id: int, nbytes: int):
+def get_p2p_mem_pool(device_id: int) -> torch.npu.MemPool:
+    """Zero-copy NPU MemPool allocating `ACL_MEM_MALLOC_HUGE_FIRST_P2P` (`is_shared=1`) tensors."""
+    global _P2P_ALLOC_CB, _P2P_FREE_CB
+    if _P2P_ALLOC_CB is None:
         acl = _get_acl()
-        self.device_id = device_id
-        self.nbytes = int(nbytes)
+
+        def _alloc(size, dev, stream):
+            if dev >= 0:
+                acl.aclrtSetDevice(int(dev))
+            ptr = ctypes.c_void_p()
+            nbytes = max(int(size), 32)
+            rc = acl.aclrtMalloc(ctypes.byref(ptr), nbytes, ACL_MEM_MALLOC_HUGE_FIRST_P2P)
+            return ptr.value if rc == 0 else 0
+
+        def _free(ptr, size, stream):
+            if ptr:
+                acl.aclrtFree(ctypes.c_void_p(ptr))
+
+        _P2P_ALLOC_CB = _ALLOC_CB_TYPE(_alloc)
+        _P2P_FREE_CB = _FREE_CB_TYPE(_free)
+
+    if device_id not in _P2P_POOLS:
         torch.npu.set_device(device_id)
-        ptr = ctypes.c_void_p()
-        rc = acl.aclrtMalloc(ctypes.byref(ptr), self.nbytes, ACL_MEM_MALLOC_HUGE_FIRST_P2P)
-        if rc != 0:
-            raise RuntimeError(f"aclrtMalloc(P2P, dev={device_id}, bytes={self.nbytes}) failed: rc={rc}")
-        rc = acl.aclrtMemset(ptr, self.nbytes, 0, self.nbytes)
-        if rc != 0:
-            raise RuntimeError(f"aclrtMemset(P2P, dev={device_id}) failed: rc={rc}")
-        self._ptr = ptr
+        alloc_addr = ctypes.cast(_P2P_ALLOC_CB, ctypes.c_void_p).value
+        free_addr = ctypes.cast(_P2P_FREE_CB, ctypes.c_void_p).value
+        custom_alloc = torch_npu._C._npu_customAllocator(alloc_addr, free_addr)
+        _P2P_POOLS[device_id] = torch.npu.MemPool(custom_alloc)
+    return _P2P_POOLS[device_id]
 
-    @property
-    def data_ptr(self) -> int:
-        return int(self._ptr.value)
 
-    def to_cpu_tensor(self, shape, dtype: torch.dtype) -> torch.Tensor:
-        out = torch.empty(shape, dtype=dtype, device="cpu")
-        nbytes = out.numel() * out.element_size()
-        assert nbytes == self.nbytes
-        torch.npu.set_device(self.device_id)
-        rc = _get_acl().aclrtMemcpy(
-            ctypes.c_void_p(out.data_ptr()), nbytes, self._ptr, self.nbytes, ACL_MEMCPY_DEVICE_TO_HOST
-        )
-        if rc != 0:
-            raise RuntimeError(f"aclrtMemcpy D2H from P2PBuffer failed: rc={rc}")
-        return out
+@T.macro
+def rmsnorm_f32_const_w_to_bf16_ub(ub_acc, ub_rms_w, ub_out_bf16, ub_sq, hidden: int, rms_eps: float):
+    """RMSNorm reading resident `ub_rms_w` (BF16) and writing BF16 result into `ub_out_bf16`."""
+    num_chunks = hidden // 128
+    with T.SimdVF():
+        mask_f32 = T.simd.pset(32)
+        for c in T.serial(num_chunks):
+            a0 = T.simd.vld(ub_acc[c * 128])
+            a1 = T.simd.vld(ub_acc[c * 128 + 64])
+            sq = T.simd.vadd(T.simd.vmul(a0, a0, mask_f32), T.simd.vmul(a1, a1, mask_f32), mask_f32)
+            T.simd.vsts(ub_sq[c, 0], sq, mask_f32, "NORM_B32")
 
-    def free(self):
-        if self._ptr is not None and self._ptr.value:
-            torch.npu.set_device(self.device_id)
-            _get_acl().aclrtFree(self._ptr)
-            self._ptr = None
+    for c in T.serial(1, num_chunks):
+        with T.SimdVF():
+            mask_f32 = T.simd.pset(32)
+            s0 = T.simd.vld(ub_sq[0, 0])
+            sc = T.simd.vld(ub_sq[c, 0])
+            T.simd.vsts(ub_sq[0, 0], T.simd.vadd(s0, sc, mask_f32), mask_f32, "NORM_B32")
+
+    with T.SimdVF():
+        mask_f32 = T.simd.pset(32)
+        mask16 = T.simd.pset(16)
+        zero_bf16 = T.simd.vdup(T.bfloat16(0), "bfloat16")
+        one_f32 = T.simd.vdup(T.float32(1.0), "float32")
+        sq_acc = T.simd.vld(ub_sq[0, 0])
+        sum_sq = T.simd.vdupv(T.simd.vcadd(sq_acc, mask_f32))
+        mean_sq = T.simd.vmuls(sum_sq, T.float32(1.0 / float(hidden)), mask_f32)
+        inv_rms = T.simd.vdiv(one_f32, T.simd.vsqrt(T.simd.vadds(mean_sq, T.float32(rms_eps), mask_f32), mask_f32), mask_f32)
+
+        for c in T.serial(num_chunks):
+            a0 = T.simd.vld(ub_acc[c * 128])
+            a1 = T.simd.vld(ub_acc[c * 128 + 64])
+            w_bf16 = T.simd.vld(ub_rms_w[c * 128])
+            w0_raw, w1_raw = T.simd.vintlv(zero_bf16, w_bf16)
+            w0 = T.reinterpret(w0_raw, "float32x64")
+            w1 = T.reinterpret(w1_raw, "float32x64")
+            y0 = T.simd.vmul(T.simd.vmul(a0, inv_rms, mask_f32), w0, mask_f32)
+            y1 = T.simd.vmul(T.simd.vmul(a1, inv_rms, mask_f32), w1, mask_f32)
+            b0 = T.simd.vcvt(y0, "bfloat16", mask_f32)
+            b1 = T.simd.vcvt(y1, "bfloat16", mask_f32)
+            packed, _unused = T.simd.vdintlv(b0, b1)
+            T.simd.vsts(ub_out_bf16[c * 128], packed, mask16, "NORM_B16")
 
 
 def get_num_aic_cores() -> int:
@@ -168,10 +214,14 @@ def build_stage3_dispatch_push_kernel(
     world_size: int = 8,
     num_blocks: int = 32,
 ):
-    """Phase 0: 8-Card All-to-All Dispatch Push + Local Stage + 32B-Aligned SF Transpose + Publish kDispatched."""
+    """Phase 0: Pipelined 16-Stage 8-Card P2P Dispatch Push (Zero-Copy RX) + Batched SF Transpose + kDispatched."""
     total_aivs = num_blocks * 2
     num_tokens = T.dynamic("num_tokens")
     num_prog_elems = T.dynamic("num_prog_elems")
+    sf_bytes = (hidden // 64) * 2
+    slot_stride = ((hidden + sf_bytes + 31) // 32) * 32
+    num_comm_stages = min(24, (200 * 1024) // slot_stride)
+    ub_comm_bytes = max(num_comm_stages * slot_stride, 4 * (((128 * sf_bytes + 31) // 32) * 32))
 
     @T.prim_func
     def kernel(
@@ -191,41 +241,36 @@ def build_stage3_dispatch_push_kernel(
     ):
         with T.MixedKernel(num_blocks) as (block_idx, sid):
             T.import_source(COMM_HDR_SRC)
-            ub_buf = T.alloc_shared((hidden,), "bfloat16")
-            ub_tmp = T.alloc_shared((hidden,), "float32")
+            ub_comm = T.alloc_shared((ub_comm_bytes,), "uint8")
             vec_idx = block_idx * 2 + sid
-            total_sends = num_tokens * num_topk
 
-            # 0a) Push all local (T * K) tokens' (FP8 + SF_rm) to remote peers' P2P buffers
-            for s_it in T.serial(T.ceildiv(total_sends, total_aivs)):
-                idx = vec_idx + s_it * total_aivs
-                if idx < total_sends:
-                    s_tok = idx // num_topk
-                    s_k = idx % num_topk
-                    d_rank = gm_push_dst_rank[s_tok, s_k]
-                    d_row = gm_push_dst_row[s_tok, s_k]
-                    if d_rank >= 0:
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "tl_mega_comm::mm_dispatch_push_row",
-                                T.address_of(gm_local_src_ptrs[0]),
-                                T.address_of(gm_peer_rx_ptrs[0]),
-                                T.address_of(gm_peer_rsf_rm_ptrs[0]),
-                                T.address_of(ub_buf[0]),
-                                s_tok,
-                                d_rank,
-                                d_row,
-                                hidden,
-                            )
-                        )
+            # 0a) Pipelined 16-stage Push of all local (T * K) tokens directly into peers' zero-copy routed_x & rsf_rm
+            T.evaluate(
+                T.call_extern(
+                    "void",
+                    "tl_mega_comm::mm_dispatch_push_all",
+                    T.address_of(gm_local_src_ptrs[0]),
+                    T.address_of(gm_peer_rx_ptrs[0]),
+                    T.address_of(gm_peer_rsf_rm_ptrs[0]),
+                    T.address_of(gm_push_dst_rank[0, 0]),
+                    T.address_of(gm_push_dst_row[0, 0]),
+                    T.address_of(ub_comm[0]),
+                    vec_idx,
+                    total_aivs,
+                    num_tokens,
+                    num_topk,
+                    hidden,
+                    world_size,
+                    num_comm_stages,
+                )
+            )
 
             # 0b) Local 64-AIV barrier + inter-rank signal/wait (slot_offset=0)
             T.evaluate(
                 T.call_extern(
                     "void",
                     "tl_mega_comm::mm_aiv_barrier",
-                    T.address_of(ub_buf[0]),
+                    T.address_of(ub_comm[0]),
                     T.address_of(gm_local_aiv_flags[0]),
                     vec_idx,
                     total_aivs,
@@ -237,7 +282,7 @@ def build_stage3_dispatch_push_kernel(
                     T.call_extern(
                         "void",
                         "tl_mega_comm::mm_signal_all_peers",
-                        T.address_of(ub_buf[0]),
+                        T.address_of(ub_comm[0]),
                         T.address_of(gm_peer_flag_ptrs[0]),
                         my_rank,
                         world_size,
@@ -249,7 +294,7 @@ def build_stage3_dispatch_push_kernel(
                 T.call_extern(
                     "void",
                     "tl_mega_comm::mm_wait_all_peers",
-                    T.address_of(ub_buf[0]),
+                    T.address_of(ub_comm[0]),
                     T.address_of(gm_peer_flag_ptrs[0]),
                     my_rank,
                     world_size,
@@ -258,66 +303,33 @@ def build_stage3_dispatch_push_kernel(
                 )
             )
 
-            # 0c) Local stage P2P routed_x -> gm_routed_x & transpose P2P routed_sf_rm -> gm_routed_x_sf
-            for r_it in T.serial(T.ceildiv(total_routed_m, total_aivs)):
-                r_idx = vec_idx + r_it * total_aivs
-                if r_idx < total_routed_m:
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            "tl_mega_comm::mm_stage_dispatch_x_row",
-                            T.address_of(gm_peer_rx_ptrs[0]),
-                            T.address_of(gm_local_ws_ptrs[0]),
-                            T.address_of(ub_buf[0]),
-                            my_rank,
-                            r_idx,
-                            hidden,
-                        )
-                    )
-
-            num_sf_tiles16 = total_routed_m // 16
-            for st_it in T.serial(T.ceildiv(num_sf_tiles16, total_aivs)):
-                t16 = vec_idx + st_it * total_aivs
-                if t16 < num_sf_tiles16:
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            "tl_mega_comm::mm_transpose_sf_tile16",
-                            T.address_of(gm_peer_rsf_rm_ptrs[0]),
-                            T.address_of(gm_local_ws_ptrs[0]),
-                            T.address_of(ub_buf[0]),
-                            T.address_of(ub_tmp[0]),
-                            my_rank,
-                            t16,
-                            hidden,
-                            total_routed_m,
-                        )
-                    )
-
-            # 0d) Local barrier + publish kDispatched(0)=1 for all Shared + Routed M-blocks
+            # 0c) Zero-copy routed_x is ALREADY in place! Only batched 64-row SF transpose + parallel progress reset
             T.evaluate(
                 T.call_extern(
                     "void",
-                    "tl_mega_comm::mm_aiv_barrier",
-                    T.address_of(ub_buf[0]),
-                    T.address_of(gm_local_aiv_flags[0]),
+                    "tl_mega_comm::mm_transpose_sf_all",
+                    T.address_of(gm_peer_rsf_rm_ptrs[0]),
+                    T.address_of(gm_local_ws_ptrs[0]),
+                    T.address_of(ub_comm[0]),
+                    my_rank,
                     vec_idx,
                     total_aivs,
-                    epoch * 3 - 1,
+                    hidden,
+                    total_routed_m,
                 )
             )
-            if vec_idx == 0:
-                T.evaluate(
-                    T.call_extern(
-                        "void",
-                        "tl_mega_comm::mm_publish_all_dispatched",
-                        T.address_of(ub_buf[0]),
-                        T.address_of(gm_progress[0]),
-                        0,
-                        num_total_m_blocks,
-                        num_blocks,
-                    )
+            T.evaluate(
+                T.call_extern(
+                    "void",
+                    "tl_mega_comm::mm_reset_and_publish_dispatched",
+                    T.address_of(ub_comm[0]),
+                    T.address_of(gm_progress[0]),
+                    vec_idx,
+                    total_aivs,
+                    num_total_m_blocks,
+                    num_blocks,
                 )
+            )
 
     return kernel
 
@@ -332,10 +344,11 @@ def build_stage3_combine_push_reduce_kernel(
     rms_eps: float = 1e-6,
     num_blocks: int = 32,
 ):
-    """Phase 3: 8-Card All-to-All Combine Push + Local Stage + Fused FP32 Reduce & UB RMSNorm."""
+    """Phase 3: Pipelined 16-Stage 8-Card P2P Combine Push (Zero-Copy) + Double-Buffered Reduce/RMSNorm."""
     total_aivs = num_blocks * 2
     num_tokens = T.dynamic("num_tokens")
     total_routed_m = T.dynamic("total_routed_m")
+    num_comm_stages = min(16, (164 * 1024) // (hidden * 2))
 
     @T.prim_func
     def kernel(
@@ -350,45 +363,46 @@ def build_stage3_combine_push_reduce_kernel(
         gm_shared_out: T.Tensor((num_tokens, hidden), "bfloat16"),
         gm_rms_w: T.Tensor((hidden,), "bfloat16"),
         gm_final_out: T.Tensor((num_tokens, hidden), "bfloat16"),
+        combine_row_begin: T.int32,
         my_rank: T.int32,
         epoch: T.int32,
     ):
         with T.MixedKernel(num_blocks) as (block_idx, sid):
             T.import_source(COMM_HDR_SRC)
+            ub_comm = T.alloc_shared((num_comm_stages * hidden,), "bfloat16")
             ub_red_buf = T.alloc_shared((hidden,), "bfloat16")
             ub_red_acc = T.alloc_shared((hidden,), "float32")
             ub_red_sq = T.alloc_shared((hidden // 128, 64), "float32")
+            ub_rms_w = T.alloc_shared((hidden,), "bfloat16")
             vec_idx = block_idx * 2 + sid
 
-            # 3a) Push every valid local routed_out[row] to originating dst_rank's P2P combine buffer
-            for c_it in T.serial(T.ceildiv(total_routed_m, total_aivs)):
-                r_idx = vec_idx + c_it * total_aivs
-                if r_idx < total_routed_m:
-                    d_rank = gm_pull_src_rank[r_idx]
-                    d_tok = gm_pull_src_tok[r_idx]
-                    d_k = gm_pull_src_k[r_idx]
-                    if d_rank >= 0:
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "tl_mega_comm::mm_combine_push_row",
-                                T.address_of(gm_local_ws_ptrs[0]),
-                                T.address_of(gm_peer_combine_ptrs[0]),
-                                T.address_of(ub_red_buf[0]),
-                                r_idx,
-                                d_rank,
-                                d_tok,
-                                d_k,
-                                hidden,
-                                num_tokens,
-                            )
-                        )
+            # 3a) Pipelined 16-stage Push of remaining routed_out[combine_row_begin:total_routed_m]
+            T.evaluate(
+                T.call_extern(
+                    "void",
+                    "tl_mega_comm::mm_combine_push_all",
+                    T.address_of(gm_local_ws_ptrs[0]),
+                    T.address_of(gm_peer_combine_ptrs[0]),
+                    T.address_of(gm_pull_src_rank[0]),
+                    T.address_of(gm_pull_src_tok[0]),
+                    T.address_of(gm_pull_src_k[0]),
+                    T.address_of(ub_comm[0]),
+                    vec_idx,
+                    total_aivs,
+                    combine_row_begin,
+                    total_routed_m,
+                    hidden,
+                    num_tokens,
+                    world_size,
+                    num_comm_stages,
+                )
+            )
 
             T.evaluate(
                 T.call_extern(
                     "void",
                     "tl_mega_comm::mm_aiv_barrier",
-                    T.address_of(ub_red_buf[0]),
+                    T.address_of(ub_comm[0]),
                     T.address_of(gm_local_aiv_flags[0]),
                     vec_idx,
                     total_aivs,
@@ -400,7 +414,7 @@ def build_stage3_combine_push_reduce_kernel(
                     T.call_extern(
                         "void",
                         "tl_mega_comm::mm_signal_all_peers",
-                        T.address_of(ub_red_buf[0]),
+                        T.address_of(ub_comm[0]),
                         T.address_of(gm_peer_flag_ptrs[0]),
                         my_rank,
                         world_size,
@@ -409,28 +423,23 @@ def build_stage3_combine_push_reduce_kernel(
                     )
                 )
 
-            # 3b) Wait all 8 peers -> stage P2P combine_in -> local gm_combine_in -> Fused Reduce + RMSNorm
+            # 3b) Wait all 8 peers -> ZERO local copy -> Fused Double-Buffered Reduce + Resident-Weight RMSNorm
             for it in T.serial(T.ceildiv(num_tokens, total_aivs)):
                 if it == 0:
                     T.evaluate(
                         T.call_extern(
                             "void",
-                            "tl_mega_comm::mm_wait_and_stage_combine",
+                            "tl_mega_comm::mm_wait_all_peers",
                             T.address_of(ub_red_buf[0]),
                             T.address_of(gm_peer_flag_ptrs[0]),
-                            T.address_of(gm_peer_combine_ptrs[0]),
-                            T.address_of(gm_local_ws_ptrs[0]),
                             my_rank,
                             world_size,
                             16,
                             epoch,
-                            vec_idx,
-                            total_aivs,
-                            num_topk,
-                            hidden,
-                            num_tokens,
                         )
                     )
+                    if enable_rmsnorm:
+                        T.copy(gm_rms_w[0:hidden], ub_rms_w[0:hidden])
                 t = vec_idx + it * total_aivs
                 if t < num_tokens:
                     zero_ub_f32(ub_red_acc, hidden)
@@ -441,8 +450,7 @@ def build_stage3_combine_push_reduce_kernel(
                         T.copy(gm_shared_out[t, 0:hidden], ub_red_buf[0:hidden])
                         accum_bf16_to_f32_ub(ub_red_buf, ub_red_acc, hidden)
                     if enable_rmsnorm:
-                        T.copy(gm_rms_w[0:hidden], ub_red_buf[0:hidden])
-                        rmsnorm_f32_inplace_to_bf16_ub(ub_red_acc, ub_red_buf, ub_red_sq, hidden, rms_eps)
+                        rmsnorm_f32_const_w_to_bf16_ub(ub_red_acc, ub_rms_w, ub_red_buf, ub_red_sq, hidden, rms_eps)
                         T.copy(ub_red_buf[0:hidden], gm_final_out[t, 0:hidden])
                     else:
                         cast_f32_to_bf16_ub(ub_red_acc, ub_red_buf, hidden)
@@ -538,7 +546,7 @@ def build_8card_routing_plans(
 
 
 def calc_diff(x: torch.Tensor, y: torch.Tensor) -> float:
-    x, y = x.double(), y.double()
+    x, y = x.detach().cpu().double(), y.detach().cpu().double()
     denom = (x * x + y * y).sum().item()
     if denom == 0:
         return 0.0
@@ -637,7 +645,7 @@ def run_shape(
     ring_l2_x_list, ring_l2_sf_list = [], []
     combine_in_list, final_out_list, dummy_final_list, dummy_rows_list, comm_ctx_list = [], [], [], [], []
     prog_list, aiv_flags_list = [], []
-    p2p_rx_list, p2p_rsf_rm_list, p2p_combine_list, p2p_flags_list = [], [], [], []
+    p2p_rsf_rm_list, p2p_flags_list = [], []
 
     num_shared_m_blks = ((T_per_rank + bm - 1) // bm) if has_sh else 0
     for r in range(world_size):
@@ -646,7 +654,13 @@ def run_shape(
         trm = plans[r]["total_routed_m"]
         n_rmb = int(plans[r]["blk_group"].numel())
 
-        routed_x_list.append(torch.zeros((trm, H), dtype=torch.float8_e4m3fn, device=dev))
+        # Zero-copy P2P receive tensors (`ACL_MEM_MALLOC_HUGE_FIRST_P2P`, `is_shared=1`)
+        with torch.npu.use_mem_pool(get_p2p_mem_pool(r)):
+            routed_x_list.append(torch.zeros((trm, H), dtype=torch.float8_e4m3fn, device=dev))
+            p2p_rsf_rm_list.append(torch.zeros((trm, H // 64), dtype=torch.int16, device=dev))
+            combine_in_list.append(torch.zeros((K, T_per_rank, H), dtype=torch.bfloat16, device=dev))
+            p2p_flags_list.append(torch.zeros((64,), dtype=torch.int32, device=dev))
+
         routed_sf_list.append(torch.zeros((H // 64, trm), dtype=torch.int16, device=dev))
         routed_out_list.append(torch.zeros((trm, H), dtype=torch.bfloat16, device=dev))
         sh_l2_x_list.append(torch.empty((T_per_rank, SI), dtype=torch.float8_e4m3fn, device=dev))
@@ -654,7 +668,6 @@ def run_shape(
         sh_out_list.append(torch.empty((T_per_rank, H), dtype=torch.bfloat16, device=dev))
         ring_l2_x_list.append(torch.empty((ring_blks * bm, I), dtype=torch.float8_e4m3fn, device=dev))
         ring_l2_sf_list.append(torch.empty((I // 64, ring_blks * bm), dtype=torch.int16, device=dev))
-        combine_in_list.append(torch.zeros((K, T_per_rank, H), dtype=torch.bfloat16, device=dev))
         final_out_list.append(torch.empty((T_per_rank, H), dtype=torch.bfloat16, device=dev))
         dummy_final_list.append(torch.empty((T_per_rank, H), dtype=torch.bfloat16, device=dev))
         dummy_rows_list.append(torch.full((K, T_per_rank), -1, dtype=torch.int32, device=dev))
@@ -662,16 +675,10 @@ def run_shape(
         prog_list.append(torch.zeros(((num_shared_m_blks + n_rmb) * 4 * num_cores,), dtype=torch.int32, device=dev))
         aiv_flags_list.append(torch.zeros((num_cores * 2,), dtype=torch.int32, device=dev))
 
-        # P2P-shared receive targets (`ACL_MEM_MALLOC_HUGE_FIRST_P2P`, `is_shared=1`)
-        p2p_rx_list.append(P2PBuffer(r, trm * H))
-        p2p_rsf_rm_list.append(P2PBuffer(r, trm * (H // 64) * 2))
-        p2p_combine_list.append(P2PBuffer(r, K * T_per_rank * H * 2))
-        p2p_flags_list.append(P2PBuffer(r, 64 * 4))
-
-    rx_ptrs_h = [b.data_ptr for b in p2p_rx_list]
-    rsf_ptrs_h = [b.data_ptr for b in p2p_rsf_rm_list]
-    comb_ptrs_h = [b.data_ptr for b in p2p_combine_list]
-    flag_ptrs_h = [b.data_ptr for b in p2p_flags_list]
+    rx_ptrs_h = [t.data_ptr() for t in routed_x_list]
+    rsf_ptrs_h = [t.data_ptr() for t in p2p_rsf_rm_list]
+    comb_ptrs_h = [t.data_ptr() for t in combine_in_list]
+    flag_ptrs_h = [t.data_ptr() for t in p2p_flags_list]
 
     peer_rx_ptrs_list = [torch.tensor(rx_ptrs_h, dtype=torch.int64, device=f"npu:{r}") for r in range(world_size)]
     peer_rsf_ptrs_list = [torch.tensor(rsf_ptrs_h, dtype=torch.int64, device=f"npu:{r}") for r in range(world_size)]
@@ -705,9 +712,6 @@ def run_shape(
     def launch_8card_stage3(verbose: bool = False):
         epoch_counter[0] += 1
         ep = epoch_counter[0]
-        for r in range(world_size):
-            torch.npu.set_device(r)
-            prog_list[r].zero_()
         for r in range(world_size):
             torch.npu.set_device(r)
             p = plans[r]
@@ -747,7 +751,7 @@ def run_shape(
                 local_ws_ptrs_list[r], peer_comb_ptrs_list[r], peer_flag_ptrs_list[r], aiv_flags_list[r],
                 p["pull_src_rank"], p["pull_src_tok"], p["pull_src_k"],
                 combine_in_list[r], sh_out_list[r], rms_w_list[r], final_out_list[r],
-                r, ep,
+                0, r, ep,
             )
         for r in range(world_size):
             torch.npu.set_device(r)
@@ -865,13 +869,10 @@ def run_shape(
         p50_us = times_us[len(times_us) // 2]
         min_us = times_us[0]
 
-        # Measure per-phase breakdown using NPU events on rank 0 during 8-card run
+        # Measure per-phase breakdown using NPU events on rank 0 during synchronized 8-card launch
         ev0, ev1, ev2, ev3 = [torch.npu.Event(enable_timing=True) for _ in range(4)]
         epoch_counter[0] += 1
         ep = epoch_counter[0]
-        for r in range(world_size):
-            torch.npu.set_device(r)
-            prog_list[r].zero_()
         for r in range(world_size):
             torch.npu.set_device(r)
             p = plans[r]
@@ -886,6 +887,9 @@ def run_shape(
             )
             if r == 0:
                 ev1.record()
+        for r in range(world_size):
+            torch.npu.set_device(r)
+            p = plans[r]
             comp_kern(
                 routed_x_list[r], routed_sf_list[r], p["routed_topk_w"],
                 w1_nz_list[r], w1_sf_list[r], w2_nz_list[r], w2_sf_list[r],
@@ -899,11 +903,14 @@ def run_shape(
             )
             if r == 0:
                 ev2.record()
+        for r in range(world_size):
+            torch.npu.set_device(r)
+            p = plans[r]
             comb_kern(
                 local_ws_ptrs_list[r], peer_comb_ptrs_list[r], peer_flag_ptrs_list[r], aiv_flags_list[r],
                 p["pull_src_rank"], p["pull_src_tok"], p["pull_src_k"],
                 combine_in_list[r], sh_out_list[r], rms_w_list[r], final_out_list[r],
-                r, ep,
+                0, r, ep,
             )
             if r == 0:
                 ev3.record()
@@ -927,23 +934,436 @@ def run_shape(
         print(f"      breakdown (rank 0): dispatch = {disp_us:7.2f} us | compute(MixedKernel) = {comp_us:7.2f} us | combine+rms = {comb_us:7.2f} us", flush=True)
         print(f"      compute = {per_rank_flops/comp_us/1e6:5.1f} TFLOPS/card | E2E = {per_rank_flops/p50_us/1e6:5.1f} TFLOPS/card ({agg_tflops:6.1f} TFLOPS 8-card) | P2P comm BW = {p2p_bw_comm_gbs:5.1f} GB/s/rank (E2E {p2p_bw_e2e_gbs:4.1f} GB/s)", flush=True)
 
-    for grp in (p2p_rx_list, p2p_rsf_rm_list, p2p_combine_list, p2p_flags_list):
-        for b in grp:
-            b.free()
+
+def _align4k(x: int) -> int:
+    return ((x + 4095) // 4096) * 4096
+
+
+def _ubmem_worker(rank: int, world_size: int, shapes: list[int], skip_bench: bool, master_port: int):
+    """8-Process HCCL UBMEM (`SymmBuffer`) worker matching DeepGEMM-Ascend's multi-rank execution model."""
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(master_port)
+    torch.npu.set_device(rank)
+    dist.init_process_group(backend="hccl", rank=rank, world_size=world_size)
+    dev = torch.device(f"npu:{rank}")
+    hccl_name = dist.group.WORLD._get_backend(dev).get_hccl_comm_name(rank)
+    tilelang.set_log_level("ERROR")
+
+    H, I, SI, E_local, K = 5120, 2304, 2304, 48, 6
+    E_total = world_size * E_local
+    bm, mm, mk = 256, 128, 256
+    ring_blks = 32
+    clamp_val, rms_eps = 7.0, 1e-6
+    has_sh, en_rms = True, True
+    num_cores = get_num_aic_cores()
+
+    # Compile once on rank 0 so all other ranks hit disk cache cleanly without race
+    t_c0 = time.perf_counter()
+    if rank == 0:
+        print(f"=== Stage 3b 8-Card End-to-End TileLang Mega-MoE [UBMEM] ({world_size}x Ascend950DT, {num_cores} AIC / {num_cores*2} AIV per card) ===", flush=True)
+        disp_kern = build_stage3_dispatch_push_kernel(hidden=H, num_topk=K, world_size=world_size, num_blocks=num_cores)
+        comp_kern = build_mega_moe_stage2_persistent(
+            hidden=H, intermediate_hidden=I, shared_intermediate=SI, num_topk=K,
+            block_m=bm, mad_m=mm, mad_k=mk, num_ring_blocks=ring_blks,
+            has_shared=has_sh, enable_rmsnorm=en_rms, enable_combine_reduce=False,
+            clamp_val=clamp_val, rms_eps=rms_eps, num_blocks=num_cores,
+        )
+        comb_kern = build_stage3_combine_push_reduce_kernel(
+            hidden=H, num_topk=K, world_size=world_size,
+            has_shared=has_sh, enable_rmsnorm=en_rms, rms_eps=rms_eps, num_blocks=num_cores,
+        )
+        rk1 = build_fp8_fp4_grouped_gemm1_swiglu_quant(I, H, bm, mm, mk, clamp_val=clamp_val, num_blocks=num_cores)
+        rk2 = build_fp8_fp4_grouped_gemm2(H, I, bm, 256, 128, num_blocks=num_cores)
+        sk1 = build_shared_gemm1_swiglu_quant(SI, H, bm, mm, mk, clamp_val=clamp_val, num_blocks=num_cores)
+        sk2 = build_shared_gemm2(H, SI, bm, 256, 128, num_blocks=num_cores)
+        print(f"Compiled/loaded Stage 3b UBMEM kernels + Refs on rank 0 in {time.perf_counter() - t_c0:.1f}s", flush=True)
+    dist.barrier()
+    if rank != 0:
+        disp_kern = build_stage3_dispatch_push_kernel(hidden=H, num_topk=K, world_size=world_size, num_blocks=num_cores)
+        comp_kern = build_mega_moe_stage2_persistent(
+            hidden=H, intermediate_hidden=I, shared_intermediate=SI, num_topk=K,
+            block_m=bm, mad_m=mm, mad_k=mk, num_ring_blocks=ring_blks,
+            has_shared=has_sh, enable_rmsnorm=en_rms, enable_combine_reduce=False,
+            clamp_val=clamp_val, rms_eps=rms_eps, num_blocks=num_cores,
+        )
+        comb_kern = build_stage3_combine_push_reduce_kernel(
+            hidden=H, num_topk=K, world_size=world_size,
+            has_shared=has_sh, enable_rmsnorm=en_rms, rms_eps=rms_eps, num_blocks=num_cores,
+        )
+        rk1 = build_fp8_fp4_grouped_gemm1_swiglu_quant(I, H, bm, mm, mk, clamp_val=clamp_val, num_blocks=num_cores)
+        rk2 = build_fp8_fp4_grouped_gemm2(H, I, bm, 256, 128, num_blocks=num_cores)
+        sk1 = build_shared_gemm1_swiglu_quant(SI, H, bm, mm, mk, clamp_val=clamp_val, num_blocks=num_cores)
+        sk2 = build_shared_gemm2(H, SI, bm, 256, 128, num_blocks=num_cores)
+    dist.barrier()
+
+    # Allocate a single process-lifetime HCCL UBMEM SymmBuffer sized for the largest requested T_per_rank
+    max_T = max(shapes)
+    max_trm = E_local * (((max_T * K // E_total) + 255) // 256 + 2) * 256
+    off_rx = 0
+    off_rsf = _align4k(off_rx + max_trm * H)
+    off_comb = _align4k(off_rsf + max_trm * (H // 64) * 2)
+    off_flag = _align4k(off_comb + K * max_T * H * 2)
+    total_sym_bytes = _align4k(off_flag + 64 * 4)
+
+    sym = deep_gemm._C.SymmBuffer(rank, world_size, hccl_name, total_sym_bytes)
+    buf_u8 = sym.buffer.view(torch.uint8)
+    peer_rx_ptrs = torch.tensor([p + off_rx for p in sym.buffer_ptrs], dtype=torch.int64, device=dev)
+    peer_rsf_ptrs = torch.tensor([p + off_rsf for p in sym.buffer_ptrs], dtype=torch.int64, device=dev)
+    peer_comb_ptrs = torch.tensor([p + off_comb for p in sym.buffer_ptrs], dtype=torch.int64, device=dev)
+    peer_flag_ptrs = torch.tensor([p + off_flag for p in sym.buffer_ptrs], dtype=torch.int64, device=dev)
+    buf_u8[off_flag : off_flag + 256].zero_()
+    aiv_flags = torch.zeros((num_cores * 2,), dtype=torch.int32, device=dev)
+    epoch = 0
+
+    for T_per_rank in shapes:
+        if rank == 0:
+            print(f"\n================ [8-Card UBMEM Prefill T={T_per_rank}/rank (Global T={T_per_rank*world_size}), H={H}, I={I}, E={E_total}, K={K} (Shared+RMS)] ================", flush=True)
+
+        # Deterministic per-rank inputs & routing across all 8 ranks
+        torch.manual_seed(100 + rank)
+        torch.npu.manual_seed(100 + rank)
+        x = (torch.randn((T_per_rank, H), dtype=torch.bfloat16, device=dev) * 2).to(torch.float8_e4m3fn)
+        x_sf_u8 = torch.randint(123, 130, (H // 32, T_per_rank), dtype=torch.uint8, device=dev)
+        x_sf = (x_sf_u8[0::2].to(torch.int16) | (x_sf_u8[1::2].to(torch.int16) << 8)).contiguous()
+        x_sf_rm = x_sf.T.contiguous()
+
+        # Build deterministic global routing plan identically on every rank
+        topk_idx_all, topk_w_all = [], []
+        for r in range(world_size):
+            torch.manual_seed(200 + r)
+            base_ids = torch.arange(T_per_rank * K, dtype=torch.int32)
+            topk_idx_all.append(((base_ids + r * 37) % E_total).view(T_per_rank, K))
+            topk_w_all.append((torch.rand((T_per_rank, K), dtype=torch.float32) * 0.4 + 0.1).contiguous())
+
+        buckets = [[] for _ in range(E_total)]
+        for r in range(world_size):
+            idx_c = topk_idx_all[r].tolist()
+            w_c = topk_w_all[r].tolist()
+            for t in range(T_per_rank):
+                for k in range(K):
+                    buckets[idx_c[t][k]].append((r, t, k, w_c[t][k]))
+
+        push_dst_rank = [[-1] * K for _ in range(T_per_rank)]
+        push_dst_row = [[-1] * K for _ in range(T_per_rank)]
+        trm = 0
+        layout_vals, src_rank_l, src_tok_l, src_k_l, routed_w_l = [], [], [], [], []
+        bg, bs, ba = [], [], []
+        for r in range(world_size):
+            cur = 0
+            for e in range(E_local):
+                items = buckets[r * E_local + e]
+                base = cur
+                c = len(items)
+                cur += ((c + 255) // 256) * 256 if c > 0 else 0
+                if r == rank:
+                    layout_vals.append(cur)
+                    src_rank_l.extend([-1] * (cur - len(src_rank_l)))
+                    src_tok_l.extend([-1] * (cur - len(src_tok_l)))
+                    src_k_l.extend([-1] * (cur - len(src_k_l)))
+                    routed_w_l.extend([0.0] * (cur - len(routed_w_l)))
+                    for off in range(0, c, bm):
+                        bg.append(e); bs.append(base + off); ba.append(min(bm, c - off))
+                for j, (sr, st, sk, w) in enumerate(items):
+                    if sr == rank:
+                        push_dst_rank[st][sk] = r
+                        push_dst_row[st][sk] = base + j
+                    if r == rank:
+                        src_rank_l[base + j] = sr
+                        src_tok_l[base + j] = st
+                        src_k_l[base + j] = sk
+                        routed_w_l[base + j] = w
+            if r == rank:
+                trm = cur
+
+        p_dst_rank = torch.tensor(push_dst_rank, dtype=torch.int32, device=dev)
+        p_dst_row = torch.tensor(push_dst_row, dtype=torch.int32, device=dev)
+        p_src_rank = torch.tensor(src_rank_l, dtype=torch.int32, device=dev)
+        p_src_tok = torch.tensor(src_tok_l, dtype=torch.int32, device=dev)
+        p_src_k = torch.tensor(src_k_l, dtype=torch.int32, device=dev)
+        routed_topk_w = torch.tensor(routed_w_l, dtype=torch.float32, device=dev)
+        blk_group = torch.tensor(bg, dtype=torch.int32, device=dev)
+        blk_m_start = torch.tensor(bs, dtype=torch.int32, device=dev)
+        blk_actual_m = torch.tensor(ba, dtype=torch.int32, device=dev)
+        layout_t = torch.tensor(layout_vals, dtype=torch.int32, device=dev)
+
+        w1 = torch.randint(-128, 128, (E_local, 2 * I, H // 2), dtype=torch.int8, device=dev)
+        w1_sf_u8 = torch.randint(123, 129, (E_local, H // 32, 2 * I), dtype=torch.uint8, device=dev)
+        w1_sf = (w1_sf_u8[:, 0::2, :].to(torch.int16) | (w1_sf_u8[:, 1::2, :].to(torch.int16) << 8)).contiguous()
+        w1_int, w1_sf_int = interleave_w1_gate_up(w1, w1_sf, block_n=256)
+        w1_nz = transform_fp4_weight_nz(w1_int, block_n=256, block_k=256)
+        w1_sf_s = scale_fp4_weight_sf(w1_sf_int)
+
+        w2 = torch.randint(-128, 128, (E_local, H, I // 2), dtype=torch.int8, device=dev)
+        w2_sf_u8 = torch.randint(123, 129, (E_local, I // 32, H), dtype=torch.uint8, device=dev)
+        w2_sf = (w2_sf_u8[:, 0::2, :].to(torch.int16) | (w2_sf_u8[:, 1::2, :].to(torch.int16) << 8)).contiguous()
+        w2_nz = transform_fp4_weight_nz(w2, block_n=256, block_k=256)
+        w2_sf_s = scale_fp4_weight_sf(w2_sf)
+
+        sh_w1 = (torch.randn((2 * SI, H), dtype=torch.bfloat16, device=dev) * 2).to(torch.float8_e4m3fn)
+        sh_w1_sf_u8 = torch.randint(123, 129, (H // 32, 2 * SI), dtype=torch.uint8, device=dev)
+        sh_w1_sf = (sh_w1_sf_u8[0::2].to(torch.int16) | (sh_w1_sf_u8[1::2].to(torch.int16) << 8)).contiguous()
+        sh_w1_int, sh_w1_sf_int = interleave_shared_w1_gate_up(sh_w1, sh_w1_sf, block_n=256)
+
+        sh_w2 = (torch.randn((H, SI), dtype=torch.bfloat16, device=dev) * 2).to(torch.float8_e4m3fn)
+        sh_w2_sf_u8 = torch.randint(123, 129, (SI // 32, H), dtype=torch.uint8, device=dev)
+        sh_w2_sf = (sh_w2_sf_u8[0::2].to(torch.int16) | (sh_w2_sf_u8[1::2].to(torch.int16) << 8)).contiguous()
+        rms_w = (torch.randn((H,), dtype=torch.bfloat16, device=dev) * 0.2 + 1.0).contiguous()
+
+        # Zero-copy normal L2-cached HBM slices inside SymmBuffer
+        routed_x = buf_u8[off_rx : off_rx + trm * H].view(torch.float8_e4m3fn).view(trm, H)
+        combine_in = buf_u8[off_comb : off_comb + K * T_per_rank * H * 2].view(torch.bfloat16).view(K, T_per_rank, H)
+        routed_x.zero_()
+        combine_in.zero_()
+        routed_sf = torch.zeros((H // 64, trm), dtype=torch.int16, device=dev)
+        routed_out = torch.zeros((trm, H), dtype=torch.bfloat16, device=dev)
+        sh_l2_x = torch.empty((T_per_rank, SI), dtype=torch.float8_e4m3fn, device=dev)
+        sh_l2_sf = torch.empty((SI // 64, T_per_rank), dtype=torch.int16, device=dev)
+        sh_out = torch.empty((T_per_rank, H), dtype=torch.bfloat16, device=dev)
+        ring_l2_x = torch.empty((ring_blks * bm, I), dtype=torch.float8_e4m3fn, device=dev)
+        ring_l2_sf = torch.empty((I // 64, ring_blks * bm), dtype=torch.int16, device=dev)
+        final_out = torch.empty((T_per_rank, H), dtype=torch.bfloat16, device=dev)
+        dummy_final = torch.empty((T_per_rank, H), dtype=torch.bfloat16, device=dev)
+        dummy_rows = torch.full((K, T_per_rank), -1, dtype=torch.int32, device=dev)
+        n_rmb = int(blk_group.numel())
+        num_waves = (n_rmb + ring_blks - 1) // ring_blks
+        # Overlap prior-wave Combine Push on idle AIV1 cores while AIC + AIV0 execute Routed Linear2
+        # (`wave0_rows = 8192` for `ring_blks=32` achieves ~86% comm-compute overlap efficiency).
+        wave0_rows = int(blk_m_start[ring_blks].item()) if num_waves > 1 else 0
+        aiv1_rows_per_wave = wave0_rows if num_waves > 1 else 0
+        max_ready_last = int(blk_m_start[(num_waves - 1) * ring_blks].item()) if num_waves > 1 else 0
+        combine_row_begin = min((num_waves - 1) * aiv1_rows_per_wave, max_ready_last) if num_waves > 1 else 0
+        comm_ctx = torch.tensor(
+            [
+                1 if aiv1_rows_per_wave > 0 else 0,
+                routed_out.data_ptr(),
+                peer_comb_ptrs.data_ptr(),
+                p_src_rank.data_ptr(),
+                p_src_tok.data_ptr(),
+                p_src_k.data_ptr(),
+                (T_per_rank << 32) | H,
+                (aiv1_rows_per_wave << 32) | world_size,
+            ],
+            dtype=torch.int64,
+            device=dev,
+        )
+        num_shared_m_blks = (T_per_rank + bm - 1) // bm
+        n_tot_mb = num_shared_m_blks + n_rmb
+        num_prog_slots = num_waves + 4
+        prog = torch.zeros((max(n_tot_mb, num_prog_slots) * 4 * num_cores,), dtype=torch.int32, device=dev)
+
+        local_src_ptrs = torch.tensor([x.data_ptr(), x_sf_rm.data_ptr()], dtype=torch.int64, device=dev)
+        local_ws_ptrs = torch.tensor([routed_x.data_ptr(), routed_sf.data_ptr(), routed_out.data_ptr(), 0, combine_in.data_ptr()], dtype=torch.int64, device=dev)
+
+        def run_once(ep: int):
+            disp_kern(
+                local_src_ptrs, peer_rx_ptrs, peer_rsf_ptrs, peer_flag_ptrs,
+                local_ws_ptrs, aiv_flags, p_dst_rank, p_dst_row, prog,
+                trm, num_prog_slots, rank, ep,
+            )
+            comp_kern(
+                routed_x, routed_sf, routed_topk_w,
+                w1_nz, w1_sf_s, w2_nz, w2_sf_s,
+                blk_group, blk_m_start, blk_actual_m,
+                x, x_sf, sh_w1_int, sh_w1_sf_int, sh_w2, sh_w2_sf,
+                sh_l2_x, sh_l2_sf, sh_out,
+                ring_l2_x, ring_l2_sf, routed_out,
+                prog, comm_ctx, dummy_rows, rms_w, dummy_final,
+            )
+            comb_kern(
+                local_ws_ptrs, peer_comb_ptrs, peer_flag_ptrs, aiv_flags,
+                p_src_rank, p_src_tok, p_src_k,
+                combine_in, sh_out, rms_w, final_out,
+                combine_row_begin, rank, ep,
+            )
+
+        torch.npu.synchronize()
+        dist.barrier()
+        epoch += 1
+        run_once(epoch)
+        torch.npu.synchronize()
+        dist.barrier()
+        epoch += 1
+        run_once(epoch)
+        torch.npu.synchronize()
+        dist.barrier()
+
+        # Verify 8-card exact accuracy via HCCL all_gather of x, x_sf, and reference routed_out
+        all_x_u8 = [torch.empty((T_per_rank, H), dtype=torch.uint8, device=dev) for _ in range(world_size)]
+        all_sf = [torch.empty((H // 64, T_per_rank), dtype=torch.int16, device=dev) for _ in range(world_size)]
+        dist.all_gather(all_x_u8, x.view(torch.uint8))
+        dist.all_gather(all_sf, x_sf)
+        all_x_cpu = [t.cpu() for t in all_x_u8]
+        all_sf_cpu = [t.cpu() for t in all_sf]
+
+        ref_rx_u8 = torch.zeros((trm, H), dtype=torch.uint8)
+        ref_rsf = torch.zeros((H // 64, trm), dtype=torch.int16)
+        sr_c, st_c = p_src_rank.cpu(), p_src_tok.cpu()
+        for sr in range(world_size):
+            m = sr_c == sr
+            if m.any():
+                idx_tok = st_c[m].long()
+                ref_rx_u8[m] = all_x_cpu[sr][idx_tok]
+                ref_rsf[:, m] = all_sf_cpu[sr][:, idx_tok]
+
+        valid_m = sr_c >= 0
+        disp_x_eq = torch.equal(routed_x.cpu().view(torch.uint8)[valid_m], ref_rx_u8[valid_m])
+        disp_sf_eq = torch.equal(routed_sf.cpu()[:, valid_m], ref_rsf[:, valid_m])
+        assert disp_x_eq and disp_sf_eq, f"Rank {rank} Dispatch mismatch: x={disp_x_eq}, sf={disp_sf_eq}"
+
+        ref_rx_d = ref_rx_u8.view(torch.float8_e4m3fn).to(dev)
+        ref_rsf_d = ref_rsf.to(dev)
+        ref_l2_x = torch.empty((trm, I), dtype=torch.float8_e4m3fn, device=dev)
+        ref_l2_sf = torch.empty((I // 64, trm), dtype=torch.int16, device=dev)
+        ref_r_out = torch.zeros((trm, H), dtype=torch.bfloat16, device=dev)
+        rk1(ref_rx_d, w1_nz, ref_rsf_d, w1_sf_s, routed_topk_w, ref_l2_x, ref_l2_sf, layout_t)
+        rk2(ref_l2_x, w2_nz, ref_l2_sf, w2_sf_s, ref_r_out, layout_t)
+
+        ref_sh_l2_x = torch.empty((T_per_rank, SI), dtype=torch.float8_e4m3fn, device=dev)
+        ref_sh_l2_sf = torch.empty((SI // 64, T_per_rank), dtype=torch.int16, device=dev)
+        ref_sh_out = torch.empty((T_per_rank, H), dtype=torch.bfloat16, device=dev)
+        sk1(x, sh_w1_int, x_sf, sh_w1_sf_int, ref_sh_l2_x, ref_sh_l2_sf)
+        sk2(ref_sh_l2_x, sh_w2, ref_sh_l2_sf, sh_w2_sf, ref_sh_out)
+        torch.npu.synchronize()
+
+        # Gather reference routed_out across ranks to build exact reference combine_in on each rank
+        max_trm_all = torch.tensor([trm], dtype=torch.int64, device=dev)
+        dist.all_reduce(max_trm_all, op=dist.ReduceOp.MAX)
+        pad_trm = int(max_trm_all.item())
+        send_rout = torch.zeros((pad_trm, H), dtype=torch.bfloat16, device=dev)
+        send_rout[:trm] = ref_r_out
+        all_rout = [torch.empty((pad_trm, H), dtype=torch.bfloat16, device=dev) for _ in range(world_size)]
+        dist.all_gather(all_rout, send_rout)
+
+        # Gather source routing metadata to construct exact ref_comb on this rank
+        ref_comb = torch.zeros((K, T_per_rank, H), dtype=torch.bfloat16, device=dev)
+        for dst_r in range(world_size):
+            m = p_dst_rank == dst_r
+            if m.any():
+                tok_ids, k_ids = torch.where(m)
+                row_ids = p_dst_row[tok_ids, k_ids].long()
+                ref_comb[k_ids, tok_ids] = all_rout[dst_r][row_ids]
+
+        comb_diff = calc_diff(combine_in, ref_comb)
+        sh_diff = calc_diff(sh_out, ref_sh_out)
+        comb_all = torch.cat([ref_comb, ref_sh_out.unsqueeze(0)], dim=0)
+        vm = torch.ones((comb_all.shape[0], T_per_rank), dtype=torch.int32, device=dev)
+        ref_final = ref_combine_reduce_rmsnorm(comb_all, vm, rms_w, enable_rmsnorm=en_rms, out_dtype=torch.bfloat16, rms_eps=rms_eps)
+        f_diff = calc_diff(final_out, ref_final)
+
+        diffs_t = torch.tensor([comb_diff, sh_diff, f_diff], dtype=torch.float32, device=dev)
+        all_diffs = [torch.empty_like(diffs_t) for _ in range(world_size)]
+        dist.all_gather(all_diffs, diffs_t)
+        if rank == 0:
+            max_f = max_c = max_s = 0.0
+            for r in range(world_size):
+                cd, sd, fd = all_diffs[r].cpu().tolist()
+                max_c = max(max_c, cd); max_s = max(max_s, sd); max_f = max(max_f, fd)
+                print(f"  Rank {r}: dispatch_exact=True | combine_diff={cd:.2e} | shared_diff={sd:.2e} | final_diff={fd:.2e}", flush=True)
+            print(f"  >>> 8-CARD ACCURACY SUMMARY: max_final_diff={max_f:.2e} | max_combine_diff={max_c:.2e} | max_shared_diff={max_s:.2e}", flush=True)
+            assert max_f < 5e-6, f"8-card accuracy failed: max_final_diff={max_f}"
+
+        if not skip_bench:
+            for _ in range(5):
+                epoch += 1
+                run_once(epoch)
+            torch.npu.synchronize()
+            dist.barrier()
+
+            ev0, ev1, ev2, ev3 = [torch.npu.Event(enable_timing=True) for _ in range(4)]
+            d_list, c_list, cb_list, tot_list = [], [], [], []
+            for _ in range(15):
+                epoch += 1
+                ev0.record()
+                disp_kern(
+                    local_src_ptrs, peer_rx_ptrs, peer_rsf_ptrs, peer_flag_ptrs,
+                    local_ws_ptrs, aiv_flags, p_dst_rank, p_dst_row, prog,
+                    trm, num_prog_slots, rank, epoch,
+                )
+                ev1.record()
+                comp_kern(
+                    routed_x, routed_sf, routed_topk_w,
+                    w1_nz, w1_sf_s, w2_nz, w2_sf_s,
+                    blk_group, blk_m_start, blk_actual_m,
+                    x, x_sf, sh_w1_int, sh_w1_sf_int, sh_w2, sh_w2_sf,
+                    sh_l2_x, sh_l2_sf, sh_out,
+                    ring_l2_x, ring_l2_sf, routed_out,
+                    prog, comm_ctx, dummy_rows, rms_w, dummy_final,
+                )
+                ev2.record()
+                comb_kern(
+                    local_ws_ptrs, peer_comb_ptrs, peer_flag_ptrs, aiv_flags,
+                    p_src_rank, p_src_tok, p_src_k,
+                    combine_in, sh_out, rms_w, final_out,
+                    combine_row_begin, rank, epoch,
+                )
+                ev3.record()
+                torch.npu.synchronize()
+                d_list.append(ev0.elapsed_time(ev1) * 1000.0)
+                c_list.append(ev1.elapsed_time(ev2) * 1000.0)
+                cb_list.append(ev2.elapsed_time(ev3) * 1000.0)
+                tot_list.append(ev0.elapsed_time(ev3) * 1000.0)
+
+            d_list.sort(); c_list.sort(); cb_list.sort(); tot_list.sort()
+            mid = len(tot_list) // 2
+            disp_us, comp_us, comb_us, tot_us = d_list[mid], c_list[mid], cb_list[mid], tot_list[mid]
+            min_us = tot_list[0]
+            if rank == 0:
+                per_rank_flops = 6.0 * H * I * (T_per_rank * K) + 6.0 * H * SI * T_per_rank
+                agg_tflops = (per_rank_flops * world_size) / tot_us / 1e6
+                p2p_bytes = (T_per_rank * K) * (7.0 / 8.0) * (H + (H // 64) * 2 + H * 2)
+                comm_bw = p2p_bytes / ((disp_us + comb_us) * 1e-6) / 1e9
+                e2e_bw = p2p_bytes / (tot_us * 1e-6) / 1e9
+                print(f"  >>> 8-CARD UBMEM E2E BENCHMARK (Dispatch Push + Persistent MixedKernel + Combine Push/Reduce/RMS):", flush=True)
+                print(f"      e2e_p50  = {tot_us:8.2f} us | e2e_min = {min_us:8.2f} us", flush=True)
+                print(f"      breakdown (rank 0): dispatch = {disp_us:7.2f} us | compute(MixedKernel) = {comp_us:7.2f} us | combine+rms = {comb_us:7.2f} us", flush=True)
+                print(f"      compute = {per_rank_flops/comp_us/1e6:5.1f} TFLOPS/card | E2E = {per_rank_flops/tot_us/1e6:5.1f} TFLOPS/card ({agg_tflops:6.1f} TFLOPS 8-card) | UBMEM comm BW = {comm_bw:5.1f} GB/s/rank (E2E {e2e_bw:4.1f} GB/s)", flush=True)
+
+    dist.barrier()
+    dist.destroy_process_group()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-bench", action="store_true", help="Run 8-card accuracy verification only")
     parser.add_argument("--shapes", nargs="+", type=int, default=[2048, 4096], help="T_per_rank Prefill shapes to test")
+    parser.add_argument("--comm-backend", choices=["ubmem", "p2p"], default="ubmem", help="ubmem (8-proc HCCL SymmBuffer) or p2p (single-proc fallback)")
+    parser.add_argument("--master-port", type=int, default=29521, help="Master port for 8-proc UBMEM launch")
     args = parser.parse_args()
+
+    if args.comm_backend == "ubmem":
+        # Pre-compile once in parent process (populates TileLang disk cache so 8 workers never hit HCCL connect timeout)
+        tilelang.set_log_level("ERROR")
+        torch.npu.set_device(0)
+        num_cores = get_num_aic_cores()
+        H, I, SI, K = 5120, 2304, 2304, 6
+        bm, mm, mk, ring_blks = 256, 128, 256, 32
+        t_pre = time.perf_counter()
+        print(f"Pre-compiling/loading Stage 3b TileLang kernels on device 0 ({num_cores} AIC)...", flush=True)
+        build_stage3_dispatch_push_kernel(hidden=H, num_topk=K, world_size=8, num_blocks=num_cores)
+        build_mega_moe_stage2_persistent(
+            hidden=H, intermediate_hidden=I, shared_intermediate=SI, num_topk=K,
+            block_m=bm, mad_m=mm, mad_k=mk, num_ring_blocks=ring_blks,
+            has_shared=True, enable_rmsnorm=True, enable_combine_reduce=False,
+            clamp_val=7.0, rms_eps=1e-6, num_blocks=num_cores,
+        )
+        build_stage3_combine_push_reduce_kernel(
+            hidden=H, num_topk=K, world_size=8,
+            has_shared=True, enable_rmsnorm=True, rms_eps=1e-6, num_blocks=num_cores,
+        )
+        build_fp8_fp4_grouped_gemm1_swiglu_quant(I, H, bm, mm, mk, clamp_val=7.0, num_blocks=num_cores)
+        build_fp8_fp4_grouped_gemm2(H, I, bm, 256, 128, num_blocks=num_cores)
+        build_shared_gemm1_swiglu_quant(SI, H, bm, mm, mk, clamp_val=7.0, num_blocks=num_cores)
+        build_shared_gemm2(H, SI, bm, 256, 128, num_blocks=num_cores)
+        print(f"Pre-compile/cache warm finished in {time.perf_counter() - t_pre:.1f}s. Spawning 8 UBMEM workers...", flush=True)
+        mp.spawn(_ubmem_worker, args=(8, args.shapes, args.skip_bench, args.master_port), nprocs=8, join=True)
+        return
 
     tilelang.set_log_level("ERROR")
     world_size = 8
     assert torch.npu.device_count() >= world_size, f"Need 8 NPUs, found {torch.npu.device_count()}"
     enable_all_to_all_p2p(world_size)
     num_cores = get_num_aic_cores()
-    print(f"=== Stage 3 8-Card End-to-End TileLang Mega-MoE ({world_size}x Ascend950DT, {num_cores} AIC / {num_cores*2} AIV per card) ===", flush=True)
+    print(f"=== Stage 3 8-Card End-to-End TileLang Mega-MoE [P2P Fallback] ({world_size}x Ascend950DT, {num_cores} AIC / {num_cores*2} AIV per card) ===", flush=True)
 
     H, I, SI, E_local, K = 5120, 2304, 2304, 48, 6
     bm, mm, mk = 256, 128, 256
@@ -964,6 +1384,7 @@ def main():
         num_ring_blocks=ring_blks,
         has_shared=True,
         enable_rmsnorm=True,
+        enable_combine_reduce=False,
         clamp_val=clamp_val,
         rms_eps=rms_eps,
         num_blocks=num_cores,
