@@ -232,27 +232,51 @@ flowchart LR
 
 ## 实测精度与性能总结（`8× Ascend950DT_9582`）
 
-### 1. Stage 3b 优化前后 vs AscendC `DeepGEMM-Ascend` 8 卡端到端对比（`H=5120, I=2304, SI=2304, E=384, K=6`, Shared=1, RMSNorm=1）
-| Prefill Shape (8-Card) | 版本 | 全 8 卡精度 (`dispatch` / `combine` / `shared` / `final`) | Dispatch (us) | Compute `MixedKernel` (us / TFLOPS/card) | Combine+RMS (us) | **E2E p50 / min (us)** | **E2E 吞吐 (TFLOPS/card / 8卡)** | 相对 Baseline 加速 | 相对 AscendC (TL/AC) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`T=2048/rank`** (`Global 16384`) | TileLang Stage 3 Baseline | Exact / `0.00` / `0.00` / `0.00` | `2950.7` | `2034.7` (`498.7`) | `2467.7` | `7822.19` / `7798.5` | `129.7` / `1037.8` | `1.00×` | `5.87×` |
-| **`T=2048/rank`** (`Global 16384`) | **TileLang Stage 3b (UBMEM+Overlap+vtrans)** | **Exact / `0.00` / `0.00` / `3.82e-11`** | **`696.36`** | **`1656.78`** (`612.4`, 纯算 `1455.2` / **`697.3`**) | **`644.77`** | **`3028.45` / `2834.71`** | **`335.1` / `2680.4`** | **`2.58×`** | **`2.27×`** (`2.13×` min) |
-| **`T=2048/rank`** (`Global 16384`) | **AscendC `DeepGEMM-Ascend` (RMS=ON)** | — | — (全融合) | — (全融合) | — (全融合) | **`1332.48`** | **`761.5` / `6092.0`** | — | `1.00×` |
-| **`T=4096/rank`** (`Global 32768`) | TileLang Stage 3 Baseline | Exact / `0.00` / `0.00` / `0.00` | `5547.6` | `4058.1` (`500.1`) | `4688.5` | `14014.38` / `13961.2` | `144.8` / `1158.5` | `1.00×` | `5.59×` |
-| **`T=4096/rank`** (`Global 32768`) | **TileLang Stage 3b (UBMEM+Overlap+vtrans)** | **Exact / `0.00` / `0.00` / `3.96e-11`** | **`905.47`** | **`2934.42`** (`691.6`, 纯算 `2802.9` / **`724.0`**) | **`768.38`** | **`4608.91` / `4376.37`** | **`440.3` / `3522.5`** | **`3.04×`** | **`1.84×`** (`1.74×` min) |
-| **`T=4096/rank`** (`Global 32768`) | **AscendC `DeepGEMM-Ascend` (RMS=ON)** | — | — (全融合) | — (全融合) | — (全融合) | **`2508.24`** | **`809.1` / `6472.5`** | — | `1.00×` |
+### 1. Stage 3b 优化前后 vs DeepInfer / AscendC (`DeepGEMM-Ascend`) 8 卡端到端对比与 MFU（`H=5120, I=2304, SI=2304, E=384, K=6`, Shared=1, RMSNorm=1）
+| Prefill Shape (8-Card) | 版本 | 全 8 卡精度 (`dispatch` / `combine` / `shared` / `final`) | Dispatch (us) | Compute `MixedKernel` (us / TFLOPS/card) | Combine+RMS (us) | **E2E p50 / min (us)** | **E2E 吞吐 (TFLOPS/card / 8卡)** | **E2E MFU (@FP8 865T)** | 相对 Baseline 加速 | 相对 AscendC (TL/AC) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`T=2048/rank`** (`Global 16384`) | TileLang Stage 3 Baseline | Exact / `0.00` / `0.00` / `0.00` | `2950.7` | `2034.7` (`498.7`) | `2467.7` | `7822.19` / `7798.5` | `129.7` / `1037.8` | `15.00%` | `1.00×` | `5.87×` |
+| **`T=2048/rank`** (`Global 16384`) | **TileLang Stage 3b (UBMEM+Overlap+vtrans)** | **Exact / `0.00` / `0.00` / `3.82e-11`** | **`696.36`** | **`1656.78`** (`612.4`, 纯算 `1455.2` / **`697.3`**) | **`644.77`** | **`3028.45` / `2834.71`** | **`335.1` / `2680.4`** | **`38.73%`** (`41.38%` min) | **`2.58×`** | **`2.27×`** (`2.13×` min) |
+| **`T=2048/rank`** (`Global 16384`) | **DeepInfer / AscendC `DeepGEMM-Ascend` (RMS=ON)** | — | — (全融合) | — (全融合) | — (全融合) | **`1332.48`** | **`761.5` / `6092.0`** | **`88.03%`** (`88.43%` RMS=OFF) | — | `1.00×` |
+| **`T=4096/rank`** (`Global 32768`) | TileLang Stage 3 Baseline | Exact / `0.00` / `0.00` / `0.00` | `5547.6` | `4058.1` (`500.1`) | `4688.5` | `14014.38` / `13961.2` | `144.8` / `1158.5` | `16.74%` | `1.00×` | `5.59×` |
+| **`T=4096/rank`** (`Global 32768`) | **TileLang Stage 3b (UBMEM+Overlap+vtrans)** | **Exact / `0.00` / `0.00` / `3.96e-11`** | **`905.47`** | **`2934.42`** (`691.6`, 纯算 `2802.9` / **`724.0`**) | **`768.38`** | **`4608.91` / `4376.37`** | **`440.3` / `3522.5`** | **`50.90%`** (`53.61%` min) | **`3.04×`** | **`1.84×`** (`1.74×` min) |
+| **`T=4096/rank`** (`Global 32768`) | **DeepInfer / AscendC `DeepGEMM-Ascend` (RMS=ON)** | — | — (全融合) | — (全融合) | — (全融合) | **`2508.24`** | **`809.1` / `6472.5`** | **`93.54%`** (`93.88%` RMS=OFF) | — | `1.00×` |
 
 > **关键对标结论**：
 > - **纯通信带宽完全拉平 AscendC**：Stage 3b 通过 `T.call_extern` 复用 HCCL UBMEM `SymmBuffer` + 24/16-stage `asc_lock` UB 流水线 + 互质 peer-spread + 硬件 `asc_transto5hd_b16` SF 转置（`313.9 us → 15.3 us`, `20.5×`），独立 UBMEM 通信带宽达 **`130–160 GB/s/rank`**（对标 AscendC `132.3 GB/s/rank`），叠加密集核内 AIV1 Combine Push 重叠后暴露通信等效带宽达 **`199.4 GB/s/rank`**。
-> - **纯计算性能逼近/超越 AscendC**：独立 TileLang 4-GEMM 计算总耗时 **`2446.0 us`（`829.7 TFLOPS/card`）**，单一融合 Persistent `MixedKernel` 纯计算从 `4058.1 us (500.1 TFLOPS)` 提升至 **`2802.9 us (724.0 TFLOPS/card)`（`+44.8%`）**。
-> - **剩余 `1.84×` E2E 差距来源**：当前为 3-kernel 架构，Dispatch（`905 us`）与 Combine 尾部（`768 us`）未与 Shared/Routed 融合进同一个 Mega-Kernel（AscendC 将 Dispatch+Compute+Combine 全程重叠进单 kernel）。
+> - **纯计算性能逼近/超越 AscendC**：独立 TileLang 4-GEMM 计算总耗时 **`2446.0 us`（`829.7 TFLOPS/card`，`95.92%` MFU）**，单一融合 Persistent `MixedKernel` 纯计算从 `4058.1 us (500.1 TFLOPS, 57.81% MFU)` 提升至 **`2802.9 us (724.0 TFLOPS/card, 83.70% MFU)`（`+44.8%`）**。
+> - **剩余 `1.84×` E2E 差距来源**：当前为 3-kernel 架构，Dispatch（`905 us`）与 Combine 尾部（`768 us`）未与 Shared/Routed 融合进同一个 Mega-Kernel（AscendC 将 Dispatch+Compute+Combine 全程重叠进单 kernel，使端到端 MFU 达到 `93.54%`）。
 
-### 2. Stage 2 单卡单一完全融合计算算子（`tilelang_mega_moe_stage2.py`，`E_l=48, K=6`）
-| Config | `final_diff` | `routed_diff` | `shared_diff` | Multi-Kernel (5 launches) | Stage 2 Persistent (1 launch) |
+### 2. Cube MFU 详细拆解（基于 `ascend-roofline` Skill，Ascend 950DT 32 AIC）
+
+- **计算口径**（依据《昇腾950 NPU架构白皮书》表 3-1，2026-11-16 核对；由 `ascend-roofline/scripts/calculate_mfu.py` 逐项复算）：
+  - `Ascend 950DT`（32 AIC / 64 AIV）单卡标称 Cube 峰值：**`FP8 / MXFP8 / HiF8 = 865 TFLOPS`**（8 卡 `6,920 TFLOPS`）、`BF16/FP16 = 432 TFLOPS`、`MXFP4 = 1,730 TFLOPS`。
+  - **主分母选择 `MXFP8/FP8 = 865 TFLOPS/card`**：Shared Expert 为原生 `MXFP8 × MXFP8` Cube MMA；Routed Expert 权重虽以 Packed FP4 存储于 HBM，但实际由 AIV0 反量化为 FP8（`ub2l1`）后再送入 Cube 执行 **`MXFP8 × MXFP8` MMA**（DeepInfer / `DeepGEMM-Ascend` 与 TileLang 路径一致），故按实际 Cube 指令精度对应 `865 TFLOPS`（同时附列 `@MXFP4 1730T` 供参考）。
+  - **有效 Cube 运算量 `F_useful`**（仅计 4 个 GEMM，不含 Vector 激活/量化/RMSNorm；均衡路由下每专家行数 `m_g = 256 / 512` 恰好 256 对齐，padding 扣除为 `0`）：
+    - `T=2048/rank`：`6 × 5120 × 2304 × (12288 + 2048) = 1,014,686,023,680 FLOPs`（`1.0147 TFLOPs/card`）
+    - `T=4096/rank`：`6 × 5120 × 2304 × (24576 + 4096) = 2,029,372,047,360 FLOPs`（`2.0294 TFLOPs/card`）
+  - 公式：$\text{MFU} = F_{\text{useful}} / (T_{\text{elapsed}} \times P_{\text{peak}})$（其中 $1\,\text{TFLOPS} = 10^{12}\,\text{FLOP/s}$）。
+
+| Shape & 统计范围 | 实现版本 | `F_useful` (TFLOPs/card) | 耗时 (us) | 实测吞吐 (TFLOPS/card) | **Cube MFU (@FP8 865T)** | 参考 MFU (@FP4 1730T) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **`T=2048/rank`** (8 卡 E2E) | **DeepInfer / `DeepGEMM-Ascend` (RMS=ON)** | `1.0147` | `1332.48` | `761.50` | **`88.03%`** | `44.02%` |
+| **`T=2048/rank`** (8 卡 E2E) | DeepInfer / `DeepGEMM-Ascend` (RMS=OFF) | `1.0147` | `1326.53` | `764.92` | **`88.43%`** | `44.21%` |
+| **`T=2048/rank`** (8 卡 E2E) | TileLang Stage 3 Baseline (p50) | `1.0147` | `7822.19` | `129.72` | `15.00%` | `7.50%` |
+| **`T=2048/rank`** (8 卡 E2E) | **TileLang Stage 3b (p50 / min)** | `1.0147` | `3028.45` / `2834.71` | `335.05` / `357.95` | **`38.73%`** / **`41.38%`** | `19.37%` / `20.69%` |
+| **`T=2048/rank`** (融合计算核) | TileLang Stage 3b `MixedKernel` (含重叠 / 纯计算) | `1.0147` | `1656.78` / `1455.20` | `612.44` / `697.28` | **`70.80%`** / **`80.61%`** | `35.40%` / `40.31%` |
+| **`T=4096/rank`** (8 卡 E2E) | **DeepInfer / `DeepGEMM-Ascend` (RMS=ON)** | `2.0294` | `2508.24` | `809.08` | **`93.54%`** | `46.77%` |
+| **`T=4096/rank`** (8 卡 E2E) | DeepInfer / `DeepGEMM-Ascend` (RMS=OFF) | `2.0294` | `2499.15` | `812.02` | **`93.88%`** | `46.94%` |
+| **`T=4096/rank`** (8 卡 E2E) | TileLang Stage 3 Baseline (p50) | `2.0294` | `14014.38` | `144.81` | `16.74%` | `8.37%` |
+| **`T=4096/rank`** (8 卡 E2E) | **TileLang Stage 3b (p50 / min)** | `2.0294` | `4608.91` / `4376.37` | `440.31` / `463.71` | **`50.90%`** / **`53.61%`** | `25.45%` / `26.80%` |
+| **`T=4096/rank`** (融合计算核) | TileLang Stage 3b `MixedKernel` (含重叠 / 纯计算) | `2.0294` | `2934.42` / `2802.90` | `691.58` / `724.03` | **`79.95%`** / **`83.70%`** | `39.98%` / `41.85%` |
+| **`T=4096/rank`** (独立 4-GEMM) | TileLang Standalone (`sk1+sk2+rk1+rk2`) | `2.0294` | `2446.00` | `829.67` | **`95.92%`** | `47.96%` |
+
+### 3. Stage 2 单卡单一完全融合计算算子（`tilelang_mega_moe_stage2.py`，`E_l=48, K=6`）
+| Config | `final_diff` | `routed_diff` | `shared_diff` | Multi-Kernel (5 launches, MFU@FP8 865T) | Stage 2 Persistent (1 launch, MFU@FP8 865T) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| `T=4096, H=5120, I=2304 (Shared+RMS)` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 2977.96 us (681.5 TFLOPS) | 4092.09 us (495.9 TFLOPS) → **Stage 3b 纯计算 2802.9 us (724.0 TFLOPS)** |
-| `T=4096, H=5120, I=2304 (NoShared)` | `0.00e+00` | `0.00e+00` | — | 2537.77 us (685.4 TFLOPS) | 3379.30 us (514.7 TFLOPS) |
-| `T=4096, H=7168, I=3072 (Shared+RMS)` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 5217.49 us (726.1 TFLOPS) | 6786.78 us (558.2 TFLOPS) |
+| `T=4096, H=5120, I=2304 (Shared+RMS)` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 2977.96 us (`681.5 TFLOPS`, **`78.78%`**) | 4092.09 us (`495.9 TFLOPS`, `57.33%`) → **Stage 3b 纯计算 2802.9 us (`724.0 TFLOPS`, `83.70%`)** |
+| `T=4096, H=5120, I=2304 (NoShared)` | `0.00e+00` | `0.00e+00` | — | 2537.77 us (`685.4 TFLOPS`, **`79.24%`**) | 3379.30 us (`514.7 TFLOPS`, `59.51%`) |
+| `T=4096, H=7168, I=3072 (Shared+RMS)` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 5217.49 us (`726.1 TFLOPS`, **`83.94%`**) | 6786.78 us (`558.2 TFLOPS`, `64.53%`) |
 
 ---
 
