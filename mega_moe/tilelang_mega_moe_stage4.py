@@ -414,10 +414,10 @@ def build_mega_moe_stage4(
     SF_SI = SI // MX_SF_DIVISOR
     SF_CHUNK = 32
     MAD_M, MAD_N, MAD_K = 256, 128, 128
-    NUM_FP4_STAGES = 2 if low_latency else 4
+    NUM_FP4_STAGES = 4
     NUM_NZ_STAGES = 2 if low_latency else 1
     FP4_STAGE_BYTES = BLOCK_N * BLOCK_K // 2
-    V_SCRATCH_BYTES = NUM_FP4_STAGES * FP4_STAGE_BYTES if low_latency else BLOCK_N * BLOCK_K
+    V_SCRATCH_BYTES = BLOCK_N * BLOCK_K
 
     N1_BLKS = intermediate_hidden // (BLOCK_N // 2)
     N2_BLKS = hidden // BLOCK_N
@@ -454,67 +454,26 @@ def build_mega_moe_stage4(
         pass_configs={"tl.enable_auto_schedule": False, "tl.disable_buffer_init_check": True},
     )
     def _jit_factory():
-        # Helper macros for constant-index stage selection (keeps TVM fractal bounds static)
+        # Zero-branch arithmetic stage helpers (1:1 AscendC layout: contiguous L1/L0 slots)
         @T.macro
-        def copy_a_to_l1(src_mat, m0, k0, vm, vk, num_k_c, s_l1, l1a_0, l1a_1, l1a_2):
-            if s_l1 == 0:
-                T.call_extern("handle", "tl_mega_s4::aic_copy_a_to_l1", T.address_of(l1a_0[0, 0]), T.address_of(src_mat[0, 0]), m0, k0, vm, vk, num_k_c)
-            elif s_l1 == 1:
-                T.call_extern("handle", "tl_mega_s4::aic_copy_a_to_l1", T.address_of(l1a_1[0, 0]), T.address_of(src_mat[0, 0]), m0, k0, vm, vk, num_k_c)
-            else:
-                T.call_extern("handle", "tl_mega_s4::aic_copy_a_to_l1", T.address_of(l1a_2[0, 0]), T.address_of(src_mat[0, 0]), m0, k0, vm, vk, num_k_c)
+        def copy_a_to_l1(src_mat, m0, k0, vm, vk, num_k_c, s_l1, l1a_0):
+            T.call_extern("handle", "tl_mega_s4::aic_copy_a_stage", T.address_of(l1a_0[0, 0]), s_l1, T.address_of(src_mat[0, 0]), m0, k0, vm, vk, num_k_c)
 
         @T.macro
-        def copy_sh_b_to_l1(sh_w, w_blk, k0, vk, num_k_val, reuse_sh, s_l1, l1b_0, l1b_1, l1b_2):
-            if s_l1 == 0:
-                T.call_extern("handle", "tl_mega_s4::aic_copy_shared_b", T.address_of(l1b_0[0, 0]), T.address_of(sh_w[0, 0, 0]), w_blk, k0, vk, num_k_val, reuse_sh)
-            elif s_l1 == 1:
-                T.call_extern("handle", "tl_mega_s4::aic_copy_shared_b", T.address_of(l1b_1[0, 0]), T.address_of(sh_w[0, 0, 0]), w_blk, k0, vk, num_k_val, reuse_sh)
-            else:
-                T.call_extern("handle", "tl_mega_s4::aic_copy_shared_b", T.address_of(l1b_2[0, 0]), T.address_of(sh_w[0, 0, 0]), w_blk, k0, vk, num_k_val, reuse_sh)
+        def copy_sh_b_to_l1(sh_w, w_blk, k0, vk, num_k_val, reuse_sh, s_l1, l1b_0):
+            T.call_extern("handle", "tl_mega_s4::aic_copy_shared_b_stage", T.address_of(l1b_0[0, 0]), s_l1, T.address_of(sh_w[0, 0, 0]), w_blk, k0, vk, num_k_val, reuse_sh)
 
         @T.macro
-        def copy_sfa_row_to_l1(src_sf, m0, sf0, vm, cp, s_sf, sfa0, sfa1, sfa2, sfa3):
-            if s_sf == 0:
-                T.copy(src_sf[m0 : m0 + vm, sf0 : sf0 + cp], sfa0[0:vm, 0:cp], l2_cache_ctrl="NORMAL_LV")
-            elif s_sf == 1:
-                T.copy(src_sf[m0 : m0 + vm, sf0 : sf0 + cp], sfa1[0:vm, 0:cp], l2_cache_ctrl="NORMAL_LV")
-            elif s_sf == 2:
-                T.copy(src_sf[m0 : m0 + vm, sf0 : sf0 + cp], sfa2[0:vm, 0:cp], l2_cache_ctrl="NORMAL_LV")
-            else:
-                T.copy(src_sf[m0 : m0 + vm, sf0 : sf0 + cp], sfa3[0:vm, 0:cp], l2_cache_ctrl="NORMAL_LV")
+        def copy_sfa_row_to_l1(src_sf, m0, sf0, vm, cp, sf_total_c, s_sf, sfa0):
+            T.call_extern("handle", "tl_mega_s4::aic_copy_sfa_row_stage", T.address_of(sfa0[0, 0]), s_sf, T.address_of(src_sf[0, 0]), m0, sf0, vm, cp, sf_total_c)
 
         @T.macro
-        def copy_sfa_col_to_l1(src_sf_blk, blk, sf0, vm, cp, s_sf, sfa0, sfa1, sfa2, sfa3):
-            if s_sf == 0:
-                T.copy(src_sf_blk[blk, sf0 : sf0 + cp, 0:vm], sfa0[0:vm, 0:cp], transpose=True, l2_cache_ctrl="NORMAL_LV")
-            elif s_sf == 1:
-                T.copy(src_sf_blk[blk, sf0 : sf0 + cp, 0:vm], sfa1[0:vm, 0:cp], transpose=True, l2_cache_ctrl="NORMAL_LV")
-            elif s_sf == 2:
-                T.copy(src_sf_blk[blk, sf0 : sf0 + cp, 0:vm], sfa2[0:vm, 0:cp], transpose=True, l2_cache_ctrl="NORMAL_LV")
-            else:
-                T.copy(src_sf_blk[blk, sf0 : sf0 + cp, 0:vm], sfa3[0:vm, 0:cp], transpose=True, l2_cache_ctrl="NORMAL_LV")
+        def copy_sfa_col_to_l1(src_sf_blk, blk, sf0, vm, cp, sf_total_c, s_sf, sfa0):
+            T.call_extern("handle", "tl_mega_s4::aic_copy_sfa_col_stage", T.address_of(sfa0[0, 0]), s_sf, T.address_of(src_sf_blk[0, 0, 0]), blk, sf0, vm, cp, sf_total_c)
 
         @T.macro
-        def copy_sfb_to_l1(src_bsf, w_blk, sf0, cp, sf_reuse, s_sf, sfb0, sfb1, sfb2, sfb3):
-            if sf_reuse == 1:
-                if s_sf == 0:
-                    T.copy(src_bsf[w_blk, sf0 : sf0 + cp, 0:256], sfb0[0:256, 0:cp], transpose=True, l2_cache_ctrl="NORMAL_LV")
-                elif s_sf == 1:
-                    T.copy(src_bsf[w_blk, sf0 : sf0 + cp, 0:256], sfb1[0:256, 0:cp], transpose=True, l2_cache_ctrl="NORMAL_LV")
-                elif s_sf == 2:
-                    T.copy(src_bsf[w_blk, sf0 : sf0 + cp, 0:256], sfb2[0:256, 0:cp], transpose=True, l2_cache_ctrl="NORMAL_LV")
-                else:
-                    T.copy(src_bsf[w_blk, sf0 : sf0 + cp, 0:256], sfb3[0:256, 0:cp], transpose=True, l2_cache_ctrl="NORMAL_LV")
-            else:
-                if s_sf == 0:
-                    T.copy(src_bsf[w_blk, sf0 : sf0 + cp, 0:256], sfb0[0:256, 0:cp], transpose=True, l2_cache_ctrl="NOTALLOC_KEEP")
-                elif s_sf == 1:
-                    T.copy(src_bsf[w_blk, sf0 : sf0 + cp, 0:256], sfb1[0:256, 0:cp], transpose=True, l2_cache_ctrl="NOTALLOC_KEEP")
-                elif s_sf == 2:
-                    T.copy(src_bsf[w_blk, sf0 : sf0 + cp, 0:256], sfb2[0:256, 0:cp], transpose=True, l2_cache_ctrl="NOTALLOC_KEEP")
-                else:
-                    T.copy(src_bsf[w_blk, sf0 : sf0 + cp, 0:256], sfb3[0:256, 0:cp], transpose=True, l2_cache_ctrl="NOTALLOC_KEEP")
+        def copy_sfb_to_l1(src_bsf, w_blk, sf0, cp, sf_total_c, sf_reuse, s_sf, sfb0):
+            T.call_extern("handle", "tl_mega_s4::aic_copy_sfb_stage", T.address_of(sfb0[0, 0]), s_sf, T.address_of(src_bsf[0, 0, 0]), w_blk, sf0, cp, sf_total_c, sf_reuse)
 
         @T.macro
         def load_l0a_and_sfa(am, km, sf_in, s_l1, s_sf, s_l0a, l1a_0, l1a_1, l1a_2, sfa0, sfa1, sfa2, sfa3, l0a_0, l0a_1, l0a_sf_0, l0a_sf_1, wait_sf):
@@ -614,115 +573,47 @@ def build_mega_moe_stage4(
                 T.ascend_set_flag("M_MTE1", 1)
 
         @T.macro
-        def load_l0a_and_sfa_m128(am, sf_in, s_l1, s_sf, s_l0a, l1a_0, l1a_1, l1a_2, sfa0, sfa1, sfa2, sfa3, l0a_0, l0a_1, wait_sf):
+        def load_l0a_and_sfa_m128(am, sf_in, s_l1, s_sf, s_l0a, l1a_0, sfa0, l0a_0, wait_sf):
             m_fr = am // 16
             wsf = T.Select(wait_sf, 1, 0)
-            ev_sf = 3 + T.min(T.max(s_sf, 0), 3)
-            if s_l0a == 0:
-                if s_l1 == 0:
-                    if s_sf == 0:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_0[0, 0]), T.address_of(l1a_0[0, 0]), T.address_of(sfa0[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                    elif s_sf == 1:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_0[0, 0]), T.address_of(l1a_0[0, 0]), T.address_of(sfa1[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                    elif s_sf == 2:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_0[0, 0]), T.address_of(l1a_0[0, 0]), T.address_of(sfa2[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                    else:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_0[0, 0]), T.address_of(l1a_0[0, 0]), T.address_of(sfa3[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                elif s_l1 == 1:
-                    if s_sf == 0:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_0[0, 0]), T.address_of(l1a_1[0, 0]), T.address_of(sfa0[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                    elif s_sf == 1:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_0[0, 0]), T.address_of(l1a_1[0, 0]), T.address_of(sfa1[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                    elif s_sf == 2:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_0[0, 0]), T.address_of(l1a_1[0, 0]), T.address_of(sfa2[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                    else:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_0[0, 0]), T.address_of(l1a_1[0, 0]), T.address_of(sfa3[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                else:
-                    if s_sf == 0:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_0[0, 0]), T.address_of(l1a_2[0, 0]), T.address_of(sfa0[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                    elif s_sf == 1:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_0[0, 0]), T.address_of(l1a_2[0, 0]), T.address_of(sfa1[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                    elif s_sf == 2:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_0[0, 0]), T.address_of(l1a_2[0, 0]), T.address_of(sfa2[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                    else:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_0[0, 0]), T.address_of(l1a_2[0, 0]), T.address_of(sfa3[0, 0]), m_fr, sf_in, wsf, ev_sf)
-            else:
-                if s_l1 == 0:
-                    if s_sf == 0:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_1[0, 0]), T.address_of(l1a_0[0, 0]), T.address_of(sfa0[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                    elif s_sf == 1:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_1[0, 0]), T.address_of(l1a_0[0, 0]), T.address_of(sfa1[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                    elif s_sf == 2:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_1[0, 0]), T.address_of(l1a_0[0, 0]), T.address_of(sfa2[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                    else:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_1[0, 0]), T.address_of(l1a_0[0, 0]), T.address_of(sfa3[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                elif s_l1 == 1:
-                    if s_sf == 0:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_1[0, 0]), T.address_of(l1a_1[0, 0]), T.address_of(sfa0[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                    elif s_sf == 1:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_1[0, 0]), T.address_of(l1a_1[0, 0]), T.address_of(sfa1[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                    elif s_sf == 2:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_1[0, 0]), T.address_of(l1a_1[0, 0]), T.address_of(sfa2[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                    else:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_1[0, 0]), T.address_of(l1a_1[0, 0]), T.address_of(sfa3[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                else:
-                    if s_sf == 0:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_1[0, 0]), T.address_of(l1a_2[0, 0]), T.address_of(sfa0[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                    elif s_sf == 1:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_1[0, 0]), T.address_of(l1a_2[0, 0]), T.address_of(sfa1[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                    elif s_sf == 2:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_1[0, 0]), T.address_of(l1a_2[0, 0]), T.address_of(sfa2[0, 0]), m_fr, sf_in, wsf, ev_sf)
-                    else:
-                        T.call_extern("handle", "tl_mega_s4::aic_load_l0a_m128_k256", T.address_of(l0a_1[0, 0]), T.address_of(l1a_2[0, 0]), T.address_of(sfa3[0, 0]), m_fr, sf_in, wsf, ev_sf)
+            ev_sf = 3 + s_sf
+            T.call_extern(
+                "handle",
+                "tl_mega_s4::aic_load_l0a_m128_stage",
+                T.address_of(l0a_0[0, 0]),
+                s_l0a,
+                T.address_of(l1a_0[0, 0]),
+                s_l1,
+                T.address_of(sfa0[0, 0]),
+                s_sf,
+                m_fr,
+                sf_in,
+                wsf,
+                ev_sf,
+            )
 
         @T.macro
-        def load_l0b_and_mad_m128(am, n0, sf_in, s_l1, s_sf, s_l0a, s_l0b, is_first_k, is_last_k, l1b_0, l1b_1, l1b_2, sfb0, sfb1, sfb2, sfb3, l0a_0, l0a_1, l0b_0, l0b_1, l0b_sf_0, l0b_sf_1, l0c_cur):
+        def load_l0b_and_mad_m128(am, n0, sf_in, s_l1, s_sf, s_l0a, s_l0b, is_first_k, is_last_k, l1b_0, sfb0, l0a_0, l0b_0, l0c_cur):
             uf = T.Select(is_last_k, 3, 2)
             clr = T.Select(is_first_k, 1, 0)
-            if s_l0b == 0:
-                if s_l1 == 0:
-                    T.copy(l1b_0[n0 : n0 + 128, 0:256], l0b_0)
-                elif s_l1 == 1:
-                    T.copy(l1b_1[n0 : n0 + 128, 0:256], l0b_0)
-                else:
-                    T.copy(l1b_2[n0 : n0 + 128, 0:256], l0b_0)
-                if s_sf == 0:
-                    T.copy(sfb0[n0 : n0 + 128, sf_in : sf_in + 4], l0b_sf_0)
-                elif s_sf == 1:
-                    T.copy(sfb1[n0 : n0 + 128, sf_in : sf_in + 4], l0b_sf_0)
-                elif s_sf == 2:
-                    T.copy(sfb2[n0 : n0 + 128, sf_in : sf_in + 4], l0b_sf_0)
-                else:
-                    T.copy(sfb3[n0 : n0 + 128, sf_in : sf_in + 4], l0b_sf_0)
-                T.ascend_set_flag("MTE1_M", 0)
-                T.ascend_wait_flag("MTE1_M", 0)
-                if s_l0a == 0:
-                    T.call_extern("handle", "tl_mega_s4::aic_mmad_m128_k256", T.address_of(l0c_cur[0, 0]), T.address_of(l0a_0[0, 0]), T.address_of(l0b_0[0, 0]), am, uf, clr)
-                else:
-                    T.call_extern("handle", "tl_mega_s4::aic_mmad_m128_k256", T.address_of(l0c_cur[0, 0]), T.address_of(l0a_1[0, 0]), T.address_of(l0b_0[0, 0]), am, uf, clr)
-                T.ascend_set_flag("M_MTE1", 0)
-            else:
-                if s_l1 == 0:
-                    T.copy(l1b_0[n0 : n0 + 128, 0:256], l0b_1)
-                elif s_l1 == 1:
-                    T.copy(l1b_1[n0 : n0 + 128, 0:256], l0b_1)
-                else:
-                    T.copy(l1b_2[n0 : n0 + 128, 0:256], l0b_1)
-                if s_sf == 0:
-                    T.copy(sfb0[n0 : n0 + 128, sf_in : sf_in + 4], l0b_sf_1)
-                elif s_sf == 1:
-                    T.copy(sfb1[n0 : n0 + 128, sf_in : sf_in + 4], l0b_sf_1)
-                elif s_sf == 2:
-                    T.copy(sfb2[n0 : n0 + 128, sf_in : sf_in + 4], l0b_sf_1)
-                else:
-                    T.copy(sfb3[n0 : n0 + 128, sf_in : sf_in + 4], l0b_sf_1)
-                T.ascend_set_flag("MTE1_M", 1)
-                T.ascend_wait_flag("MTE1_M", 1)
-                if s_l0a == 0:
-                    T.call_extern("handle", "tl_mega_s4::aic_mmad_m128_k256", T.address_of(l0c_cur[0, 0]), T.address_of(l0a_0[0, 0]), T.address_of(l0b_1[0, 0]), am, uf, clr)
-                else:
-                    T.call_extern("handle", "tl_mega_s4::aic_mmad_m128_k256", T.address_of(l0c_cur[0, 0]), T.address_of(l0a_1[0, 0]), T.address_of(l0b_1[0, 0]), am, uf, clr)
-                T.ascend_set_flag("M_MTE1", 1)
+            T.call_extern(
+                "handle",
+                "tl_mega_s4::aic_load_l0b_and_mad_m128_stage",
+                T.address_of(l0c_cur[0, 0]),
+                T.address_of(l0a_0[0, 0]),
+                s_l0a,
+                T.address_of(l0b_0[0, 0]),
+                s_l0b,
+                T.address_of(l1b_0[0, 0]),
+                s_l1,
+                T.address_of(sfb0[0, 0]),
+                s_sf,
+                n0,
+                sf_in,
+                am,
+                uf,
+                clr,
+            )
 
         @T.macro
         def run_aic_k_loop(
@@ -775,27 +666,32 @@ def build_mega_moe_stage4(
             w_blk_sh = T.min(T.max(w_blk, 0), (SH_N1_BLKS if is_l1_const else N2_BLKS) - 1)
             w_blk_r = T.min(T.max(w_blk, 0), (E_local * (N1_BLKS if is_l1_const else N2_BLKS)) - 1)
             k_const_elems = num_k_blks_c * BLOCK_K
+            s_l1 = T.alloc_var("int32", init=aic_stage[0])
+            s_sf = T.alloc_var("int32", init=aic_stage[1])
+            s_l0a = T.alloc_var("int32", init=aic_stage[2])
+            s_l0b = T.alloc_var("int32", init=aic_stage[3])
+            wait_l0a = T.alloc_var("int32", init=aic_stage[4])
 
             for kb in T.serial(num_k_blks_c):
                 k0 = kb * BLOCK_K
                 sf_pair = kb * 4
                 num_cp = T.min(SF_CHUNK, sf_total_c - sf_pair)
-                is_sf_load = (kb % 8) == 0
-                ev_l1 = T.min(T.max(aic_stage[0], 0), 2)
-                ev_sf = 3 + T.min(T.max(aic_stage[1], 0), 3)
+                is_sf_load = (kb & 7) == 0
+                ev_l1 = T.min(T.max(s_l1, 0), 2)
+                ev_sf = 3 + T.min(T.max(s_sf, 0), 3)
 
                 # 1. Shared B prefetch (before wait_for_block!)
                 if is_shared == 1:
                     T.ascend_wait_flag("MTE1_MTE2", ev_l1)
-                    copy_sh_b_to_l1(sh_w_cur, w_blk_sh, k0, BLOCK_K, k_const_elems, reuse_sh, aic_stage[0], l1b_0, l1b_1, l1b_2)
+                    copy_sh_b_to_l1(sh_w_cur, w_blk_sh, k0, BLOCK_K, k_const_elems, reuse_sh, s_l1, l1b_0)
 
                 # 2. Weight SF prefetch (once per 32 SF-pairs = 8 K-blocks, before wait_for_block!)
                 if is_sf_load:
                     T.ascend_wait_flag("MTE1_MTE2", ev_sf)
                     if is_shared == 1:
-                        copy_sfb_to_l1(sh_w_sf_cur, w_blk_sh, sf_pair, num_cp, sf_reuse, aic_stage[1], l1_sfb_0, l1_sfb_1, l1_sfb_2, l1_sfb_3)
+                        copy_sfb_to_l1(sh_w_sf_cur, w_blk_sh, sf_pair, num_cp, sf_total_c, sf_reuse, s_sf, l1_sfb_0)
                     else:
-                        copy_sfb_to_l1(r_w_sf_cur, w_blk_r, sf_pair, num_cp, sf_reuse, aic_stage[1], l1_sfb_0, l1_sfb_1, l1_sfb_2, l1_sfb_3)
+                        copy_sfb_to_l1(r_w_sf_cur, w_blk_r, sf_pair, num_cp, sf_total_c, sf_reuse, s_sf, l1_sfb_0)
 
                 # 3. Wait for activation readiness on kb == 0 (after weights are already in flight!)
                 if kb == 0:
@@ -817,27 +713,27 @@ def build_mega_moe_stage4(
                     T.ascend_wait_flag("MTE1_MTE2", ev_l1)
                 if is_l1_const:
                     if is_shared == 1:
-                        copy_a_to_l1(in_x_cur, in_m0_sh, k0, valid_m, BLOCK_K, k_const_elems, aic_stage[0], l1a_0, l1a_1, l1a_2)
+                        copy_a_to_l1(in_x_cur, in_m0_sh, k0, valid_m, BLOCK_K, k_const_elems, s_l1, l1a_0)
                     else:
-                        copy_a_to_l1(r_x_cur, in_m0_r, k0, valid_m, BLOCK_K, k_const_elems, aic_stage[0], l1a_0, l1a_1, l1a_2)
+                        copy_a_to_l1(r_x_cur, in_m0_r, k0, valid_m, BLOCK_K, k_const_elems, s_l1, l1a_0)
                 else:
                     if is_shared == 1:
-                        copy_a_to_l1(sh_l2_x_cur, in_m0_sh, k0, valid_m, BLOCK_K, k_const_elems, aic_stage[0], l1a_0, l1a_1, l1a_2)
+                        copy_a_to_l1(sh_l2_x_cur, in_m0_sh, k0, valid_m, BLOCK_K, k_const_elems, s_l1, l1a_0)
                     else:
-                        copy_a_to_l1(r_l2_x_cur, in_m0_r, k0, valid_m, BLOCK_K, k_const_elems, aic_stage[0], l1a_0, l1a_1, l1a_2)
+                        copy_a_to_l1(r_l2_x_cur, in_m0_r, k0, valid_m, BLOCK_K, k_const_elems, s_l1, l1a_0)
                 T.ascend_set_flag("MTE2_MTE1", ev_l1)
 
                 if is_sf_load:
                     if is_l1_const:
                         if is_shared == 1:
-                            copy_sfa_row_to_l1(in_x_sf_row_cur, in_m0_sh, sf_pair, valid_m, num_cp, aic_stage[1], l1_sfa_0, l1_sfa_1, l1_sfa_2, l1_sfa_3)
+                            copy_sfa_row_to_l1(in_x_sf_row_cur, in_m0_sh, sf_pair, valid_m, num_cp, sf_total_c, s_sf, l1_sfa_0)
                         else:
-                            copy_sfa_row_to_l1(r_x_sf_row_cur, in_m0_r, sf_pair, valid_m, num_cp, aic_stage[1], l1_sfa_0, l1_sfa_1, l1_sfa_2, l1_sfa_3)
+                            copy_sfa_row_to_l1(r_x_sf_row_cur, in_m0_r, sf_pair, valid_m, num_cp, sf_total_c, s_sf, l1_sfa_0)
                     else:
                         if is_shared == 1:
-                            copy_sfa_col_to_l1(sh_l2_sf_col_cur, in_blk_sh, sf_pair, valid_m, num_cp, aic_stage[1], l1_sfa_0, l1_sfa_1, l1_sfa_2, l1_sfa_3)
+                            copy_sfa_col_to_l1(sh_l2_sf_col_cur, in_blk_sh, sf_pair, valid_m, num_cp, sf_total_c, s_sf, l1_sfa_0)
                         else:
-                            copy_sfa_col_to_l1(r_l2_sf_col_cur, in_blk_r, sf_pair, valid_m, num_cp, aic_stage[1], l1_sfa_0, l1_sfa_1, l1_sfa_2, l1_sfa_3)
+                            copy_sfa_col_to_l1(r_l2_sf_col_cur, in_blk_r, sf_pair, valid_m, num_cp, sf_total_c, s_sf, l1_sfa_0)
                     T.ascend_set_flag("MTE2_MTE1", ev_sf)
 
                 # 5. Wait for L1A + L1B
@@ -850,45 +746,35 @@ def build_mega_moe_stage4(
                     # Fast path for valid_m <= 128: MAD_M=128, MAD_K=256 (1 K-substep instead of 2!)
                     am128 = T.min(aligned_m, 128)
                     vm128 = T.min(valid_m, 128)
-                    sf_in = (kb % 8) * 4
+                    sf_in = (kb & 7) * 4
                     is_first_k = kb == 0
                     is_last_k = kb == (num_k_blks_c - 1)
 
-                    if aic_stage[4] == 1:
-                        T.ascend_wait_flag("M_MTE1", T.min(T.max(aic_stage[3], 0), 1))
+                    if wait_l0a == 1:
+                        T.ascend_wait_flag("M_MTE1", T.min(T.max(s_l0b, 0), 1))
                     load_l0a_and_sfa_m128(
-                        am128, sf_in, aic_stage[0], aic_stage[1], aic_stage[2],
-                        l1a_0, l1a_1, l1a_2,
-                        l1_sfa_0, l1_sfa_1, l1_sfa_2, l1_sfa_3,
-                        l0a_0, l0a_1,
+                        am128, sf_in, s_l1, s_sf, s_l0a,
+                        l1a_0, l1_sfa_0, l0a_0,
                         is_sf_load,
                     )
 
                     for n_sub in T.serial(2):
                         n0 = n_sub * MAD_N
-                        if n_sub != 0 or aic_stage[4] == 0:
-                            T.ascend_wait_flag("M_MTE1", T.min(T.max(aic_stage[3], 0), 1))
+                        if n_sub != 0 or wait_l0a == 0:
+                            T.ascend_wait_flag("M_MTE1", T.min(T.max(s_l0b, 0), 1))
                         if n_sub == 0:
                             load_l0b_and_mad_m128(
-                                am128, 0, sf_in, aic_stage[0], aic_stage[1], aic_stage[2], aic_stage[3],
+                                am128, 0, sf_in, s_l1, s_sf, s_l0a, s_l0b,
                                 is_first_k, is_last_k,
-                                l1b_0, l1b_1, l1b_2,
-                                l1_sfb_0, l1_sfb_1, l1_sfb_2, l1_sfb_3,
-                                l0a_0, l0a_1,
-                                l0b_0, l0b_1, l0b_sf_0, l0b_sf_1,
-                                l0c_0,
+                                l1b_0, l1_sfb_0, l0a_0, l0b_0, l0c_0,
                             )
                         else:
                             load_l0b_and_mad_m128(
-                                am128, 128, sf_in, aic_stage[0], aic_stage[1], aic_stage[2], aic_stage[3],
+                                am128, 128, sf_in, s_l1, s_sf, s_l0a, s_l0b,
                                 is_first_k, is_last_k,
-                                l1b_0, l1b_1, l1b_2,
-                                l1_sfb_0, l1_sfb_1, l1_sfb_2, l1_sfb_3,
-                                l0a_0, l0a_1,
-                                l0b_0, l0b_1, l0b_sf_0, l0b_sf_1,
-                                l0c_1,
+                                l1b_0, l1_sfb_0, l0a_0, l0b_0, l0c_1,
                             )
-                        aic_stage[3] = 1 - aic_stage[3]
+                        s_l0b = 1 - s_l0b
 
                         if is_last_k:
                             if (not is_l1_const) and n_sub == 0 and is_shared == 0:
@@ -920,7 +806,7 @@ def build_mega_moe_stage4(
                                     )
                                     T.ascend_cross_core_set_flag(4, "PIPE_FIX", 16 + 0)
                             else:
-                                fix_s = num_issued % 2
+                                fix_s = num_issued & 1
                                 if n_sub == 0:
                                     T.ascend_cross_core_wait_flag(4, "PIPE_FIX", 16 + 2 + fix_s)
                                 out_col = n_blk_c * BLOCK_N + n0
@@ -961,8 +847,8 @@ def build_mega_moe_stage4(
                                 if n_sub == 1:
                                     T.ascend_cross_core_set_flag(4, "PIPE_FIX", 16 + 2 + fix_s)
 
-                    aic_stage[4] = 0
-                    aic_stage[2] = 1 - aic_stage[2]
+                    wait_l0a = 0
+                    s_l0a = 1 - s_l0a
                 else:
                     # Full block path for valid_m > 128: MAD_M=256, MAD_K=128 (2 K-substeps of 128 x 2 N-substeps of 128)
                     for k_sub in T.serial(2):
@@ -971,10 +857,10 @@ def build_mega_moe_stage4(
                         is_first_k = (kb == 0) and (k_sub == 0)
                         is_last_k = (kb == num_k_blks_c - 1) and (k_sub == 1)
 
-                        if aic_stage[4] == 1:
-                            T.ascend_wait_flag("M_MTE1", T.min(T.max(aic_stage[3], 0), 1))
+                        if wait_l0a == 1:
+                            T.ascend_wait_flag("M_MTE1", T.min(T.max(s_l0b, 0), 1))
                         load_l0a_and_sfa(
-                            aligned_m, km, sf_in, aic_stage[0], aic_stage[1], aic_stage[2],
+                            aligned_m, km, sf_in, s_l1, s_sf, s_l0a,
                             l1a_0, l1a_1, l1a_2,
                             l1_sfa_0, l1_sfa_1, l1_sfa_2, l1_sfa_3,
                             l0a_0, l0a_1, l0a_sf_0, l0a_sf_1,
@@ -983,11 +869,11 @@ def build_mega_moe_stage4(
 
                         for n_sub in T.serial(2):
                             n0 = n_sub * MAD_N
-                            if n_sub != 0 or aic_stage[4] == 0:
-                                T.ascend_wait_flag("M_MTE1", T.min(T.max(aic_stage[3], 0), 1))
+                            if n_sub != 0 or wait_l0a == 0:
+                                T.ascend_wait_flag("M_MTE1", T.min(T.max(s_l0b, 0), 1))
                             if n_sub == 0:
                                 load_l0b_and_mad(
-                                    aligned_m, 0, km, sf_in, aic_stage[0], aic_stage[1], aic_stage[2], aic_stage[3],
+                                    aligned_m, 0, km, sf_in, s_l1, s_sf, s_l0a, s_l0b,
                                     is_first_k, is_last_k,
                                     l1b_0, l1b_1, l1b_2,
                                     l1_sfb_0, l1_sfb_1, l1_sfb_2, l1_sfb_3,
@@ -997,7 +883,7 @@ def build_mega_moe_stage4(
                                 )
                             else:
                                 load_l0b_and_mad(
-                                    aligned_m, 128, km, sf_in, aic_stage[0], aic_stage[1], aic_stage[2], aic_stage[3],
+                                    aligned_m, 128, km, sf_in, s_l1, s_sf, s_l0a, s_l0b,
                                     is_first_k, is_last_k,
                                     l1b_0, l1b_1, l1b_2,
                                     l1_sfb_0, l1_sfb_1, l1_sfb_2, l1_sfb_3,
@@ -1005,7 +891,7 @@ def build_mega_moe_stage4(
                                     l0b_0, l0b_1, l0b_sf_0, l0b_sf_1,
                                     l0c_1,
                                 )
-                            aic_stage[3] = 1 - aic_stage[3]
+                            s_l0b = 1 - s_l0b
 
                             if is_last_k:
                                 if (not is_l1_const) and n_sub == 0 and is_shared == 0:
@@ -1062,7 +948,7 @@ def build_mega_moe_stage4(
                                             )
                                             T.ascend_cross_core_set_flag(4, "PIPE_FIX", 16 + 1)
                                 else:
-                                    fix_s = num_issued % 2
+                                    fix_s = num_issued & 1
                                     if n_sub == 0:
                                         T.ascend_cross_core_wait_flag(4, "PIPE_FIX", 16 + 2 + fix_s)
                                     out_col = n_blk_c * BLOCK_N + n0
@@ -1103,17 +989,23 @@ def build_mega_moe_stage4(
                                     if n_sub == 1:
                                         T.ascend_cross_core_set_flag(4, "PIPE_FIX", 16 + 2 + fix_s)
 
-                        aic_stage[4] = 0
-                        aic_stage[2] = 1 - aic_stage[2]
+                        wait_l0a = 0
+                        s_l0a = 1 - s_l0a
 
                 # 7. Release L1A / L1B / SF credits
                 if is_shared == 0:
                     T.ascend_cross_core_set_flag(4, "PIPE_MTE1", ev_l1)
                 T.ascend_set_flag("MTE1_MTE2", ev_l1)
-                aic_stage[0] = (aic_stage[0] + 1) % 3
-                if ((kb % 8) == 7) or (kb == num_k_blks_c - 1):
+                s_l1 = T.Select(s_l1 == 2, 0, s_l1 + 1)
+                if ((kb & 7) == 7) or (kb == num_k_blks_c - 1):
                     T.ascend_set_flag("MTE1_MTE2", ev_sf)
-                    aic_stage[1] = (aic_stage[1] + 1) % 4
+                    s_sf = (s_sf + 1) & 3
+
+            aic_stage[0] = s_l1
+            aic_stage[1] = s_sf
+            aic_stage[2] = s_l0a
+            aic_stage[3] = s_l0b
+            aic_stage[4] = wait_l0a
 
         @T.prim_func
         def kernel(
@@ -1148,10 +1040,10 @@ def build_mega_moe_stage4(
             with T.Kernel(K_NUM_AI_CORES) as block_idx:
                 T.import_source(header_src)
 
-                # AIV1 uses the first 128 KiB for accumulators and the next bytes for weights and SFs.
-                # Decode aliases both NZ slots with the accumulator pool and stages two FP4 tiles
-                # in the scratch pool. This fits the same 192 KiB dynamic allocation as Prefill.
-                # Prefill retains four FP4 tiles in the accumulator pool and one NZ tile in scratch.
+                # Keep TileLang's dynamic UB allocation at 192 KiB (ub_accum=128 KiB + ub_v_scratch=64 KiB)
+                # for both Prefill and Decode to stay below ACL's 256 KiB static+dynamic UB cap.
+                # During AIV0's weight loop, Decode addresses the full 256 KiB UB ([0..128K) = 4x32K FP4,
+                # [128K..256K) = 2x64K NZ) via aiv0_*_stage helpers, matching AscendC 1:1.
                 ub_accum = T.alloc_shared((2, STORE_BLOCK_M, BLOCK_N), "bfloat16")
                 ub_v_scratch = T.alloc_shared((V_SCRATCH_BYTES,), "uint8")
 
@@ -1323,11 +1215,12 @@ def build_mega_moe_stage4(
                 # ===========================================================
                 with T.Vector() as sid:
                     if sid == 0:
-                        ub_nz_storage = ub_accum if low_latency else ub_v_scratch
-                        ub_fp4_storage = ub_v_scratch if low_latency else ub_accum
-                        ub_nz = T.view(ub_nz_storage, (NUM_NZ_STAGES, BLOCK_N, BLOCK_K), dtype="uint8")
-                        ub_fp4_view = T.view(ub_fp4_storage, (NUM_FP4_STAGES, FP4_STAGE_BYTES), dtype="uint8")
-                        ub_fp4_i8 = T.view(ub_fp4_storage, (NUM_FP4_STAGES, FP4_STAGE_BYTES), dtype="int8")
+                        # AIV0 UB (192 KiB dynamic alloc = zero ACL 107000; full 256 KiB used during weight loop):
+                        #   Prefill: [0..128K)=4x32K FP4, [128K..192K)=1x64K NZ, [192K..256K)=early reduce
+                        #   Decode : [0..128K)=4x32K FP4, [128K..256K)=2x64K NZ (1:1 AscendC full 4xFP4 + 2xNZ)
+                        ub_nz = T.view(ub_v_scratch, (1, BLOCK_N, BLOCK_K), dtype="uint8")
+                        ub_fp4_view = T.view(ub_accum, (NUM_FP4_STAGES, FP4_STAGE_BYTES), dtype="uint8")
+                        ub_fp4_i8 = T.view(ub_accum, (NUM_FP4_STAGES, FP4_STAGE_BYTES), dtype="int8")
 
                         aiv0_st = T.alloc_local((64,), "int64")
                         v0_meta = T.alloc_local((4,), "int32")
@@ -1344,12 +1237,11 @@ def build_mega_moe_stage4(
                             block_idx,
                         )
 
-                        # Initialize UB reuse credits
+                        # Initialize UB reuse credits (4x FP4 stages for both Prefill & Decode; 2x NZ stages for Decode)
                         T.ascend_set_flag("V_MTE2", 0)
                         T.ascend_set_flag("V_MTE2", 1)
-                        if not low_latency:
-                            T.ascend_set_flag("V_MTE2", 2)
-                            T.ascend_set_flag("V_MTE2", 3)
+                        T.ascend_set_flag("V_MTE2", 2)
+                        T.ascend_set_flag("V_MTE2", 3)
                         T.ascend_set_flag("MTE3_V", 0)
                         if low_latency:
                             T.ascend_set_flag("MTE3_V", 1)
@@ -1379,59 +1271,91 @@ def build_mega_moe_stage4(
 
                                 for kb in T.serial(v0_k_blks):
                                     k0 = kb * BLOCK_K
-                                    ev_fp4 = T.min(T.max(s_fp4, 0), NUM_FP4_STAGES - 1)
+                                    ev_fp4 = T.min(T.max(s_fp4, 0), 3)
                                     ev_nz = T.min(T.max(s_nz, 0), 1) if low_latency else 0
                                     ev_l1b = T.min(T.max(s_l1b, 0), 2)
                                     T.ascend_wait_flag("V_MTE2", ev_fp4)
-                                    if v0_is_l1 == 1:
-                                        T.call_extern(
-                                            "handle",
-                                            "tl_mega_s4::aiv0_load_fp4",
-                                            T.address_of(ub_fp4_view[ev_fp4, 0]),
-                                            T.address_of(w1_nz[0, 0, 0]),
-                                            v0_w_blk,
-                                            k0,
-                                            BLOCK_K,
-                                            hidden,
-                                            v0_l2_hint,
-                                        )
+                                    if low_latency:
+                                        if v0_is_l1 == 1:
+                                            T.call_extern(
+                                                "handle",
+                                                "tl_mega_s4::aiv0_load_fp4_stage",
+                                                ev_fp4,
+                                                T.address_of(w1_nz[0, 0, 0]),
+                                                v0_w_blk,
+                                                k0,
+                                                BLOCK_K,
+                                                hidden,
+                                                v0_l2_hint,
+                                            )
+                                        else:
+                                            T.call_extern(
+                                                "handle",
+                                                "tl_mega_s4::aiv0_load_fp4_stage",
+                                                ev_fp4,
+                                                T.address_of(w2_nz[0, 0, 0]),
+                                                v0_w_blk,
+                                                k0,
+                                                BLOCK_K,
+                                                intermediate_hidden,
+                                                v0_l2_hint,
+                                            )
                                     else:
-                                        T.call_extern(
-                                            "handle",
-                                            "tl_mega_s4::aiv0_load_fp4",
-                                            T.address_of(ub_fp4_view[ev_fp4, 0]),
-                                            T.address_of(w2_nz[0, 0, 0]),
-                                            v0_w_blk,
-                                            k0,
-                                            BLOCK_K,
-                                            intermediate_hidden,
-                                            v0_l2_hint,
-                                        )
+                                        if v0_is_l1 == 1:
+                                            T.call_extern(
+                                                "handle",
+                                                "tl_mega_s4::aiv0_load_fp4",
+                                                T.address_of(ub_fp4_view[ev_fp4, 0]),
+                                                T.address_of(w1_nz[0, 0, 0]),
+                                                v0_w_blk,
+                                                k0,
+                                                BLOCK_K,
+                                                hidden,
+                                                v0_l2_hint,
+                                            )
+                                        else:
+                                            T.call_extern(
+                                                "handle",
+                                                "tl_mega_s4::aiv0_load_fp4",
+                                                T.address_of(ub_fp4_view[ev_fp4, 0]),
+                                                T.address_of(w2_nz[0, 0, 0]),
+                                                v0_w_blk,
+                                                k0,
+                                                BLOCK_K,
+                                                intermediate_hidden,
+                                                v0_l2_hint,
+                                            )
                                     T.ascend_set_flag("MTE2_V", ev_fp4)
 
                                     T.ascend_wait_flag("MTE2_V", ev_fp4)
                                     T.ascend_wait_flag("MTE3_V", ev_nz)
-                                    tl_s4_dequant_fp4_to_fp8_ub(
-                                        ub_fp4_i8, ev_fp4, ub_nz, ev_nz, NUM_NZ_STAGES, FP4_STAGE_BYTES,
-                                    )
+                                    if low_latency:
+                                        T.call_extern("handle", "tl_mega_s4::aiv0_dequant_fp4_to_nz", ev_fp4, ev_nz)
+                                    else:
+                                        tl_s4_dequant_fp4_to_fp8_ub(
+                                            ub_fp4_i8, ev_fp4, ub_nz, 0, 1, FP4_STAGE_BYTES,
+                                        )
                                     T.ascend_set_flag("V_MTE2", ev_fp4)
                                     T.ascend_set_flag("V_MTE3", ev_nz)
 
                                     T.ascend_wait_flag("V_MTE3", ev_nz)
                                     T.ascend_cross_core_wait_flag(4, "PIPE_MTE3", ev_l1b)
-                                    if s_l1b == 0:
-                                        T.call_extern("handle", "tl_mega_s4::aiv0_copy_nz_to_l1b", T.address_of(l1b_0[0, 0]), T.address_of(ub_nz[ev_nz, 0, 0]))
-                                    elif s_l1b == 1:
-                                        T.call_extern("handle", "tl_mega_s4::aiv0_copy_nz_to_l1b", T.address_of(l1b_1[0, 0]), T.address_of(ub_nz[ev_nz, 0, 0]))
+                                    if low_latency:
+                                        T.call_extern("handle", "tl_mega_s4::aiv0_copy_nz_to_l1b_stage", T.address_of(l1b_0[0, 0]), s_l1b, ev_nz)
                                     else:
-                                        T.call_extern("handle", "tl_mega_s4::aiv0_copy_nz_to_l1b", T.address_of(l1b_2[0, 0]), T.address_of(ub_nz[ev_nz, 0, 0]))
+                                        if s_l1b == 0:
+                                            T.call_extern("handle", "tl_mega_s4::aiv0_copy_nz_to_l1b", T.address_of(l1b_0[0, 0]), T.address_of(ub_nz[0, 0, 0]))
+                                        elif s_l1b == 1:
+                                            T.call_extern("handle", "tl_mega_s4::aiv0_copy_nz_to_l1b", T.address_of(l1b_1[0, 0]), T.address_of(ub_nz[0, 0, 0]))
+                                        else:
+                                            T.call_extern("handle", "tl_mega_s4::aiv0_copy_nz_to_l1b", T.address_of(l1b_2[0, 0]), T.address_of(ub_nz[0, 0, 0]))
                                     T.ascend_cross_core_set_flag(4, "PIPE_MTE3", ev_l1b)
                                     T.ascend_set_flag("MTE3_V", ev_nz)
 
-                                    s_fp4 = (s_fp4 + 1) % NUM_FP4_STAGES
+                                    s_fp4 = (s_fp4 + 1) & 3
                                     if low_latency:
                                         s_nz = 1 - s_nz
-                                    s_l1b = (s_l1b + 1) % 3
+                                    s_l1b = T.Select(s_l1b == 2, 0, s_l1b + 1)
 
                                     # Interleave 1 early streaming Combine Reduce + RMSNorm step per K-block (Prefill only)
                                     if not low_latency:

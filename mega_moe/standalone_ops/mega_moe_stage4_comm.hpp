@@ -1451,14 +1451,16 @@ __aicore__ inline int32_t aic_next_task(
     }
 }
 
-__aicore__ inline void aic_copy_shared_b(
-    __cbuf__ fp8_e4_t* l1b,
+__aicore__ inline void aic_copy_shared_b_stage(
+    __cbuf__ fp8_e4_t* l1b_base,
+    uint32_t s_l1,
     __gm__ const fp8_e4_t* sh_w,
     uint32_t weight_block_idx,
     uint32_t k_idx,
     uint32_t valid_k,
     uint32_t num_k,
     int32_t reuse_shared) {
+    __cbuf__ fp8_e4_t* l1b = l1b_base + static_cast<uint64_t>(s_l1) * (BLOCK_N * BLOCK_K);
     const uint64_t weight_offset = static_cast<uint64_t>(weight_block_idx) * BLOCK_N * num_k;
     asc_set_gm2l1_loop_size(1, 1);
     asc_copy_gm2l1_align(
@@ -1474,15 +1476,39 @@ __aicore__ inline void aic_copy_shared_b(
         BLOCK_N * BLOCK_K);
 }
 
-__aicore__ inline void aic_copy_a_to_l1(
-    __cbuf__ fp8_e4_t* l1a,
+__aicore__ inline void aic_copy_sfb_stage(
+    __cbuf__ uint16_t* l1_sfb_base,
+    uint32_t s_sf,
+    __gm__ const uint16_t* w_sf_base,
+    uint32_t weight_block_idx,
+    uint32_t sf_pair,
+    uint32_t num_cp,
+    uint32_t num_sf_pairs,
+    int32_t sf_reuse) {
+    __cbuf__ uint16_t* dst = l1_sfb_base + static_cast<uint64_t>(s_sf) * (BLOCK_N * 32);
+    const uint64_t off = (static_cast<uint64_t>(weight_block_idx) * num_sf_pairs + sf_pair) * BLOCK_N;
+    asc_set_gm2l1_nz_para(1, 1, 32, 0);
+    asc_copy_gm2l1_nd2nz(
+        dst,
+        const_cast<__gm__ uint16_t*>(w_sf_base + off),
+        BLOCK_N * sizeof(uint16_t),
+        sf_reuse ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP,
+        num_cp,
+        BLOCK_N,
+        0,
+        false);
+}
+
+__aicore__ inline void aic_copy_a_stage(
+    __cbuf__ fp8_e4_t* l1a_base,
+    uint32_t s_l1,
     __gm__ const fp8_e4_t* src_base,
     uint32_t m_offset,
     uint32_t k_offset,
     uint32_t valid_m,
     uint32_t valid_k,
     uint32_t num_k) {
-    // 1:1 with AscendC copy_gm_to_l1 (dst M-stride = BLOCK_M=256 matching L1A NZ layout; zero dead asc_fill_l1!)
+    __cbuf__ fp8_e4_t* l1a = l1a_base + static_cast<uint64_t>(s_l1) * (BLOCK_M * BLOCK_K);
     asc_set_gm2l1_nz_para(1, 1, static_cast<uint16_t>(BLOCK_M), 0);
     asc_copy_gm2l1_nd2nz(
         l1a,
@@ -1492,18 +1518,69 @@ __aicore__ inline void aic_copy_a_to_l1(
         valid_m,
         valid_k,
         0,
-        0);
+        false);
 }
 
-__aicore__ inline void aic_load_l0a_m128_k256(
-    __ca__ fp8_e4_t* l0a,
-    __cbuf__ fp8_e4_t* l1a,
-    __cbuf__ uint16_t* l1_sfa,
+__aicore__ inline void aic_copy_sfa_row_stage(
+    __cbuf__ uint16_t* l1_sfa_base,
+    uint32_t s_sf,
+    __gm__ const uint16_t* sf_base,
+    uint32_t m_offset,
+    uint32_t sf_pair,
+    uint32_t valid_m,
+    uint32_t num_cp,
+    uint32_t num_sf_pairs) {
+    __cbuf__ uint16_t* dst = l1_sfa_base + static_cast<uint64_t>(s_sf) * (BLOCK_M * 32);
+    const uint64_t off = static_cast<uint64_t>(m_offset) * num_sf_pairs + sf_pair;
+    asc_set_gm2l1_nz_para(1, 1, 32, 0);
+    asc_copy_gm2l1_dn2nz(
+        dst,
+        const_cast<__gm__ uint16_t*>(sf_base + off),
+        num_sf_pairs * sizeof(uint16_t),
+        asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+        num_cp,
+        valid_m,
+        0,
+        false);
+}
+
+__aicore__ inline void aic_copy_sfa_col_stage(
+    __cbuf__ uint16_t* l1_sfa_base,
+    uint32_t s_sf,
+    __gm__ const uint16_t* sf_base,
+    uint32_t blk_idx,
+    uint32_t sf_pair,
+    uint32_t valid_m,
+    uint32_t num_cp,
+    uint32_t num_sf_pairs) {
+    __cbuf__ uint16_t* dst = l1_sfa_base + static_cast<uint64_t>(s_sf) * (BLOCK_M * 32);
+    const uint64_t off = (static_cast<uint64_t>(blk_idx) * num_sf_pairs + sf_pair) * BLOCK_M;
+    asc_set_gm2l1_nz_para(1, 1, 32, 0);
+    asc_copy_gm2l1_nd2nz(
+        dst,
+        const_cast<__gm__ uint16_t*>(sf_base + off),
+        BLOCK_M * sizeof(uint16_t),
+        asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+        num_cp,
+        valid_m,
+        0,
+        false);
+}
+
+__aicore__ inline void aic_load_l0a_m128_stage(
+    __ca__ fp8_e4_t* l0a_base,
+    uint32_t s_l0a,
+    __cbuf__ fp8_e4_t* l1a_base,
+    uint32_t s_l1,
+    __cbuf__ uint16_t* l1_sfa_base,
+    uint32_t s_sf,
     uint32_t m_fracs,
     uint32_t sf_in,
     int32_t wait_sf,
     uint32_t ev_sf) {
-    // Reuse physical 32 KiB L0A slot as (128, 256) with 4 SF pairs (matching AscendC MMAConfig<128>)
+    __ca__ fp8_e4_t* l0a = l0a_base + static_cast<uint64_t>(s_l0a) * 32768;
+    __cbuf__ fp8_e4_t* l1a = l1a_base + static_cast<uint64_t>(s_l1) * (BLOCK_M * BLOCK_K);
+    __cbuf__ uint16_t* l1_sfa = l1_sfa_base + static_cast<uint64_t>(s_sf) * (BLOCK_M * 32);
     asc_copy_l12l0a(l0a, l1a, 0, 0, m_fracs, 8, 16, m_fracs);
     if (wait_sf) {
         asc_sync_wait(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(ev_sf));
@@ -1517,6 +1594,51 @@ __aicore__ inline void aic_load_l0a_m128_k256(
         4,
         32,
         4);
+}
+
+__aicore__ inline void aic_load_l0b_and_mad_m128_stage(
+    __cc__ float* l0c,
+    __ca__ fp8_e4_t* l0a_base,
+    uint32_t s_l0a,
+    __cb__ fp8_e4_t* l0b_base,
+    uint32_t s_l0b,
+    __cbuf__ fp8_e4_t* l1b_base,
+    uint32_t s_l1,
+    __cbuf__ uint16_t* l1_sfb_base,
+    uint32_t s_sf,
+    uint32_t n0,
+    uint32_t sf_in,
+    uint32_t am,
+    uint32_t unit_flag,
+    int32_t clear_accum) {
+    __ca__ fp8_e4_t* l0a = l0a_base + static_cast<uint64_t>(s_l0a) * 32768;
+    __cb__ fp8_e4_t* l0b = l0b_base + static_cast<uint64_t>(s_l0b) * 32768;
+    __cbuf__ fp8_e4_t* l1b = l1b_base + static_cast<uint64_t>(s_l1) * (BLOCK_N * BLOCK_K);
+    __cbuf__ uint16_t* l1_sfb = l1_sfb_base + static_cast<uint64_t>(s_sf) * (BLOCK_N * 32);
+    asc_copy_l12l0b(l0b, l1b, n0 / 16, 0, 8, 8, 16, 8);
+    asc_copy_l12l0b_mx(
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(l0b)) / 16,
+        reinterpret_cast<__cbuf__ fp8_e8m0_t*>(l1_sfb),
+        n0 / 16,
+        sf_in,
+        8,
+        4,
+        32,
+        4);
+    asc_sync_notify(PIPE_MTE1, PIPE_M, static_cast<event_t>(s_l0b));
+    asc_sync_wait(PIPE_MTE1, PIPE_M, static_cast<event_t>(s_l0b));
+    asc_mmad_mx(
+        l0c,
+        l0a,
+        l0b,
+        am,
+        256,
+        128,
+        static_cast<asc_unit_flag_mode>(unit_flag),
+        true,
+        false,
+        clear_accum != 0);
+    asc_sync_notify(PIPE_M, PIPE_MTE1, static_cast<event_t>(s_l0b));
 }
 
 __aicore__ inline void aic_mmad_m128_k256(
@@ -1725,6 +1847,55 @@ __aicore__ inline void aiv0_load_fp4(
         valid_k * BLOCK_N / 2,
         valid_k * BLOCK_N / 2,
         static_cast<asc_load_l2_cache_mode>(l2_hint));
+}
+
+__aicore__ inline void aiv0_load_fp4_stage(
+    uint32_t fp4_stage_idx,
+    __gm__ const int8_t* w_base,
+    uint32_t weight_block_idx,
+    uint32_t k_idx,
+    uint32_t valid_k,
+    uint32_t num_k,
+    int32_t l2_hint) {
+    auto* ub_fp4_slot = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(fp4_stage_idx) * 32768u);
+    aiv0_load_fp4(ub_fp4_slot, w_base, weight_block_idx, k_idx, valid_k, num_k, l2_hint);
+}
+
+__simd_vf__ inline void vf_cast_fp4_to_fp8_scaled_64k(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
+    constexpr uint32_t kNumPackedBytesPerVector = sizeof(vector_int8_t) / 2;  // 128 B
+    constexpr uint32_t kNumVectors = 8;
+    const auto mask = asc_create_mask_b8(PAT_ALL);
+    vector_int8_t shift_right, shift_left, fp8_mask;
+    asc_duplicate_scalar(shift_right, static_cast<int8_t>(2));
+    asc_duplicate_scalar(reinterpret_cast<vector_uint16_t&>(shift_left), uint16_t{4});
+    asc_duplicate_scalar(fp8_mask, static_cast<int8_t>(0x9c));
+
+    auto src_ptr = reinterpret_cast<__ubuf__ int8_t*>(src);
+    auto dst_ptr = dst;
+    for (uint32_t packed_byte_idx = 0; packed_byte_idx < 32768; packed_byte_idx += kNumVectors * kNumPackedBytesPerVector) {
+        #pragma unroll
+        for (uint32_t vector_idx = 0; vector_idx < kNumVectors; ++vector_idx) {
+            vector_int8_t value;
+            asc_loadalign_upsample_postupdate(value, src_ptr, kNumPackedBytesPerVector);
+            asc_shiftleft(value, value, shift_left, mask);
+            asc_shiftright(value, value, shift_right, mask);
+            asc_and(value, value, fp8_mask, mask);
+            asc_storealign_postupdate(dst_ptr, reinterpret_cast<vector_uint8_t&>(value), sizeof(vector_uint8_t), mask);
+        }
+    }
+}
+
+__aicore__ inline void aiv0_dequant_fp4_to_nz(uint32_t fp4_stage_idx, uint32_t nz_stage_idx) {
+    // Full 256 KiB UB map in Decode (1:1 AscendC): [0..128K) = 4x32K ub_fp4, [128K..256K) = 2x64K ub_nz
+    auto* src = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(fp4_stage_idx) * 32768u);
+    auto* dst = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(131072u) + static_cast<uintptr_t>(nz_stage_idx) * 65536u);
+    vf_cast_fp4_to_fp8_scaled_64k(src, dst);
+}
+
+__aicore__ inline void aiv0_copy_nz_to_l1b_stage(__cbuf__ fp8_e4_t* l1b_base, uint32_t s_l1b, uint32_t nz_stage_idx) {
+    __cbuf__ uint8_t* l1b = reinterpret_cast<__cbuf__ uint8_t*>(l1b_base) + static_cast<uint64_t>(s_l1b) * (BLOCK_N * BLOCK_K);
+    auto* ub_nz = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(131072u) + static_cast<uintptr_t>(nz_stage_idx) * 65536u);
+    asc_copy_ub2l1(l1b, ub_nz, BLOCK_K / 32, BLOCK_N, 0, 0);
 }
 
 __aicore__ inline void aiv0_copy_nz_to_l1b(__cbuf__ fp8_e4_t* l1b_slot, __ubuf__ uint8_t* ub_nz) {
