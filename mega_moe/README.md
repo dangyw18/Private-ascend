@@ -23,7 +23,8 @@ mega_moe/
 │   ├── mega_moe_stage3b_perf_report.md
 │   ├── mega_moe_stage3c_perf_report.md
 │   ├── mega_moe_stage3d_perf_report.md
-│   └── mega_moe_stage4_perf_report.md
+│   ├── mega_moe_stage4_perf_report.md
+│   └── mega_moe_stage4_decode_perf_report.md
 └── standalone_ops/                  # 中间独立算子、核内通算重叠 Hook 与编译器补丁
     ├── mega_moe_stage4_comm.hpp     # Stage 4 512-SIMT 元数据 / 双核进度 / 流式 Combine+RMSNorm 内联库
     ├── fp8_fp4_grouped_gemm.py      # 独立 FP8×FP4 M-Grouped GEMM
@@ -252,9 +253,17 @@ flowchart LR
 | **`T=8192/rank`** (`Global 65,536`) | **TileLang Stage 4 (`S4_OPT2` Final)** | **1** | **`0` / `0.999995` / `3.10e-3`** | **`8,997.99`** (`8,978.73 / 8,967.01`) | **`842.0` \| `6,736.0`** | **`97.34%`** | **`48.67%`** | **`1.0021×`** |
 | **`T=8192/rank`** (`Global 65,536`) | **AscendC `DeepGEMM-Ascend` (RMS=ON)** | **1** | — | **`8,979.43`** | **`843.8` \| `6,750.0`** | **`97.55%`** | `48.77%` | `1.0000×` |
 
-> **关键优化结论**（详见 [`report/mega_moe_stage4_perf_report.md`](report/mega_moe_stage4_perf_report.md)；历史报告保留在 `report/mega_moe_stage3{b,c,d}_perf_report.md`）：
-> - **端到端性能与 AscendC 拉齐**：Stage 4 采用手排流水 + 无波次屏障 `take_linear_task` + 48-Block Ring + 核内流式 Combine Reduce/RMSNorm + `MAD_M=128, MAD_K=256` 双形状快路径，在 `T=4096` 与 `T=8192` 上分别达到 **`1.0017×`（`95.58%` MFU）** 与 **`1.0021×`（`97.34%` MFU，8 卡 `6,736.0 TFLOPS`）**，`T=2048` 较 Stage 3d 提速 `-741 us` 至 **`1.0799×`（`85.22%` MFU）**。
-> - **8 卡确定性与精度**：全部 3 组 shape 均达成双次运行 `det_neq=0`、`nan=0`、`inf=0`、`cum_stats` 精确匹配，且跨卡 FP32 参考 `cos = 0.999995`。
+> **关键优化结论**（详见 Prefill 报告 [`report/mega_moe_stage4_perf_report.md`](report/mega_moe_stage4_perf_report.md) 与 Decode 报告 [`report/mega_moe_stage4_decode_perf_report.md`](report/mega_moe_stage4_decode_perf_report.md)）：
+> - **Prefill 端到端与 AscendC 拉齐**：Stage 4 在 `T=4096` 与 `T=8192` 上分别达到 **`1.0016×`（`95.59%` MFU）** 与 **`1.0021×`（`97.34%` MFU，8 卡 `6,736.0 TFLOPS`）**，`T=2048` 达 **`1.0799×`（`85.22%` MFU）**。
+> - **Decode（`low_latency=True`, `E=576, K=8`）与 AscendC 逐 Bit 零误差**：全部 3 组 Decode 用例（`T=24 / 192 / 3072`）与同配置 AscendC `low_latency=True` 逐 bit 完全一致（`neq=0, cos=1.000000`），`T=3072 (bs=512)` 达 **`4,556.78 us`（`1.0029×` AscendC、`92.67%` MFU）**，`T=24 / 192` 达 **`1,061.99 / 1,154.24 us`（`1.186× / 1.225×` AscendC）**。
+
+### 2. Stage 4 Decode（`low_latency=True`）8 卡端到端对比（`E=576, K=8, H=7168, I=3072, Shared=1, RMSNorm=1`, `verify_tokens=6, accept_tokens=3.5`）
+
+| Decode Shape (`bs = T/6`) | TileLang Stage 4 (`max / mean / min us`) | AscendC `low_latency=True` (`max us`) | **TL / AC** | 8 卡吞吐 (`TFLOPS`) | **Cube MFU (`@FP8`)** | Decode 有效吞吐 (`tok/s/card`) | **对拍 AscendC (`neq` / `cos`)** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`T=24`** (`bs=4`) | **`1,061.99` / `1,058.64` / `1,057.53`** | `895.39` | **`1.1861×`** | `215.0` | `3.11%` | `13,183` | **`0` / `1.000000`** |
+| **`T=192`** (`bs=32`) | **`1,154.24` / `1,150.02` / `1,146.26`** | `942.42` | **`1.2248×`** | `1,582.4` | `22.87%` | `97,033` | **`0` / `1.000000`** |
+| **`T=3072`** (`bs=512`) | **`4,556.78` / `4,534.31` / `4,513.01`** | `4,543.41` | **`1.0029×`** | **`6,413.1`** | **`92.67%`** | **`393,261`** | **`0` / `1.000000`** |
 
 ---
 
@@ -266,12 +275,12 @@ export LD_LIBRARY_PATH=/opt/openEuler/gcc-toolset-14/root/usr/lib64:$LD_LIBRARY_
 export PYTHONPATH=/home/dyw/DeepGEMM-Ascend:/home/dyw/tilelang:/home/dyw/Private-ascend/mega_moe:/home/dyw/Private-ascend/mega_moe/standalone_ops:$PYTHONPATH
 export HCCL_NPU_SOCKET_PORT_RANGE=20000-20063
 
-# 1) Stage 4 8 卡端到端确定性、FP32 精度校验与 3 组 Prefill 性能测试（H=7168, I=3072, T=2048/4096/8192）
+# 1) Stage 4 Decode (low_latency=True, E=576, K=8, T=24/192/3072) 精度校验与 AscendC 对比
+python3 /home/dyw/Private-ascend/mega_moe/stage4_8card_smoke_and_bench.py \
+  --experts 576 --topk 8 --shapes 24 192 3072 --routing uniform \
+  --low-latency --check-ll-parity --verify-fp32 --compare-ascendc --warmups 5 --iters 20
+
+# 2) Stage 4 Prefill (low_latency=False, E=384, K=6, T=2048/4096/8192) 端到端测试
 python3 /home/dyw/Private-ascend/mega_moe/stage4_8card_smoke_and_bench.py \
   --shapes 2048 4096 8192 --routing uniform --verify-fp32 --warmups 5 --iters 20
-
-# 2) Stage 3d 历史对照模式
-python3 /home/dyw/Private-ascend/mega_moe/stage3_8card_smoke_and_bench.py \
-  --mode megakernel --hidden 7168 --intermediate 3072 --shared-intermediate 3072 \
-  --ring-blks 16 --shapes 2048 4096 8192 --aiv0-comb-rows 16 --l1-push-step 16
 ```
