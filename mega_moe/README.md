@@ -265,16 +265,55 @@ flowchart LR
 | **`T=192`** (`bs=32`) | **`1,154.24` / `1,150.02` / `1,146.26`** | `942.42` | **`1.2248×`** | `1,582.4` | `22.87%` | `97,033` | **`0` / `1.000000`** |
 | **`T=3072`** (`bs=512`) | **`4,556.78` / `4,534.31` / `4,513.01`** | `4,543.41` | **`1.0029×`** | **`6,413.1`** | **`92.67%`** | **`393,261`** | **`0` / `1.000000`** |
 
+### 3. 小 Batch Decode（`bs=4`）真实硬件 HBM 带宽与 BWU（`msprof --aic-metrics=Memory`）
+
+> **BWU 核算口径**：通过 `msprof --task-time=on --ai-core=on --aic-mode=task-based --aic-metrics=Memory` 采集硬件 `0x422 (Main Read) + 0x423 (Main Write)` 事件（每事件 `128 B`），按 $\text{Real BW} = (\text{Read\_B} + \text{Write\_B}) / (1000 \times \text{Duration\_us})$ 计算真实 HBM 带宽，并分别按 `4,000 GB/s`（十进制 `4 TB/s`）与 `4,096 GB/s`（二进制 `4 TiB/s`）计算 BWU。相比逻辑公式（漏算权重 SF、Ring/Combine 中间暂存与元数据，低估约 `11.8%`），硬件口径准确反映真实 HBM 利用率。
+
+| 小 Batch Decode 配置 (`bs=4`, `low_latency=True`, `H=7168, I=3072, S=1`) | 8 卡均值硬件流量 (`Main Read+Write`) | **无偏移最紧 Rank 实测** (`dur` → 真实 BW \| **BWU @4000 / @4096**) | **稳态 20-iter 口径** (`mean HW bytes / 稳态 max dur` → 真实 BW \| **BWU @4000 / @4096**) |
+| :--- | :---: | :---: | :---: |
+| **`E=576, K=8, T=24`** (`bs=4×6`) · **TileLang Stage 4** | `2.554 GB` | `1,060.53 us` → `2,440.4 GB/s` \| **`61.01%` / `59.58%`** | `1,061.99 us` → **`2,404.8 GB/s`** \| **`60.12%` / `58.71%`** |
+| **`E=576, K=8, T=24`** (`bs=4×6`) · **AscendC `DeepGEMM`** | `2.563 GB` | `886.47 us` → `2,916.7 GB/s` \| **`72.92%` / `71.21%`** | `895.39 us` → **`2,862.6 GB/s`** \| **`71.56%` / `69.89%`** |
+| **`E=384, K=6, T=24`** (`bs=4×6`, DeepSeek 原生) · **AscendC** | `1.755 GB` | `612.10 us` → **`2,961.6 GB/s`** \| **`74.04%` / `72.30%`** | — |
+| **`E=384, K=6, T=4`** (`bs=4×1`, 无 MTP) · **AscendC** | `0.780 GB` | `352.16 us` → `2,871.8 GB/s` \| **`71.80%` / `70.11%`** | — |
+
 ---
 
-## 快速运行
+## 运行环境配置与快速运行
+
+> **重要说明（是否需要进入 Docker）**：不同测试服务器的部署方式不同，其他同学连接服务器后请按对应机器执行：
+> - **`195.121.22.6`**：**宿主机裸机直接运行，无需进入 Docker**，SSH 登录后直接 `source` 环境变量并运行即可。
+> - **`195.161.17.33`**：**需要先进入已部署好的 Docker 容器 `dyw_megamoe`**（镜像 `sglang:cann9.3.0-950-test-arm64`，宿主机 `/home/dyw` 已挂载至容器 `/home/dyw`），再在容器内 `source` 环境变量。
+
+### 方式 A：在 `195.121.22.6`（宿主机直接运行，无需 Docker）
 
 ```bash
+# 1) 加载 CANN 9.3.0、GCC 14 运行时与 Python 路径
 source /mnt/share/l30058153/cann/cann-9.3.0/set_env.sh
 export LD_LIBRARY_PATH=/opt/openEuler/gcc-toolset-14/root/usr/lib64:$LD_LIBRARY_PATH
-export PYTHONPATH=/home/dyw/DeepGEMM-Ascend:/home/dyw/tilelang:/home/dyw/Private-ascend/mega_moe:/home/dyw/Private-ascend/mega_moe/standalone_ops:$PYTHONPATH
 export HCCL_NPU_SOCKET_PORT_RANGE=20000-20063
+export PYTHONPATH=/home/dyw/DeepGEMM-Ascend:/home/dyw/tilelang:/home/dyw/Private-ascend/mega_moe:/home/dyw/Private-ascend/mega_moe/standalone_ops:$PYTHONPATH
 
+# 2) 运行前检查 8 卡是否空闲
+npu-smi info
+```
+
+### 方式 B：在 `195.161.17.33`（需先进入 Docker 容器 `dyw_megamoe`）
+
+```bash
+# 1) 进入已配置好 CANN 9.3.0 / TileLang / DeepGEMM 的容器
+docker exec -it dyw_megamoe bash
+
+# 2) 容器内加载环境变量
+source /mnt/share/l30058153/cann/cann-9.3.0/set_env.sh
+export HCCL_NPU_SOCKET_PORT_RANGE=20000-20063
+export PYTHONPATH=/home/dyw/DeepGEMM-Ascend:/home/dyw/tilelang:/home/dyw/Private-ascend/mega_moe:/home/dyw/Private-ascend/mega_moe/standalone_ops:$PYTHONPATH
+```
+
+> **提示**：在 `195.161.17.33` 上若默认 Clos 拓扑下 `SymmBuffer` 出现 `HcclChannelAcquire timeout`，需使用 Direct-Mesh 拓扑配置；`195.121.22.6` 可直接使用默认配置。
+
+### 核心验证与测试命令
+
+```bash
 # 1) Stage 4 Decode (low_latency=True, E=576, K=8, T=24/192/3072) 精度校验与 AscendC 对比
 python3 /home/dyw/Private-ascend/mega_moe/stage4_8card_smoke_and_bench.py \
   --experts 576 --topk 8 --shapes 24 192 3072 --routing uniform \
