@@ -255,26 +255,30 @@ flowchart LR
 
 > **关键优化结论**（详见 Prefill 报告 [`report/mega_moe_stage4_perf_report.md`](report/mega_moe_stage4_perf_report.md) 与 Decode 报告 [`report/mega_moe_stage4_decode_perf_report.md`](report/mega_moe_stage4_decode_perf_report.md)）：
 > - **Prefill 端到端与 AscendC 拉齐**：Stage 4 在 `T=4096` 与 `T=8192` 上分别达到 **`1.0016×`（`95.59%` MFU）** 与 **`1.0021×`（`97.34%` MFU，8 卡 `6,736.0 TFLOPS`）**，`T=2048` 达 **`1.0799×`（`85.22%` MFU）**。
-> - **Decode（`low_latency=True`, `E=576, K=8`）与 AscendC 逐 Bit 零误差**：全部 3 组 Decode 用例（`T=24 / 192 / 3072`）与同配置 AscendC `low_latency=True` 逐 bit 完全一致（`neq=0, cos=1.000000`），`T=3072 (bs=512)` 达 **`4,556.78 us`（`1.0029×` AscendC、`92.67%` MFU）**，`T=24 / 192` 达 **`1,061.99 / 1,154.24 us`（`1.186× / 1.225×` AscendC）**。
+> - **Decode（`low_latency=True`, `E=576, K=8`）全面追平 AscendC 并保持逐 Bit 零误差**：通过恢复 Decode AIV0 满血 4-stage FP4 + 2-stage NZ 流水线、消除 AIC `M128` 24 路分支膨胀与标量寄存器化，**`bs = 4 / 16 / 128`（`T = 24 / 96 / 768`）分别达到 AscendC 的 `99.78%`（`897.32 us`）、`99.89%`（`926.44 us`）与 `100.24%`（`1,284.22 us`，反超 AscendC）**，且全部用例与 AscendC 逐 bit 完全一致（`neq=0, cos=1.000000`）。
 
-### 2. Stage 4 Decode（`low_latency=True`）8 卡端到端对比（`E=576, K=8, H=7168, I=3072, Shared=1, RMSNorm=1`, `verify_tokens=6, accept_tokens=3.5`）
+### 2. Stage 4 Decode（`low_latency=True`）8 卡端到端与硬件 BWU 对比（`E=576, K=8, H=7168, I=3072, Shared=1, RMSNorm=1`, `verify_tokens=6, accept_tokens=3.5`）
 
-| Decode Shape (`bs = T/6`) | TileLang Stage 4 (`max / mean / min us`) | AscendC `low_latency=True` (`max us`) | **TL / AC** | 8 卡吞吐 (`TFLOPS`) | **Cube MFU (`@FP8`)** | Decode 有效吞吐 (`tok/s/card`) | **对拍 AscendC (`neq` / `cos`)** |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`T=24`** (`bs=4`) | **`1,061.99` / `1,058.64` / `1,057.53`** | `895.39` | **`1.1861×`** | `215.0` | `3.11%` | `13,183` | **`0` / `1.000000`** |
-| **`T=192`** (`bs=32`) | **`1,154.24` / `1,150.02` / `1,146.26`** | `942.42` | **`1.2248×`** | `1,582.4` | `22.87%` | `97,033` | **`0` / `1.000000`** |
-| **`T=3072`** (`bs=512`) | **`4,556.78` / `4,534.31` / `4,513.01`** | `4,543.41` | **`1.0029×`** | **`6,413.1`** | **`92.67%`** | **`393,261`** | **`0` / `1.000000`** |
+| Decode Shape (`bs = T/6`) | TileLang Stage 4 (`max / mean / min us`) | AscendC `low_latency=True` (`max us`) | **TL / AC (`% of AC`)** | 8 卡吞吐 (`TFLOPS`) | **Cube MFU (`@FP8`)** | **真实 HBM BW (`msprof`)** | **BWU (`@4000 / @4096`)** | Decode 有效吞吐 (`tok/s/card`) | **对拍 AscendC (`neq` / `cos`)** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`T=24`** (`bs=4`) | **`897.32` / `894.26` / `893.60`** | `895.30` | **`1.0022×` (`99.78%`)** | `254.4` | `3.68%` | **`2,838.8 GB/s`** | **`70.97%` / `69.31%`** | `15,602` | **`0` / `1.000000`** |
+| **`T=96`** (`bs=16`) | **`926.44` / `925.97` / `925.69`** | `925.40` | **`1.0011×` (`99.89%`)** | `985.7` | `14.25%` | **`3,174.9 GB/s`** | **`79.37%` / `77.51%`** | `60,447` | **`0` / `1.000000`** |
+| **`T=768`** (`bs=128`) | **`1,284.22` / `1,273.57` / `1,264.99`** | `1,287.36` | **`0.9976×` (`100.24%`)** | **`5,688.9`** | **`82.21%`** | **`4,079.4 GB/s`** | **`101.98%` / `99.59%`** | **`348,850`** | **`0` / `1.000000`** |
+| *`T=3072`* (*`bs=512`, 历史基线*) | *`4,556.78` / `4,534.31` / `4,513.01`* | *`4,543.41`* | *`1.0029×` (`99.71%`)* | *`6,413.1`* | *`92.67%`* | — | — | *`393,261`* | *`0` / `1.000000`* |
 
-### 3. 小 Batch Decode（`bs=4`）真实硬件 HBM 带宽与 BWU（`msprof --aic-metrics=Memory`）
+### 3. 硬件 `msprof --aic-metrics=Memory` HBM 流量与 BWU 明细（`T = 24 / 96 / 768`）
 
-> **BWU 核算口径**：通过 `msprof --task-time=on --ai-core=on --aic-mode=task-based --aic-metrics=Memory` 采集硬件 `0x422 (Main Read) + 0x423 (Main Write)` 事件（每事件 `128 B`），按 $\text{Real BW} = (\text{Read\_B} + \text{Write\_B}) / (1000 \times \text{Duration\_us})$ 计算真实 HBM 带宽，并分别按 `4,000 GB/s`（十进制 `4 TB/s`）与 `4,096 GB/s`（二进制 `4 TiB/s`）计算 BWU。相比逻辑公式（漏算权重 SF、Ring/Combine 中间暂存与元数据，低估约 `11.8%`），硬件口径准确反映真实 HBM 利用率。
+> **BWU 核算口径**：通过 `msprof --task-time=on --ai-core=on --aic-mode=task-based --aic-metrics=Memory` 采集硬件 `0x422 (Main Read) + 0x423 (Main Write)` 事件（每事件 `128 B`），汇总 8 卡 × 20 稳态轮次每卡均值流量（十进制 `GB`），除以 8 卡最慢 `msprof` 稳态耗时计算真实 HBM 带宽，并分别按 `4,000 GB/s`（十进制 `4 TB/s`）与 `4,096 GB/s`（二进制 `4 TiB/s`）计算 BWU。
 
-| 小 Batch Decode 配置 (`bs=4`, `low_latency=True`, `H=7168, I=3072, S=1`) | 8 卡均值硬件流量 (`Main Read+Write`) | **无偏移最紧 Rank 实测** (`dur` → 真实 BW \| **BWU @4000 / @4096**) | **稳态 20-iter 口径** (`mean HW bytes / 稳态 max dur` → 真实 BW \| **BWU @4000 / @4096**) |
-| :--- | :---: | :---: | :---: |
-| **`E=576, K=8, T=24`** (`bs=4×6`) · **TileLang Stage 4** | `2.554 GB` | `1,060.53 us` → `2,440.4 GB/s` \| **`61.01%` / `59.58%`** | `1,061.99 us` → **`2,404.8 GB/s`** \| **`60.12%` / `58.71%`** |
-| **`E=576, K=8, T=24`** (`bs=4×6`) · **AscendC `DeepGEMM`** | `2.563 GB` | `886.47 us` → `2,916.7 GB/s` \| **`72.92%` / `71.21%`** | `895.39 us` → **`2,862.6 GB/s`** \| **`71.56%` / `69.89%`** |
-| **`E=384, K=6, T=24`** (`bs=4×6`, DeepSeek 原生) · **AscendC** | `1.755 GB` | `612.10 us` → **`2,961.6 GB/s`** \| **`74.04%` / `72.30%`** | — |
-| **`E=384, K=6, T=4`** (`bs=4×1`, 无 MTP) · **AscendC** | `0.780 GB` | `352.16 us` → `2,871.8 GB/s` \| **`71.80%` / `70.11%`** | — |
+| Decode 配置 (`low_latency=True, H=7168, I=3072, S=1`) | 后端 | 硬件流量 (`Read + Write = Total GB`) | `msprof` 稳态 Max (`us`) | **真实 HBM 带宽 (`GB/s`)** | **BWU (`@4,000 / @4,096 GB/s`)** |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **`E=576, K=8, T=24`** (`bs=4×6`) | **TileLang Stage 4** | `2.5355 + 0.0104 = 2.5459 GB` | `896.82` | **`2,838.76`** | **`70.97%` / `69.31%`** |
+| **`E=576, K=8, T=24`** (`bs=4×6`) | AscendC `DeepGEMM` | `2.5387 + 0.0104 = 2.5491 GB` | `896.29` | `2,844.04` | `71.10%` / `69.43%` |
+| **`E=576, K=8, T=96`** (`bs=16×6`) | **TileLang Stage 4** | `2.9076 + 0.0357 = 2.9433 GB` | `927.03` | **`3,174.92`** | **`79.37%` / `77.51%`** |
+| **`E=576, K=8, T=96`** (`bs=16×6`) | AscendC `DeepGEMM` | `2.9109 + 0.0357 = 2.9466 GB` | `925.98` | `3,182.11` | `79.55%` / `77.69%` |
+| **`E=576, K=8, T=768`** (`bs=128×6`) | **TileLang Stage 4** | `4.9591 + 0.2713 = 5.2303 GB` | `1,282.13` | **`4,079.40`** | **`101.98%` / `99.59%`** |
+| **`E=576, K=8, T=768`** (`bs=128×6`) | AscendC `DeepGEMM` | `4.9633 + 0.2712 = 5.2345 GB` | `1,279.74` | `4,090.29` | `102.26%` / `99.86%` |
+| *`E=384, K=6, T=24`* (*`bs=4×6`, DeepSeek 原生*) | *AscendC `DeepGEMM`* | *`1.755 GB` (最紧 Rank)* | *`612.10`* | *`2,961.6`* | *`74.04%` / `72.30%`* |
 
 ---
 
@@ -314,9 +318,9 @@ export PYTHONPATH=/home/dyw/DeepGEMM-Ascend:/home/dyw/tilelang:/home/dyw/Private
 ### 核心验证与测试命令
 
 ```bash
-# 1) Stage 4 Decode (low_latency=True, E=576, K=8, T=24/192/3072) 精度校验与 AscendC 对比
+# 1) Stage 4 Decode (low_latency=True, E=576, K=8, bs=4/16/128 -> T=24/96/768) 精度校验与 AscendC 对比
 python3 /home/dyw/Private-ascend/mega_moe/stage4_8card_smoke_and_bench.py \
-  --experts 576 --topk 8 --shapes 24 192 3072 --routing uniform \
+  --experts 576 --topk 8 --shapes 24 96 768 --routing uniform \
   --low-latency --check-ll-parity --verify-fp32 --compare-ascendc --warmups 5 --iters 20
 
 # 2) Stage 4 Prefill (low_latency=False, E=384, K=6, T=2048/4096/8192) 端到端测试
