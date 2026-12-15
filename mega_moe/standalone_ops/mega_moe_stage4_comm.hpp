@@ -1267,7 +1267,11 @@ __aicore__ inline bool advance_combine_reduce(
             for (uint32_t s = 0; s < kPreloadStages; ++s) {
                 auto& slot = slots[s];
                 if (slot.tok == ~uint32_t{0} && state.token_idx < num_tokens) {
-                    wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, s);
+                    if constexpr (kHasRMSNorm) {
+                        wait<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, s);
+                    } else {
+                        wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, s);
+                    }
                     uint32_t valid = uint32_t{kHasSharedExperts ? 1u : 0u} << kConfig.num_topk;
                     for (uint32_t i = 0; i < kConfig.num_topk; ++i) {
                         if ((slot.meta[i] = asc_load_dev(
@@ -1405,7 +1409,11 @@ __aicore__ inline void combine_reduce_final(
         wait<PIPE_V, PIPE_MTE2>(kEarlyReduceReadsDone);
     }
     constexpr uint32_t kEnd = UBSizeBytes - ((kLowLatency && !kHasRMSNorm) ? kDataBlockBytes : 0u);
-    constexpr auto ub_reduce_inputs = make_reduce_buffer<true>(0, kEnd);
+    constexpr bool kCanPreloadRMSNorm =
+        kLowLatency && kHasRMSNorm && (kNumCombineInputs < 32) &&
+        ((kNumCombineInputs + 2u) * kConfig.hidden * sizeof(bfloat16_t) + sizeof(vector_float) <= UBSizeBytes);
+    constexpr auto ub_reduce_inputs =
+        kCanPreloadRMSNorm ? ub_ptr<bfloat16_t>(kNumCombineInputs, kConfig.hidden, 0) : make_reduce_buffer<true>(0, kEnd);
     static_assert(ub_reduce_inputs.shape_n > 0, "Combine UB overflow");
     if constexpr (kHasRMSNorm) {
         constexpr uint32_t kWeightBytes = kConfig.hidden * sizeof(bfloat16_t);
@@ -1415,9 +1423,11 @@ __aicore__ inline void combine_reduce_final(
         wait<PIPE_MTE2, PIPE_V>(kReduceFull);
     }
     constexpr uint32_t kPreloadStages =
-        (!kLowLatency || kHasRMSNorm || kNumCombineInputs >= 32 || ub_reduce_inputs.shape_n < kConfig.hidden)
-            ? 0u
-            : final_reduce_stages();
+        kCanPreloadRMSNorm
+            ? 1u
+            : ((!kLowLatency || kHasRMSNorm || kNumCombineInputs >= 32 || ub_reduce_inputs.shape_n < kConfig.hidden)
+                   ? 0u
+                   : final_reduce_stages());
     struct PreloadSlot {
         uint32_t tok = ~uint32_t{0}, valid = 0, pending = 0, meta[kConfig.num_topk]{};
     };
@@ -2009,6 +2019,89 @@ __simd_vf__ inline void vf_cast_fp4_to_fp8_scaled_64k(__ubuf__ uint8_t* src, __u
     }
 }
 
+__simd_vf__ inline void vf_cast_fp4_to_fp8_scaled_64k_interleaved(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
+    constexpr uint32_t kNumPackedBytesPerVector = sizeof(vector_int8_t) / 2;  // 128 B
+    constexpr uint32_t kNumVectors = 8;
+    constexpr uint32_t kNZVectorStride = 2;  // 256B-striped across 2 NZ stages to eliminate UB bank conflicts
+    const auto mask = asc_create_mask_b8(PAT_ALL);
+    vector_int8_t shift_right, shift_left, fp8_mask;
+    asc_duplicate_scalar(shift_right, static_cast<int8_t>(2));
+    asc_duplicate_scalar(reinterpret_cast<vector_uint16_t&>(shift_left), uint16_t{4});
+    asc_duplicate_scalar(fp8_mask, static_cast<int8_t>(0x9c));
+
+    auto src_ptr = reinterpret_cast<__ubuf__ int8_t*>(src);
+    auto dst_ptr = dst;
+    for (uint32_t packed_byte_idx = 0; packed_byte_idx < 32768; packed_byte_idx += kNumVectors * kNumPackedBytesPerVector) {
+        vector_int8_t values[kNumVectors];
+        #pragma unroll
+        for (uint32_t vector_idx = 0; vector_idx < kNumVectors; ++vector_idx) {
+            asc_loadalign_upsample_postupdate(values[vector_idx], src_ptr, kNumPackedBytesPerVector);
+            asc_shiftleft(values[vector_idx], values[vector_idx], shift_left, mask);
+            asc_shiftright(values[vector_idx], values[vector_idx], shift_right, mask);
+            asc_and(values[vector_idx], values[vector_idx], fp8_mask, mask);
+        }
+        #pragma unroll
+        for (uint32_t vector_idx = 0; vector_idx < kNumVectors; ++vector_idx) {
+            asc_storealign_postupdate(
+                dst_ptr, reinterpret_cast<vector_uint8_t&>(values[vector_idx]),
+                kNZVectorStride * sizeof(vector_uint8_t), mask);
+        }
+    }
+}
+
+inline constexpr PipeEvent<PIPE_MTE2, PIPE_V> kFP4Full{0};
+inline constexpr PipeEvent<PIPE_V, PIPE_MTE2> kFP4Empty{0};
+inline constexpr PipeEvent<PIPE_V, PIPE_MTE3> kNZFull{0};
+inline constexpr PipeEvent<PIPE_MTE3, PIPE_V> kNZEmpty{0};
+
+__aicore__ inline void aiv0_process_task_ll(
+    __cbuf__ fp8_e4_t* l1b_base,
+    __gm__ const int8_t* w_base,
+    uint32_t weight_block_idx,
+    uint32_t num_k,
+    int32_t l2_hint,
+    int32_t* st_stages) {
+    constexpr uint32_t kNZStripeBytes = 256u;
+    constexpr uint32_t kStripeBlocks = kNZStripeBytes / kDataBlockBytes;  // 8
+    const auto* weight_data = reinterpret_cast<__gm__ const uint8_t*>(w_base) +
+                              static_cast<uint64_t>(weight_block_idx) * BLOCK_N * (num_k / 2);
+    const auto cache_hint = static_cast<asc_load_l2_cache_mode>(l2_hint);
+    uint32_t fp4_stage_idx = static_cast<uint32_t>(st_stages[0]);
+    uint32_t nz_stage_idx = static_cast<uint32_t>(st_stages[1]);
+    uint32_t l1b_stage_idx = static_cast<uint32_t>(st_stages[2]);
+
+    for (uint32_t k_idx = 0; k_idx < num_k; k_idx += BLOCK_K) {
+        auto* fp4_ptr = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(fp4_stage_idx) * 32768u);
+        auto* nz_ptr = reinterpret_cast<__ubuf__ uint8_t*>(131072u + static_cast<uintptr_t>(nz_stage_idx) * kNZStripeBytes);
+        auto* l1b_ptr = reinterpret_cast<__cbuf__ uint8_t*>(l1b_base) + static_cast<uint64_t>(l1b_stage_idx) * 65536u;
+
+        wait<PIPE_V, PIPE_MTE2>(kFP4Empty, fp4_stage_idx);
+        copy_gm_to_ub(fp4_ptr, const_cast<__gm__ uint8_t*>(weight_data + static_cast<uint64_t>(k_idx) * (BLOCK_N / 2)),
+                      1, 32768u, 32768u, cache_hint);
+        notify<PIPE_MTE2, PIPE_V>(kFP4Full, fp4_stage_idx);
+
+        wait<PIPE_MTE2, PIPE_V>(kFP4Full, fp4_stage_idx);
+        wait<PIPE_MTE3, PIPE_V>(kNZEmpty, nz_stage_idx);
+        vf_cast_fp4_to_fp8_scaled_64k_interleaved(fp4_ptr, nz_ptr);
+        notify<PIPE_V, PIPE_MTE2>(kFP4Empty, fp4_stage_idx);
+        notify<PIPE_V, PIPE_MTE3>(kNZFull, nz_stage_idx);
+
+        wait<PIPE_V, PIPE_MTE3>(kNZFull, nz_stage_idx);
+        wait_intra<PIPE_MTE3, 0>(kL1BEmpty, l1b_stage_idx);
+        asc_copy_ub2l1(l1b_ptr, nz_ptr, 65536u / kNZStripeBytes, kStripeBlocks, kStripeBlocks, 0u);
+        notify_intra<PIPE_MTE3, 0>(kL1BFull, l1b_stage_idx);
+        notify<PIPE_MTE3, PIPE_V>(kNZEmpty, nz_stage_idx);
+
+        fp4_stage_idx = (fp4_stage_idx + 1u) & 3u;
+        nz_stage_idx ^= 1u;
+        l1b_stage_idx = (l1b_stage_idx == 2u) ? 0u : (l1b_stage_idx + 1u);
+    }
+
+    st_stages[0] = static_cast<int32_t>(fp4_stage_idx);
+    st_stages[1] = static_cast<int32_t>(nz_stage_idx);
+    st_stages[2] = static_cast<int32_t>(l1b_stage_idx);
+}
+
 __aicore__ inline void aiv0_dequant_fp4_to_nz(uint32_t fp4_stage_idx, uint32_t nz_stage_idx) {
     // Full 256 KiB UB map in Decode (1:1 AscendC): [0..128K) = 4x32K ub_fp4, [128K..256K) = 2x64K ub_nz
     auto* src = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(fp4_stage_idx) * 32768u);
@@ -2298,7 +2391,10 @@ __aicore__ inline int32_t aiv1_poll_epilogue_impl(
     if constexpr (kLowLatency) {
         const uint32_t first_wave_target =
             st.metadata_ready ? s4_min(kNumFirstWaveBlocks, st.num_routed_m_blocks) : kNumFirstWaveBlocks;
-        if ((epi.phase == BlockPhase::kSharedLinear1 && st.pull.pool_block_idx < first_wave_target) ||
+        const bool shared_l1_needs_credit =
+            (st.num_shared_m_blocks * kConfig.get_num_shared_linear1_n_blocks() > kNumAICores) &&
+            (asc_load_dev(kWs.progress.num_issued_gemms.get_ptr(buffer, core_idx)) > epi.num_completed_gemms);
+        if ((epi.phase == BlockPhase::kSharedLinear1 && !shared_l1_needs_credit && st.pull.pool_block_idx < first_wave_target) ||
             (epi.phase == BlockPhase::kSharedLinear2 && !routed_push_submitted)) {
             return 0;
         }
@@ -2442,9 +2538,22 @@ __aicore__ inline void aiv1_finish_epilogue_stage(
     epi.phase = BlockPhase::kNone;
 }
 
+__aicore__ constexpr bool dispatch_pair_room(uint32_t row, uint32_t valid_m, uint32_t row_stride, uint32_t stage, uint32_t stages) {
+    return row < valid_m && valid_m - row > row_stride && stage + 1u < stages;
+}
+
+__aicore__ constexpr bool dispatch_pair_same_peer(uint32_t next, uint32_t peer_begin, uint32_t peer_end) {
+    return peer_begin <= next && next < peer_end;
+}
+
+__aicore__ constexpr uint32_t dispatch_pair_stride(uint32_t first, uint32_t second, uint32_t row_stride) {
+    return second > first && second - first <= row_stride ? second - first : 0u;
+}
+
 __aicore__ inline void aiv1_advance_dispatch_pull(
     __gm__ uint8_t* buffer, Aiv1State& st, uint32_t rank_idx, uint32_t core_idx) {
     constexpr auto& kConfig = kWs.config;
+    constexpr uint32_t kNumFirstWaveBlocks = cdiv(kNumAICores, kConfig.get_num_linear1_n_blocks());
     auto& pull = st.pull;
     if (pull.m_idx_in_block == core_idx) {
         if (pull.pool_block_idx >= kConfig.get_num_ring_blocks() &&
@@ -2472,29 +2581,35 @@ __aicore__ inline void aiv1_advance_dispatch_pull(
         }
     }
 
+    const auto consume_src_row = [&]() __aicore__ {
+        pull.src_m_idx += pull.src_m_step;
+        if (pull.src_m_idx >= pull.expert.num_expert_tokens) {
+            pull.src_m_idx -= pull.expert.num_expert_tokens;
+            pull.src_rank_idx = 0;
+        }
+    };
+
     constexpr uint32_t kPullRowsPerCall = kLowLatency ? cdiv(BLOCK_M, kNumAICores) : kNumCommRowsPerStep;
     for (uint32_t step_idx = 0; step_idx < kPullRowsPerCall && pull.m_idx_in_block < pull.valid_m; ++step_idx) {
         const uint32_t m_idx_in_block = pull.m_idx_in_block;
         pull.m_idx_in_block += kNumAICores;
         const uint32_t stage_idx = pull.stage_idx;
-        pull.stage_idx = (pull.stage_idx + 1) % kNumPullStages;
         const uint64_t pool_m_idx = static_cast<uint64_t>(pull.pool_block_idx) * BLOCK_M + m_idx_in_block;
         const uint64_t ring_m_idx = kConfig.get_ring_m_idx(pull.pool_block_idx, m_idx_in_block);
         while (pull.src_m_idx >= pull.src_m_end[pull.src_rank_idx]) {
             ++pull.src_rank_idx;
         }
         const uint32_t src_rank_idx = pull.src_rank_idx;
-        const uint32_t src_slot_idx = pull.src_m_idx - (src_rank_idx == 0 ? 0 : pull.src_m_end[src_rank_idx - 1]);
+        const uint32_t peer_begin = src_rank_idx == 0 ? 0u : pull.src_m_end[src_rank_idx - 1];
+        const uint32_t src_slot_idx = pull.src_m_idx - peer_begin;
 
-        pull.src_m_idx += pull.src_m_step;
-        if (pull.src_m_idx >= pull.expert.num_expert_tokens) {
-            pull.src_m_idx -= pull.expert.num_expert_tokens;
-            pull.src_rank_idx = 0;
-        }
+        consume_src_row();
         const auto remote_base = sym_map(buffer, src_rank_idx, kUbOffsets.ptr());
 
         wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
         uint64_t token_metadata = 0;
+        uint64_t second_metadata = 0;
+        uint32_t src_token_stride = 0;
         if constexpr (kLowLatency) {
             const auto metadata_ptr = kWs.fast_src_metadata.get_ptr(
                 buffer, kConfig.get_src_metadata_idx(
@@ -2508,40 +2623,80 @@ __aicore__ inline void aiv1_advance_dispatch_pull(
             }, [&]() __aicore__ { print_local_timeout(rank_idx); });
             asc_store_dev(metadata_ptr, uint64_t{0});
             token_metadata &= ~uint64_t{kRecordArrivalBit};
+
+            if constexpr (kConfig.num_input_sf_pairs * sizeof(int16_t) % kAiv1UBAlign == 0) {
+                if (pull.pool_block_idx < kNumFirstWaveBlocks &&
+                    dispatch_pair_room(m_idx_in_block, pull.valid_m, kNumAICores, stage_idx, kNumPullStages) &&
+                    pull.src_m_step != 0 &&
+                    dispatch_pair_same_peer(pull.src_m_idx, peer_begin, pull.src_m_end[src_rank_idx])) {
+                    const auto second_ptr = kWs.fast_src_metadata.get_ptr(
+                        buffer, kConfig.get_src_metadata_idx(
+                                    pull.expert.local_expert_idx, src_rank_idx, pull.src_m_idx - peer_begin,
+                                    kNumFastSrcSlotsPerExpert));
+                    const uint64_t candidate = asc_load_dev(second_ptr);
+                    if ((candidate & kRecordArrivalBit) != 0) {
+                        second_metadata = candidate & ~uint64_t{kRecordArrivalBit};
+                        src_token_stride = dispatch_pair_stride(
+                            static_cast<uint32_t>(token_metadata) / kConfig.num_topk,
+                            static_cast<uint32_t>(second_metadata) / kConfig.num_topk,
+                            kNumAICores);
+                        if (src_token_stride != 0) {
+                            wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx + 1);
+                            asc_store_dev(second_ptr, uint64_t{0});
+                            pull.src_rank_idx = src_rank_idx;
+                            consume_src_row();
+                            pull.m_idx_in_block += kNumAICores;
+                            ++step_idx;
+                        }
+                    }
+                }
+            }
         } else {
             token_metadata = asc_load_dev(kWs.src_token_metadata.get_ptr(
                 buffer, kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx, src_slot_idx)));
         }
         const uint32_t token_topk_idx = static_cast<uint32_t>(token_metadata);
         const uint32_t src_token_idx = token_topk_idx / kConfig.num_topk;
+        const uint32_t rows = src_token_stride != 0 ? 2u : 1u;
+        const uint32_t src_stride = rows == 2u ? src_token_stride : 1u;
+        const uint32_t dst_stride = rows == 2u ? kNumAICores : 1u;
+        pull.stage_idx = (stage_idx + rows) % kNumPullStages;
+        constexpr uint32_t sf_bytes = kConfig.num_input_sf_pairs * sizeof(int16_t);
 
         copy_gm_to_ub(
-            kUbPullToken[stage_idx],
+            kUbPullToken[stage_idx].ptr(),
             kWs.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden),
-            kConfig.hidden,
+            rows, kConfig.hidden, src_stride * kConfig.hidden,
             kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
         copy_gm_to_ub(
             kUbPullSF[stage_idx].ptr(),
             kWs.input.acts.sf.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs),
-            1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t),
+            rows, kConfig.num_input_sf_pairs, src_stride * sf_bytes,
             kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
         notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
 
         wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
         copy_ub_to_gm(
             kWs.routed.l1_acts.data.get_ptr(buffer, ring_m_idx * kConfig.hidden),
-            kUbPullToken[stage_idx].ptr(), 1, kConfig.hidden, kConfig.hidden, kWriteThroughShare);
+            kUbPullToken[stage_idx].ptr(), rows, kConfig.hidden, dst_stride * kConfig.hidden, kWriteThroughShare);
         copy_ub_to_gm(
             kWs.routed.l1_acts.sf.get_ptr(buffer, ring_m_idx * kConfig.num_input_sf_pairs),
-            kUbPullSF[stage_idx].ptr(), 1, kConfig.num_input_sf_pairs,
-            kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
+            kUbPullSF[stage_idx].ptr(), rows, kConfig.num_input_sf_pairs, dst_stride * sf_bytes, kWriteThroughShare);
         notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
+        if (rows == 2u) {
+            notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx + 1);
+        }
 
-        const uint64_t combine_m_idx = kConfig.get_combine_m_idx(token_topk_idx % kConfig.num_topk, src_token_idx);
-        asc_store_dev(kWs.routed.topk_weights.get_ptr<uint32_t>(buffer, pool_m_idx),
-                      static_cast<uint32_t>(token_metadata >> 32));
-        asc_store_dev(kWs.routed.src_metadata.get_ptr(buffer, pool_m_idx),
-                      static_cast<uint32_t>(combine_m_idx) | (src_rank_idx << 24));
+        const auto store_route = [&](uint64_t dst, uint64_t metadata) __aicore__ {
+            const uint32_t tidx = static_cast<uint32_t>(metadata);
+            const uint64_t combine_m_idx = kConfig.get_combine_m_idx(tidx % kConfig.num_topk, tidx / kConfig.num_topk);
+            asc_store_dev(kWs.routed.topk_weights.get_ptr<uint32_t>(buffer, dst), static_cast<uint32_t>(metadata >> 32));
+            asc_store_dev(kWs.routed.src_metadata.get_ptr(buffer, dst), static_cast<uint32_t>(combine_m_idx) | (src_rank_idx << 24));
+        };
+        store_route(pool_m_idx, token_metadata);
+        if (rows == 2u) {
+            store_route(pool_m_idx + kNumAICores, second_metadata);
+        }
     }
 
     if (pull.m_idx_in_block >= pull.valid_m) {
