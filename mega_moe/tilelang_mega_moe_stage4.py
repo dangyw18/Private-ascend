@@ -18,7 +18,9 @@ combining:
 """
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
+import struct
 import sys
 import torch
 import torch_npu
@@ -275,10 +277,21 @@ def tl_s4_dequant_fp4_to_fp8_ub(ub_fp4_i8, slot_idx, ub_nz, nz_idx, num_nz_stage
 
 
 @T.macro
-def tl_s4_swiglu_quant_inplace_ub(ub_accum, stage_idx, ub_rw_f32, ub_sf_i16, valid_m, clamp_val, apply_weight: bool):
-    """In-place SwiGLU + optional route_weight + 1x32 MXFP8 Quant directly inside `ub_accum[stage_idx]` (128, 256) BF16.
+def tl_s4_swiglu_quant_inplace_ub(
+    ub_accum,
+    stage_idx,
+    ub_rw_f32,
+    ub_sf_i16,
+    valid_m,
+    clamp_val,
+    apply_weight: bool,
+    soft_clamp: bool = False,
+    sglang_quant: bool = False,
+):
+    """In-place SwiGLU + optional soft_clamp (GLM-CSA) + optional route_weight + 1x32 MXFP8 Quant (with optional SGLang mode).
 
-    Deduplicated 1x exponent rounding per SF pair + 2-row unrolled vector loop (hides vexp/vdiv latency).
+    Compile-time specialized on `soft_clamp` and `sglang_quant` for zero runtime overhead when disabled;
+    when `soft_clamp=True`, 4-way interleaves `g0/g1/u0/u1` tanh ops to hide vexp/vdiv latency.
     """
     with T.SimdVF():
         out_bytes = T.view(ub_accum, (2, 512, 128), dtype="uint8")
@@ -294,7 +307,11 @@ def tl_s4_swiglu_quant_inplace_ub(ub_accum, stage_idx, ub_rw_f32, ub_sf_i16, val
         sub8_exp = T.simd.vdup(T.uint32(0x04000000), "uint32")
         inv_bias = T.simd.vdup(T.uint32(0x7F000000), "uint32")
         indices = T.reinterpret(T.simd.vci(0, "int16"), "uint16x128")
-        hi_idx_u32 = T.simd.vadds(T.reinterpret(T.simd.vci(0, "int32"), "uint32x64"), T.uint32(32), mask32_f32)
+        if soft_clamp:
+            sf_ones = T.simd.vdup(T.float32(1.0), "float32")
+            sf_two_over_L = T.simd.vdup(T.float32(2.0) / clamp_val, "float32")
+            sf_neg_two = T.simd.vdup(T.float32(-2.0), "float32")
+            sf_L = T.simd.vdup(clamp_val, "float32")
 
         for row in T.serial(valid_m):
             row_mask = T.simd.vcmps(indices, T.uint16(row), mask16, op="eq")
@@ -303,10 +320,33 @@ def tl_s4_swiglu_quant_inplace_ub(ub_accum, stage_idx, ub_rw_f32, ub_sf_i16, val
             u_bf16 = T.simd.vld(ub_accum[stage_idx, row, 128])
             g0_raw, g1_raw = T.simd.vintlv(zero_bf16, g_bf16)
             u0_raw, u1_raw = T.simd.vintlv(zero_bf16, u_bf16)
-            g0 = T.simd.vmins(T.reinterpret(g0_raw, "float32x64"), clamp_val, mask_f32)
-            g1 = T.simd.vmins(T.reinterpret(g1_raw, "float32x64"), clamp_val, mask_f32)
-            u0 = T.simd.vmaxs(T.simd.vmins(T.reinterpret(u0_raw, "float32x64"), clamp_val, mask_f32), -clamp_val, mask_f32)
-            u1 = T.simd.vmaxs(T.simd.vmins(T.reinterpret(u1_raw, "float32x64"), clamp_val, mask_f32), -clamp_val, mask_f32)
+            if soft_clamp:
+                # GLM-CSA soft clamp: L * tanh(x / L) = L * (1 - 2 / (exp(2x/L) + 1)), 4-way interleaved
+                g0_f = T.reinterpret(g0_raw, "float32x64")
+                g1_f = T.reinterpret(g1_raw, "float32x64")
+                u0_f = T.reinterpret(u0_raw, "float32x64")
+                u1_f = T.reinterpret(u1_raw, "float32x64")
+                tz_g0 = T.simd.vmul(g0_f, sf_two_over_L, mask_f32)
+                tz_g1 = T.simd.vmul(g1_f, sf_two_over_L, mask_f32)
+                tz_u0 = T.simd.vmul(u0_f, sf_two_over_L, mask_f32)
+                tz_u1 = T.simd.vmul(u1_f, sf_two_over_L, mask_f32)
+                ez_g0 = T.simd.vadds(T.simd.vexp(tz_g0, mask_f32), T.float32(1.0), mask_f32)
+                ez_g1 = T.simd.vadds(T.simd.vexp(tz_g1, mask_f32), T.float32(1.0), mask_f32)
+                ez_u0 = T.simd.vadds(T.simd.vexp(tz_u0, mask_f32), T.float32(1.0), mask_f32)
+                ez_u1 = T.simd.vadds(T.simd.vexp(tz_u1, mask_f32), T.float32(1.0), mask_f32)
+                d_g0 = T.simd.vdiv(sf_ones, ez_g0, mask_f32)
+                d_g1 = T.simd.vdiv(sf_ones, ez_g1, mask_f32)
+                d_u0 = T.simd.vdiv(sf_ones, ez_u0, mask_f32)
+                d_u1 = T.simd.vdiv(sf_ones, ez_u1, mask_f32)
+                g0 = T.simd.vmul(T.simd.vadds(T.simd.vmul(d_g0, sf_neg_two, mask_f32), T.float32(1.0), mask_f32), sf_L, mask_f32)
+                g1 = T.simd.vmul(T.simd.vadds(T.simd.vmul(d_g1, sf_neg_two, mask_f32), T.float32(1.0), mask_f32), sf_L, mask_f32)
+                u0 = T.simd.vmul(T.simd.vadds(T.simd.vmul(d_u0, sf_neg_two, mask_f32), T.float32(1.0), mask_f32), sf_L, mask_f32)
+                u1 = T.simd.vmul(T.simd.vadds(T.simd.vmul(d_u1, sf_neg_two, mask_f32), T.float32(1.0), mask_f32), sf_L, mask_f32)
+            else:
+                g0 = T.simd.vmins(T.reinterpret(g0_raw, "float32x64"), clamp_val, mask_f32)
+                g1 = T.simd.vmins(T.reinterpret(g1_raw, "float32x64"), clamp_val, mask_f32)
+                u0 = T.simd.vmaxs(T.simd.vmins(T.reinterpret(u0_raw, "float32x64"), clamp_val, mask_f32), -clamp_val, mask_f32)
+                u1 = T.simd.vmaxs(T.simd.vmins(T.reinterpret(u1_raw, "float32x64"), clamp_val, mask_f32), -clamp_val, mask_f32)
 
             e0 = T.simd.vadds(T.simd.vexp(T.simd.vsub(zero_f32, g0, mask_f32), mask_f32), T.float32(1.0), mask_f32)
             e1 = T.simd.vadds(T.simd.vexp(T.simd.vsub(zero_f32, g1, mask_f32), mask_f32), T.float32(1.0), mask_f32)
@@ -318,26 +358,27 @@ def tl_s4_swiglu_quant_inplace_ub(ub_accum, stage_idx, ub_rw_f32, ub_sf_i16, val
                 v0 = T.simd.vmul(T.simd.vdiv(g0, e0, mask_f32), u0, mask_f32)
                 v1 = T.simd.vmul(T.simd.vdiv(g1, e1, mask_f32), u1, mask_f32)
 
+            if sglang_quant:
+                v0 = T.simd.vcvt(T.simd.vcvt(v0, "bfloat16", mask_f32), "float32", mask16)
+                v1 = T.simd.vcvt(T.simd.vcvt(v1, "bfloat16", mask_f32), "float32", mask16)
+
             # Pair 0 (cols 0..63): select first, then single exponent rounding pass
             abs0 = T.reinterpret(T.simd.vabs(v0, mask_f32), "uint32x64")
             lo0 = T.simd.vdupv(T.simd.vcmax(abs0, mask32_f32))
             hi0 = T.simd.vdupv(T.simd.vcmax(abs0, mask_hi32_f32))
             sel0 = T.simd.vsel(lo0, hi0, mask32_f32)
+            sel0_min = T.simd.vmaxs(sel0, T.uint32(0x38D1B717), mask_f32)
+            sel0_adj = sel0_min if sglang_quant else T.simd.vadds(sel0_min, T.uint32(0x001FFFFF), mask_f32)
             exp0_bits = T.simd.vmins(
-                T.simd.vsub(
-                    T.simd.vand(
-                        T.simd.vadds(T.simd.vmaxs(sel0, T.uint32(0x38D1B717), mask_f32), T.uint32(0x001FFFFF), mask_f32),
-                        exp_mask,
-                        mask_f32,
-                    ),
-                    sub8_exp,
-                    mask_f32,
-                ),
+                T.simd.vsub(T.simd.vand(sel0_adj, exp_mask, mask_f32), sub8_exp, mask_f32),
                 T.uint32(0x7F000000),
                 mask_f32,
             )
             inv0 = T.reinterpret(T.simd.vsub(inv_bias, exp0_bits, mask_f32), "float32x64")
-            fp8_0 = T.simd.vcvt(T.simd.vmul(v0, inv0, mask_f32), "float8_e4m3fn", mask_f32)
+            scaled0 = T.simd.vmul(v0, inv0, mask_f32)
+            if sglang_quant:
+                scaled0 = T.simd.vmaxs(T.simd.vmins(scaled0, T.float32(448.0), mask_f32), T.float32(-448.0), mask_f32)
+            fp8_0 = T.simd.vcvt(scaled0, "float8_e4m3fn", mask_f32)
             e0_sh = T.simd.vshrs(exp0_bits, 23, mask_f32)
             e0_hi = T.simd.vdupv(T.simd.vcmax(e0_sh, mask_hi32_f32))
             e0_lo = T.simd.vdupv(T.simd.vcmax(e0_sh, mask32_f32))
@@ -350,21 +391,18 @@ def tl_s4_swiglu_quant_inplace_ub(ub_accum, stage_idx, ub_rw_f32, ub_sf_i16, val
             lo1 = T.simd.vdupv(T.simd.vcmax(abs1, mask32_f32))
             hi1 = T.simd.vdupv(T.simd.vcmax(abs1, mask_hi32_f32))
             sel1 = T.simd.vsel(lo1, hi1, mask32_f32)
+            sel1_min = T.simd.vmaxs(sel1, T.uint32(0x38D1B717), mask_f32)
+            sel1_adj = sel1_min if sglang_quant else T.simd.vadds(sel1_min, T.uint32(0x001FFFFF), mask_f32)
             exp1_bits = T.simd.vmins(
-                T.simd.vsub(
-                    T.simd.vand(
-                        T.simd.vadds(T.simd.vmaxs(sel1, T.uint32(0x38D1B717), mask_f32), T.uint32(0x001FFFFF), mask_f32),
-                        exp_mask,
-                        mask_f32,
-                    ),
-                    sub8_exp,
-                    mask_f32,
-                ),
+                T.simd.vsub(T.simd.vand(sel1_adj, exp_mask, mask_f32), sub8_exp, mask_f32),
                 T.uint32(0x7F000000),
                 mask_f32,
             )
             inv1 = T.reinterpret(T.simd.vsub(inv_bias, exp1_bits, mask_f32), "float32x64")
-            fp8_1 = T.simd.vcvt(T.simd.vmul(v1, inv1, mask_f32), "float8_e4m3fn", mask_f32)
+            scaled1 = T.simd.vmul(v1, inv1, mask_f32)
+            if sglang_quant:
+                scaled1 = T.simd.vmaxs(T.simd.vmins(scaled1, T.float32(448.0), mask_f32), T.float32(-448.0), mask_f32)
+            fp8_1 = T.simd.vcvt(scaled1, "float8_e4m3fn", mask_f32)
             e1_sh = T.simd.vshrs(exp1_bits, 23, mask_f32)
             e1_hi = T.simd.vdupv(T.simd.vcmax(e1_sh, mask_hi32_f32))
             e1_lo = T.simd.vdupv(T.simd.vcmax(e1_sh, mask32_f32))
@@ -391,12 +429,22 @@ def build_mega_moe_stage4(
     intermediate_hidden: int,
     has_rms_norm: bool = True,
     low_latency: bool = False,
+    soft_clamp: bool = False,
+    shared_routed_post_scale: float | None = None,
 ):
     """Compile the Stage 4 1:1 AscendC-Parity TileLang Mega-MoE kernel (1 launch / rank, Prefill & Decode)."""
     if low_latency:
         assert num_max_tokens_per_rank <= K_NUM_FAST_SRC_SLOTS, (
             f"low_latency=True requires num_max_tokens_per_rank <= {K_NUM_FAST_SRC_SLOTS}, got {num_max_tokens_per_rank}"
         )
+    sglang_shared = shared_routed_post_scale is not None
+    if sglang_shared:
+        assert num_shared_experts > 0 and math.isfinite(shared_routed_post_scale) and (not has_rms_norm), (
+            "shared_routed_post_scale requires num_shared_experts > 0, finite scale, and has_rms_norm=False"
+        )
+        sglang_scale_bits = struct.unpack("<I", struct.pack("<f", float(shared_routed_post_scale)))[0]
+    else:
+        sglang_scale_bits = 0x3F800000
     ws_layout = Stage4WorkspaceLayout(
         num_ranks=num_ranks,
         num_experts=num_experts,
@@ -438,6 +486,8 @@ def build_mega_moe_stage4(
         f"#define TL_S4_INTERMEDIATE {intermediate_hidden}\n"
         f"#define TL_S4_HAS_RMS_NORM {1 if has_rms_norm else 0}\n"
         f"#define TL_S4_LOW_LATENCY {1 if low_latency else 0}\n"
+        f"#define TL_S4_SGLANG_SHARED {1 if sglang_shared else 0}\n"
+        f"#define TL_S4_SGLANG_ROUTED_SCALE_BITS {sglang_scale_bits}u\n"
         + STAGE4_COMM_SRC
     )
 
@@ -1420,10 +1470,19 @@ def build_mega_moe_stage4(
                                 e_sh = epi_meta[0]
                                 e_stg = epi_meta[1]
                                 e_vm = epi_meta[2]
-                                if e_sh == 1:
-                                    tl_s4_swiglu_quant_inplace_ub(ub_accum, e_stg, ub_rw_f32, ub_sf_i16, e_vm, activation_clamp, False)
+                                if sglang_shared:
+                                    tl_s4_swiglu_quant_inplace_ub(
+                                        ub_accum, e_stg, ub_rw_f32, ub_sf_i16, e_vm, activation_clamp, False, soft_clamp, True
+                                    )
                                 else:
-                                    tl_s4_swiglu_quant_inplace_ub(ub_accum, e_stg, ub_rw_f32, ub_sf_i16, e_vm, activation_clamp, True)
+                                    if e_sh == 1:
+                                        tl_s4_swiglu_quant_inplace_ub(
+                                            ub_accum, e_stg, ub_rw_f32, ub_sf_i16, e_vm, activation_clamp, False, soft_clamp, False
+                                        )
+                                    else:
+                                        tl_s4_swiglu_quant_inplace_ub(
+                                            ub_accum, e_stg, ub_rw_f32, ub_sf_i16, e_vm, activation_clamp, True, soft_clamp, False
+                                        )
                                 T.call_extern(
                                     "handle",
                                     "tl_mega_s4::aiv1_finish_epilogue_stage",

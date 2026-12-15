@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 
 #include <c_api/asc_simd.h>
 #include <c_api/cache_ctrl/cache_ctrl.h>
@@ -42,6 +43,12 @@
 #endif
 #ifndef TL_S4_LOW_LATENCY
 #define TL_S4_LOW_LATENCY 0
+#endif
+#ifndef TL_S4_SGLANG_SHARED
+#define TL_S4_SGLANG_SHARED 0
+#endif
+#ifndef TL_S4_SGLANG_ROUTED_SCALE_BITS
+#define TL_S4_SGLANG_ROUTED_SCALE_BITS 0x3f800000u
 #endif
 
 namespace tl_mega_s4 {
@@ -488,6 +495,11 @@ inline constexpr Workspace kWs{
 inline constexpr bool kHasRMSNorm = (TL_S4_HAS_RMS_NORM != 0);
 inline constexpr bool kHasSharedExperts = (kWs.config.num_shared_experts > 0);
 inline constexpr uint32_t kNumCombineInputs = kWs.config.num_topk + (kHasSharedExperts ? 1u : 0u);
+inline constexpr bool kSGLangSharedExpert = (TL_S4_SGLANG_SHARED != 0);
+inline constexpr float kSGLangRoutedScale =
+    __builtin_bit_cast(float, static_cast<uint32_t>(TL_S4_SGLANG_ROUTED_SCALE_BITS));
+static_assert(!kSGLangSharedExpert || (kHasSharedExperts && !kHasRMSNorm),
+              "TL_S4_SGLANG_SHARED requires shared experts and no RMSNorm");
 
 template <typename ptr_t, typename offset_ptr_t>
 constexpr __aicore__ __attribute__((always_inline)) ptr_t sym_map(ptr_t ptr, uint32_t dst_rank_idx, offset_ptr_t offsets) {
@@ -938,6 +950,104 @@ __simd_callee__ inline void load_bf16_as_float(vector_float& value, __ubuf__ bfl
     asc_bfloat162float(value, reinterpret_cast<vector_bfloat16_t&>(value), asc_create_mask_b16(PAT_ALL), ASC_POSITION_EVEN);
 }
 
+template <bool kAllRoutesValid>
+__simd_callee__ inline void accumulate_sglang_route(
+    __ubuf__ bfloat16_t*& input,
+    uint32_t row,
+    uint32_t num_routed,
+    uint32_t num_channels,
+    float weight,
+    const vector_bfloat16_t& zero_bf16,
+    vector_float& sum0,
+    vector_float& sum1) {
+    if constexpr (!kAllRoutesValid) {
+        if (row >= num_routed) {
+            return;
+        }
+    }
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_bfloat16_t value;
+    vector_float value0, value1;
+    asc_loadalign_postupdate(value, input, num_channels);
+    asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0),
+              reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
+    asc_mul_scalar(value0, value0, weight, mask_b32);
+    asc_mul_scalar(value1, value1, weight, mask_b32);
+    asc_add(sum0, sum0, value0, mask_b32);
+    asc_add(sum1, sum1, value1, mask_b32);
+}
+
+template <bool kAllRoutesValid, typename... RouteWeights>
+__simd_vf__ inline void vf_combine_reduce_sglang(
+    __ubuf__ bfloat16_t* inputs,
+    __ubuf__ bfloat16_t* output,
+    uint32_t num_routed,
+    uint32_t num_channels,
+    RouteWeights... route_weights) {
+    constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+    const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_bfloat16_t zero_bf16;
+    asc_duplicate_scalar(zero_bf16, 0);
+    auto output_ptr = output;
+    for (uint32_t channel_idx = 0; channel_idx < num_channels; channel_idx += kNumChannelsPerVector) {
+        vector_float sum0, sum1;
+        asc_duplicate_scalar(sum0, 0.0f);
+        asc_duplicate_scalar(sum1, 0.0f);
+        auto input_ptr = inputs + channel_idx;
+        uint32_t row = 0;
+        (accumulate_sglang_route<kAllRoutesValid>(
+             input_ptr, row++, num_routed, num_channels, route_weights, zero_bf16, sum0, sum1),
+         ...);
+        // SGLang rounds routed sum to BF16 before scaling and adding shared output.
+        vector_bfloat16_t rounded0, rounded1;
+        asc_float2bfloat16_rn(rounded0, sum0, mask_b32, ASC_POSITION_EVEN);
+        asc_float2bfloat16_rn(rounded1, sum1, mask_b32, ASC_POSITION_EVEN);
+        asc_bfloat162float(sum0, rounded0, mask_b16, ASC_POSITION_EVEN);
+        asc_bfloat162float(sum1, rounded1, mask_b16, ASC_POSITION_EVEN);
+        asc_mul_scalar(sum0, sum0, kSGLangRoutedScale, mask_b32);
+        asc_mul_scalar(sum1, sum1, kSGLangRoutedScale, mask_b32);
+
+        vector_bfloat16_t sh_val;
+        vector_float sh0, sh1;
+        asc_loadalign(sh_val, input_ptr);
+        asc_intlv(reinterpret_cast<vector_bfloat16_t&>(sh0),
+                  reinterpret_cast<vector_bfloat16_t&>(sh1), zero_bf16, sh_val);
+        asc_add(sum0, sum0, sh0, mask_b32);
+        asc_add(sum1, sum1, sh1, mask_b32);
+
+        vector_bfloat16_t output0, output1;
+        asc_float2bfloat16_rn(output0, sum0, mask_b32, ASC_POSITION_EVEN);
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output0), mask_b32);
+        output_ptr += kNumChannelsPerVector / 2;
+        asc_float2bfloat16_rn(output1, sum1, mask_b32, ASC_POSITION_EVEN);
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output1), mask_b32);
+        output_ptr += kNumChannelsPerVector / 2;
+    }
+}
+
+template <typename Reduce, size_t... Slots>
+__aicore__ __forceinline__ void with_sglang_route_weights(
+    __gm__ float* route_weights,
+    uint32_t valid_routes,
+    std::index_sequence<Slots...>,
+    Reduce reduce) {
+    constexpr uint32_t kAllRouted = static_cast<uint32_t>((uint64_t{1} << sizeof...(Slots)) - 1);
+    const auto bits = reinterpret_cast<__gm__ uint32_t*>(route_weights);
+    const uint32_t routed_mask = valid_routes & kAllRouted;
+    if (routed_mask == kAllRouted) {
+        reduce.template operator()<true>(__builtin_bit_cast(float, asc_load_dev(bits + Slots))...);
+    } else {
+        float packed_weights[sizeof...(Slots)]{};
+        uint32_t row = 0;
+        for (uint64_t remaining = routed_mask; remaining != 0; remaining &= remaining - 1) {
+            const uint32_t slot = static_cast<uint32_t>(asc_ffz(~remaining));
+            packed_weights[row++] = __builtin_bit_cast(float, asc_load_dev(bits + slot));
+        }
+        reduce.template operator()<false>(packed_weights[Slots]...);
+    }
+}
+
 template <bool kRMSNorm>
 __simd_vf__ inline void vf_combine_reduce(
     __ubuf__ bfloat16_t* inputs,
@@ -1073,7 +1183,7 @@ __aicore__ inline bool advance_combine_reduce(
     auto& stage_idx = state.stage_idx;
 
     const auto emit_chunk = [&](uint32_t reduce_stage_idx, uint32_t token_idx, uint32_t channel_base,
-                                uint32_t num_inputs, uint32_t num_channels) __aicore__ {
+                                uint32_t num_inputs, uint32_t num_channels, uint32_t valid_routes) __aicore__ {
         notify<PIPE_MTE2, PIPE_V>(kReduceFull, reduce_stage_idx);
         const auto ub_inputs = ub_reduce_inputs[reduce_stage_idx].ptr();
         __ubuf__ bfloat16_t* ub_output = kHasRMSNorm ? (ub_output_row.ptr() + channel_base) : ub_inputs;
@@ -1083,7 +1193,15 @@ __aicore__ inline bool advance_combine_reduce(
                 wait<PIPE_MTE3, PIPE_V>(kOutputRowEmpty);
             }
         }
-        vf_combine_reduce<kHasRMSNorm>(ub_inputs, ub_output, num_inputs, num_channels, ub_square_sum.ptr(), channel_base == 0);
+        if constexpr (kSGLangSharedExpert) {
+            const auto route_weights = kWs.input.topk_weights.get_ptr(buffer, token_idx * kConfig.num_topk);
+            with_sglang_route_weights(route_weights, valid_routes, std::make_index_sequence<kConfig.num_topk>{},
+                [&]<bool kAllRoutesValid>(auto... weights) __aicore__ {
+                    vf_combine_reduce_sglang<kAllRoutesValid>(ub_inputs, ub_output, num_inputs - 1, num_channels, weights...);
+                });
+        } else {
+            vf_combine_reduce<kHasRMSNorm>(ub_inputs, ub_output, num_inputs, num_channels, ub_square_sum.ptr(), channel_base == 0);
+        }
         const auto output_row = output + static_cast<uint64_t>(token_idx) * kConfig.hidden;
         if constexpr (kHasRMSNorm) {
             notify<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, reduce_stage_idx);
@@ -1176,7 +1294,7 @@ __aicore__ inline bool advance_combine_reduce(
                     }
                 }
                 if (slot.tok != ~uint32_t{0} && slot.pending == 0) {
-                    emit_chunk(s, slot.tok, 0, static_cast<uint32_t>(asc_popc(slot.valid)), kConfig.hidden);
+                    emit_chunk(s, slot.tok, 0, static_cast<uint32_t>(asc_popc(slot.valid)), kConfig.hidden, slot.valid);
                     slot.tok = ~uint32_t{0};
                     --state.num_remaining_tokens;
                     emitted = true;
@@ -1231,10 +1349,16 @@ __aicore__ inline bool advance_combine_reduce(
                 wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, stage_idx);
             }
             uint32_t num_inputs = 0;
+            uint32_t valid_routes = 0;
             for (uint32_t topk_slot_idx = 0; topk_slot_idx < kNumCombineInputs; ++topk_slot_idx) {
                 if (!all_routes_valid && topk_slot_idx < kConfig.num_topk &&
                     asc_load_dev(kWs.token_dst_metadata.get_ptr(buffer, token_idx * kConfig.num_topk + topk_slot_idx)) == ~uint32_t{0}) {
                     continue;
+                }
+                if constexpr (kSGLangSharedExpert) {
+                    if (topk_slot_idx < kConfig.num_topk) {
+                        valid_routes |= (uint32_t{1} << topk_slot_idx);
+                    }
                 }
                 const auto src = combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden + channel_base;
                 copy_gm_to_ub(
@@ -1242,7 +1366,7 @@ __aicore__ inline bool advance_combine_reduce(
                     src, 1, num_channels, num_channels * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_KEEP);
                 ++num_inputs;
             }
-            emit_chunk(stage_idx, token_idx, channel_base, num_inputs, num_channels);
+            emit_chunk(stage_idx, token_idx, channel_base, num_inputs, num_channels, valid_routes);
             stage_idx = (stage_idx + 1) % kNumReduceStages;
 
             state.channel_idx = channel_base + num_channels;
@@ -2087,7 +2211,9 @@ __aicore__ inline void aiv1_init(
     }
     notify_intra<PIPE_MTE3, 1, kNumEpilogueStages>(kLinear1Empty);
     notify_intra<PIPE_S, 1, kNumEpilogueStages>(kLinear2Empty);
-    notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
+    if constexpr (!kSGLangSharedExpert) {
+        notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
+    }
     notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
 
     for (uint32_t i = 0; i < kUbProgressDelta.shape_n; ++i) {
@@ -2220,7 +2346,8 @@ __aicore__ inline int32_t aiv1_poll_epilogue_impl(
     const uint32_t stage_m_begin = stage_idx * STORE_BLOCK_M;
     const uint32_t stage_valid_m = s4_min(STORE_BLOCK_M, epi.valid_m - stage_m_begin);
 
-    if (!is_shared) {
+    const bool load_route_weights = (!is_shared) && (!kSGLangSharedExpert);
+    if (load_route_weights) {
         const auto route_weights =
             kWs.routed.topk_weights.get_ptr(buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M + stage_m_begin);
         wait<PIPE_V, PIPE_MTE2>(kTopkEmpty);
@@ -2229,7 +2356,7 @@ __aicore__ inline int32_t aiv1_poll_epilogue_impl(
         notify<PIPE_MTE2, PIPE_V>(kTopkFull);
     }
     wait_intra<PIPE_V, 1>(kLinear1Full, stage_idx);
-    if (!is_shared) {
+    if (load_route_weights) {
         wait<PIPE_MTE2, PIPE_V>(kTopkFull);
     }
 
@@ -2268,7 +2395,7 @@ __aicore__ inline void aiv1_finish_epilogue_stage(
     auto& epi = st.epi;
 
     epi.m_idx_in_block += static_cast<uint32_t>(stage_valid_m);
-    if (!is_shared) {
+    if (!is_shared && !kSGLangSharedExpert) {
         notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
     }
     notify<PIPE_V, PIPE_MTE3>(kQuantFull);
