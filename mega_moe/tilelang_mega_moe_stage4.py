@@ -629,12 +629,8 @@ def build_mega_moe_stage4(
         + STAGE4_COMM_SRC
     )
 
-    ascend_home = os.environ.get("ASCEND_HOME_PATH") or "/usr/local/Ascend/ascend-toolkit/latest"
-    extra_urma_flags = [f"-I{ascend_home}/include/hcomm"] if combine_urma else []
-
     @tilelang.jit(
         compile_flags=COMPILE_FLAGS
-        + extra_urma_flags
         + [
             "-std=c++20",
             "-fno-strict-aliasing",

@@ -56,10 +56,6 @@
 #define TL_S4_COMBINE_URMA 0
 #endif
 
-#if TL_S4_COMBINE_URMA
-#include <comm_api/aicpu/hcomm/hcomm_res_entity_defs.h>
-#endif
-
 namespace tl_mega_s4 {
 
 // ===========================================================================
@@ -608,6 +604,116 @@ __aicore__ inline void wait_for_block(
 // ===========================================================================
 namespace urma {
 
+// Exact AICore HCOMM POD ABI from CANN 9.3 hcomm_inner_def.h (natural alignment, NOT aicpu pack(4)).
+struct CommAbiHeader {
+    uint32_t version;
+    uint32_t magicWord;
+    uint32_t size;
+    uint32_t reserved;
+};
+
+struct ProtectionInfo {
+    int32_t type;
+    union {
+        struct {
+            uint32_t lkey;
+            uint32_t rkey;
+        } roce;
+        struct {
+            uint32_t tokenId;
+            uint32_t tokenValue;
+        } ub;
+        uint8_t raws[24];
+    } memInfo;
+};
+
+struct RegedBufferEntity {
+    int32_t type;
+    union {
+        struct {
+            uint64_t addr;
+            uint64_t size;
+        } ipc;
+        struct {
+            uint64_t addr;
+            uint64_t size;
+            ProtectionInfo protectionInfo;
+        } rma;
+        uint8_t raws[56];
+    } bufferInfo;
+};
+
+struct SqContext {
+    int32_t type;
+    union {
+        struct {
+            uint64_t sqVa;
+            uint64_t headAddr;
+            uint64_t tailAddr;
+            uint64_t dbVa;
+            uint32_t jfsID;
+            uint32_t wqeSize;
+            uint32_t sqDepth;
+            uint32_t tpID;
+            uint8_t remoteEID[16];
+        } ubJfs;
+        uint8_t raws[120];
+    } contextInfo;
+};
+
+struct CqContext {
+    int32_t type;
+    union {
+        struct {
+            uint64_t scqVa;
+            uint64_t headAddr;
+            uint64_t tailAddr;
+            uint64_t dbVa;
+            uint32_t jfcID;
+            uint32_t cqeSize;
+            uint32_t cqDepth;
+        } ubJfc;
+        uint8_t raws[120];
+    } contextInfo;
+};
+
+struct ChannelEntity {
+    CommAbiHeader abiHeader;
+    int32_t engine;
+    int32_t protocol;
+    uint32_t localNotifyNum;
+    uint32_t remoteNotifyNum;
+    uint32_t localBufferNum;
+    uint32_t remoteBufferNum;
+    uint32_t sqNum;
+    uint32_t cqNum;
+    uint64_t localNotifyAddr;
+    uint64_t remoteNotifyAddr;
+    uint64_t localBufferAddr;
+    uint64_t remoteBufferAddr;
+    uint64_t sqContextAddr;
+    uint64_t cqContextAddr;
+    uint32_t sqHead;
+    uint32_t sqTail;
+    uint32_t cqHead;
+    uint32_t cqTail;
+    uint8_t reserve[144];
+};
+
+static_assert(sizeof(RegedBufferEntity) == 64, "AICore RegedBufferEntity ABI mismatch");
+static_assert(sizeof(SqContext) == 128, "AICore SqContext ABI mismatch");
+static_assert(sizeof(CqContext) == 128, "AICore CqContext ABI mismatch");
+static_assert(sizeof(ChannelEntity) == 256, "AICore ChannelEntity ABI mismatch");
+static_assert(__builtin_offsetof(RegedBufferEntity, bufferInfo) == 8, "RegedBufferEntity offset mismatch");
+static_assert(__builtin_offsetof(SqContext, contextInfo) == 8, "SqContext offset mismatch");
+static_assert(__builtin_offsetof(CqContext, contextInfo) == 8, "CqContext offset mismatch");
+static_assert(__builtin_offsetof(ChannelEntity, remoteBufferNum) == 36, "ChannelEntity remoteBufferNum offset mismatch");
+static_assert(__builtin_offsetof(ChannelEntity, sqNum) == 40, "ChannelEntity sqNum offset mismatch");
+static_assert(__builtin_offsetof(ChannelEntity, cqNum) == 44, "ChannelEntity cqNum offset mismatch");
+static_assert(__builtin_offsetof(ChannelEntity, remoteBufferAddr) == 72, "ChannelEntity remoteBufferAddr offset mismatch");
+static_assert(__builtin_offsetof(ChannelEntity, sqContextAddr) == 80, "ChannelEntity sqContextAddr offset mismatch");
+static_assert(__builtin_offsetof(ChannelEntity, cqContextAddr) == 88, "ChannelEntity cqContextAddr offset mismatch");
+
 inline constexpr uint32_t kCombineNumLanes = 2;
 inline constexpr uint32_t kNumWQEBBBytes = 64;
 inline constexpr uint64_t kWriteHeader = 0x0000030030010000ULL;
@@ -758,10 +864,8 @@ struct JettyView {
                            combine_lane_table_offset(lane, kNumAICores, kNumRanks);
         const auto channel = reinterpret_cast<__gm__ const ChannelEntity*>(asc_load_dev(table + core_idx));
         assert(channel->sqNum > 0 && channel->cqNum > 0);
-        const auto* sq = &reinterpret_cast<__gm__ const HcommSqContext*>(
-            __builtin_bit_cast(uintptr_t, channel->sqContextAddr))[0].contextInfo.ubJfs;
-        const auto* cq = &reinterpret_cast<__gm__ const HcommCqContext*>(
-            __builtin_bit_cast(uintptr_t, channel->cqContextAddr))[0].contextInfo.ubJfc;
+        const auto* sq = &reinterpret_cast<__gm__ const SqContext*>(channel->sqContextAddr)[0].contextInfo.ubJfs;
+        const auto* cq = &reinterpret_cast<__gm__ const CqContext*>(channel->cqContextAddr)[0].contextInfo.ubJfc;
         state->sq = sq->sqVa;
         state->sq_head = sq->headAddr;
         state->sq_doorbell = sq->dbVa;
@@ -790,10 +894,10 @@ struct JettyView {
             }
             const auto peer_channel = reinterpret_cast<__gm__ const ChannelEntity*>(handle);
             assert(peer_channel->remoteBufferNum == 1);
-            const auto* remote = &reinterpret_cast<__gm__ const HcommRegedBufferEntity*>(
-                __builtin_bit_cast(uintptr_t, peer_channel->remoteBufferAddr))[0].bufferInfo.rma;
-            const auto* context = &reinterpret_cast<__gm__ const HcommSqContext*>(
-                __builtin_bit_cast(uintptr_t, peer_channel->sqContextAddr))[0].contextInfo.ubJfs;
+            const auto* remote = &reinterpret_cast<__gm__ const RegedBufferEntity*>(
+                peer_channel->remoteBufferAddr)[0].bufferInfo.rma;
+            const auto* context = &reinterpret_cast<__gm__ const SqContext*>(
+                peer_channel->sqContextAddr)[0].contextInfo.ubJfs;
             assert(remote->addr != 0 && remote->size != 0);
             peer.tp_token = static_cast<uint64_t>(context->tpID) | (1ULL << 24) |
                             (static_cast<uint64_t>(remote->protectionInfo.memInfo.ub.tokenId) << 32);
