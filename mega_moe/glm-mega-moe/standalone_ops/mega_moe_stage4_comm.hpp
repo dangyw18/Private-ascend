@@ -55,6 +55,9 @@
 #ifndef TL_S4_COMBINE_URMA
 #define TL_S4_COMBINE_URMA 0
 #endif
+#ifndef TL_S4_SOFT_CLAMP
+#define TL_S4_SOFT_CLAMP 0
+#endif
 
 namespace tl_mega_s4 {
 
@@ -129,6 +132,7 @@ inline constexpr uint32_t kNumSFStages = 4;
 inline constexpr bool kLowLatency = (TL_S4_LOW_LATENCY != 0);
 inline constexpr bool kUseSentinelCombine = (TL_S4_USE_SENTINEL != 0);
 inline constexpr bool kCombineUrma = (TL_S4_COMBINE_URMA != 0);
+inline constexpr bool kSoftClamp = (TL_S4_SOFT_CLAMP != 0);
 inline constexpr bool kSentinel = kLowLatency && kUseSentinelCombine;
 static_assert(!kCombineUrma || kSentinel, "TL_S4_COMBINE_URMA requires TL_S4_LOW_LATENCY and TL_S4_USE_SENTINEL");
 
@@ -1116,6 +1120,16 @@ __simt_callee__ __aicore__ constexpr uint32_t get_src_m_stride(uint32_t num_toke
     } \
 } while (false)
 
+// Dynamic wave-preserving LPT schedule table stored in unused `src_token_metadata` in kLowLatency mode
+struct DynScheduleTable {
+    static constexpr uint32_t kMaxPoolBlocks = 20;
+    static constexpr uint32_t kMaxTasksPerCore = 48;
+    uint32_t ready_magic;  // 0 = not ready, 1 = active, 2 = fallback to static
+    uint32_t num_routed_m_blocks;
+    uint32_t counts[kNumAICoresPerDomain];
+    uint32_t tasks[kNumAICoresPerDomain][kMaxTasksPerCore];
+};
+
 __simt_vf__ __aicore__ __launch_bounds__(kNumDispatchThreads)
 void build_metadata_vf(
     __gm__ uint8_t* buffer,
@@ -1309,6 +1323,97 @@ void build_metadata_vf(
                 s4_min(kNumExpertsPerRank, kNumAICores) * kCountArrivalBit,
             __asc_simt_vf::printf("TL MegaMoE S4 metadata count timeout: rank=%u core=%u packed=0x%x\n",
                                   rank_idx, core_idx, packed_count));
+        if constexpr (false && kLowLatency && (kWs.config.num_src_indices * sizeof(uint64_t) >= sizeof(DynScheduleTable))) {
+            auto* tbl = reinterpret_cast<__gm__ DynScheduleTable*>(kWs.src_token_metadata.get_ptr(buffer));
+            if (core_idx == 0) {
+                const uint32_t num_routed_m_blocks = packed_count & kCountValueMask;
+                const uint32_t num_shared_m_blocks = kHasSharedExperts ? simt_util::cdiv(num_tokens, BLOCK_M) : 0u;
+                constexpr uint32_t kLocalNL1 = kConfig.get_num_linear1_n_blocks() / kNumLocalityDomains;
+                constexpr uint32_t kLocalNL2 = kConfig.get_num_linear2_n_blocks() / kNumLocalityDomains;
+                constexpr uint32_t kLocalNShL1 = kConfig.get_num_shared_linear1_n_blocks() / kNumLocalityDomains;
+                if (num_shared_m_blocks <= 1u &&
+                    num_routed_m_blocks <= DynScheduleTable::kMaxPoolBlocks &&
+                    kLocalNL1 <= kNumAICoresPerDomain &&
+                    kLocalNL2 <= kNumAICoresPerDomain &&
+                    (2u * num_routed_m_blocks + 1u) <= DynScheduleTable::kMaxTasksPerCore) {
+                    uint32_t block_aligned_m[DynScheduleTable::kMaxPoolBlocks];
+                    uint32_t p = 0;
+                    for (uint32_t e = 0; e < kNumExpertsPerRank && p < num_routed_m_blocks; ++e) {
+                        const uint32_t ntok =
+                            asc_ldcg(kWs.expert_src_m_end.get_ptr(buffer, e * kConfig.src_m_end_gm_stride + kConfig.num_ranks - 1)) &
+                            kCountValueMask;
+                        const uint32_t mblks = simt_util::cdiv(ntok, BLOCK_M);
+                        if (mblks == 0) {
+                            continue;
+                        }
+                        const uint32_t nfracs = simt_util::cdiv(ntok, FRAC_MN);
+                        const uint32_t base_fracs = nfracs / mblks;
+                        const uint32_t rem_fracs = nfracs % mblks;
+                        for (uint32_t mb = 0; mb < mblks && p < num_routed_m_blocks; ++mb) {
+                            block_aligned_m[p++] = (base_fracs + (mb < rem_fracs ? 1u : 0u)) * FRAC_MN;
+                        }
+                    }
+                    uint32_t load[kNumAICoresPerDomain];
+                    uint32_t counts[kNumAICoresPerDomain];
+                    uint32_t order[kNumAICoresPerDomain];
+                    for (uint32_t c = 0; c < kNumAICoresPerDomain; ++c) {
+                        load[c] = 0u;
+                        counts[c] = 0u;
+                        order[c] = c;
+                    }
+                    const auto assign_block = [&](uint32_t phase_code, uint32_t pool_blk, uint32_t local_n, uint32_t cost) __aicore__ __simt_callee__ {
+                        for (uint32_t i = 1; i < kNumAICoresPerDomain; ++i) {
+                            const uint32_t key = order[i];
+                            const uint32_t key_load = load[key];
+                            uint32_t j = i;
+                            while (j > 0 && (load[order[j - 1]] > key_load ||
+                                             (load[order[j - 1]] == key_load && order[j - 1] > key))) {
+                                order[j] = order[j - 1];
+                                --j;
+                            }
+                            order[j] = key;
+                        }
+                        for (uint32_t n = 0; n < local_n; ++n) {
+                            const uint32_t c = order[n];
+                            const uint32_t idx = counts[c]++;
+                            asc_stcg(&tbl->tasks[c][idx], (phase_code << 14) | (pool_blk * local_n + n));
+                            load[c] += cost;
+                        }
+                    };
+                    uint32_t l1_p = 0, l2_p = 0;
+                    while (l1_p < num_routed_m_blocks || l2_p < num_routed_m_blocks) {
+                        if (l1_p < num_routed_m_blocks && (l2_p >= num_routed_m_blocks || l1_p < l2_p + 2u)) {
+                            assign_block(0u, l1_p, kLocalNL1, (kConfig.hidden / BLOCK_K) * (block_aligned_m[l1_p] + 32u));
+                            ++l1_p;
+                        } else {
+                            assign_block(1u, l2_p, kLocalNL2,
+                                         (kConfig.intermediate_hidden / BLOCK_K) * (block_aligned_m[l2_p] + 32u));
+                            ++l2_p;
+                        }
+                    }
+                    if constexpr (kHasSharedExperts) {
+                        if (num_shared_m_blocks == 1u) {
+                            const uint32_t sh_aligned_m = simt_util::cdiv(num_tokens, FRAC_MN) * FRAC_MN;
+                            assign_block(2u, 0u, kLocalNL2, (kConfig.shared_intermediate_hidden / BLOCK_K) * (sh_aligned_m + 32u));
+                        }
+                    }
+                    for (uint32_t c = 0; c < kNumAICoresPerDomain; ++c) {
+                        asc_stcg(&tbl->counts[c], counts[c]);
+                    }
+                    asc_stcg(&tbl->num_routed_m_blocks, num_routed_m_blocks);
+                    asc_threadfence();
+                    asc_stcg(&tbl->ready_magic, uint32_t{1});
+                } else {
+                    asc_threadfence();
+                    asc_stcg(&tbl->ready_magic, uint32_t{2});
+                }
+            } else {
+                const auto ready_ptr = &tbl->ready_magic;
+                TL_S4_SIMT_WAIT_UNTIL(
+                    asc_ldcg(ready_ptr) != 0,
+                    __asc_simt_vf::printf("TL MegaMoE S4 dyn sched timeout: rank=%u core=%u\n", rank_idx, core_idx));
+            }
+        }
     }
 
     if constexpr (!kLowLatency) {
@@ -1368,6 +1473,8 @@ void build_metadata_vf(
 
 struct LinearTaskState {
     uint32_t task_base[4]{0, 0, 0, 0};
+    uint32_t dyn_cursor = 0;
+    uint32_t dyn_count = ~uint32_t{0};
 };
 
 struct ExpertCursor {
@@ -1413,6 +1520,7 @@ struct ExpertCursor {
 
 template <bool kSkipShared = false>
 __aicore__ inline uint32_t take_linear_task(
+    __gm__ uint8_t* buffer,
     uint32_t num_shared_tokens,
     uint32_t num_routed_m_blocks,
     LinearTaskState& state,
@@ -1446,21 +1554,57 @@ __aicore__ inline uint32_t take_linear_task(
         BlockPhase phase;
         if (!kSkipShared && shared_l1_base < num_shared_l1_tasks) {
             phase = BlockPhase::kSharedLinear1;
-        } else if (!kSkipShared && metadata_ready && shared_l2_base < num_shared_l2_tasks &&
-                   (!kLowLatency || (l1_base >= num_l1_tasks && l2_base >= num_l2_tasks))) {
-            phase = BlockPhase::kSharedLinear2;
         } else {
-            block_phase = metadata_ready ? BlockPhase::kDone : BlockPhase::kNone;
-            if (!metadata_ready || (l1_base >= num_l1_tasks && l2_base >= num_l2_tasks)) {
-                return ~uint32_t{0};
+            if constexpr (false && kLowLatency && (kWs.config.num_src_indices * sizeof(uint64_t) >= sizeof(DynScheduleTable))) {
+                if (!metadata_ready) {
+                    block_phase = BlockPhase::kNone;
+                    return ~uint32_t{0};
+                }
+                auto* tbl = reinterpret_cast<__gm__ DynScheduleTable*>(kWs.src_token_metadata.get_ptr(buffer));
+                if (state.dyn_count == ~uint32_t{0}) {
+                    const uint32_t magic = asc_load_dev(&tbl->ready_magic);
+                    state.dyn_count = (magic == 1u) ? asc_load_dev(&tbl->counts[local_core_idx]) : 0xfffffffeu;
+                    state.dyn_cursor = 0u;
+                }
+                if (state.dyn_count != 0xfffffffeu) {
+                    while (state.dyn_cursor < state.dyn_count) {
+                        const uint32_t packed = asc_load_dev(&tbl->tasks[local_core_idx][state.dyn_cursor++]);
+                        const uint32_t phase_code = packed >> 14;
+                        const uint32_t local_task_idx = packed & 0x3fffu;
+                        if constexpr (kSkipShared) {
+                            if (phase_code == 2u) {
+                                continue;
+                            }
+                        }
+                        const uint32_t phase_idx = (phase_code == 0u) ? 0u : ((phase_code == 1u) ? 1u : 3u);
+                        block_phase = (phase_code == 0u)
+                            ? BlockPhase::kLinear1
+                            : ((phase_code == 1u) ? BlockPhase::kLinear2 : BlockPhase::kSharedLinear2);
+                        const uint32_t local_n = num_local_n_blocks[phase_idx];
+                        const uint32_t pool_block_idx = local_task_idx / local_n;
+                        const uint32_t n_block_idx = domain_idx * local_n + local_task_idx % local_n;
+                        return pool_block_idx * (local_n * kNumLocalityDomains) + n_block_idx;
+                    }
+                    block_phase = BlockPhase::kDone;
+                    return ~uint32_t{0};
+                }
             }
-            bool is_linear1 = l2_base >= num_l2_tasks;
-            if (!is_linear1 && l1_base < num_l1_tasks) {
-                const uint32_t required_linear1_task_end =
-                    cdiv(s4_min(l2_base + kNumAICoresPerDomain, num_l2_tasks), num_local_n_blocks[1]) * num_local_n_blocks[0];
-                is_linear1 = l1_base < required_linear1_task_end + (kLowLatency ? 2u * num_local_n_blocks[0] : kNumAICoresPerDomain);
+            if (!kSkipShared && metadata_ready && shared_l2_base < num_shared_l2_tasks &&
+                (!kLowLatency || (l1_base >= num_l1_tasks && l2_base >= num_l2_tasks))) {
+                phase = BlockPhase::kSharedLinear2;
+            } else {
+                block_phase = metadata_ready ? BlockPhase::kDone : BlockPhase::kNone;
+                if (!metadata_ready || (l1_base >= num_l1_tasks && l2_base >= num_l2_tasks)) {
+                    return ~uint32_t{0};
+                }
+                bool is_linear1 = l2_base >= num_l2_tasks;
+                if (!is_linear1 && l1_base < num_l1_tasks) {
+                    const uint32_t required_linear1_task_end =
+                        cdiv(s4_min(l2_base + kNumAICoresPerDomain, num_l2_tasks), num_local_n_blocks[1]) * num_local_n_blocks[0];
+                    is_linear1 = l1_base < required_linear1_task_end + (kLowLatency ? 2u * num_local_n_blocks[0] : kNumAICoresPerDomain);
+                }
+                phase = is_linear1 ? BlockPhase::kLinear1 : BlockPhase::kLinear2;
             }
-            phase = is_linear1 ? BlockPhase::kLinear1 : BlockPhase::kLinear2;
         }
 
         const uint32_t phase_offsets[4]{
@@ -1479,6 +1623,159 @@ __aicore__ inline uint32_t take_linear_task(
             const uint32_t pool_block_idx = local_task_idx / local_n;
             const uint32_t n_block_idx = domain_idx * local_n + local_task_idx % local_n;
             return pool_block_idx * (local_n * kNumLocalityDomains) + n_block_idx;
+        }
+    }
+}
+
+// ===========================================================================
+// 6b. Hand-Tuned Linear1 Epilogue VF (2-Row 4-Pair Unrolled, Compile-Time SoftClamp)
+// ===========================================================================
+
+template <bool kApplyRouteWeight, bool kSoftClampFlag, bool kSGLangQuant>
+__simd_vf__ inline void vf_swiglu_quant_fast(
+    __ubuf__ bfloat16_t* input,
+    __ubuf__ float8_e4m3_t* output,
+    __ubuf__ int16_t* output_sf,
+    __ubuf__ float* route_weights,
+    uint32_t valid_m,
+    float activation_clamp) {
+    constexpr uint32_t kNumRowsPerIteration = 2;
+    constexpr uint32_t kNumPairsPerRow = (BLOCK_N / 2) / MX_SF_DIVISOR;
+    constexpr uint32_t kNumPairs = kNumRowsPerIteration * kNumPairsPerRow;
+
+    const vector_bool group_mask_b32 = asc_create_mask_b32(PAT_VL32);
+    const vector_bool pair_mask_b32 = asc_create_mask_b32(PAT_VL64);
+    const auto high_group_mask_b32 = asc_not(group_mask_b32, pair_mask_b32);
+    vector_bfloat16_t zero_bf16;
+    asc_duplicate_scalar(zero_bf16, 0);
+    vector_int32_t arange_b32;
+    vector_uint32_t high_group_idx;
+    asc_arange(arange_b32, 0);
+    asc_add_scalar(high_group_idx, reinterpret_cast<vector_uint32_t&>(arange_b32), MX_SF_DIVISOR / 2, group_mask_b32);
+    vector_uint32_t exponent_mask, inv_scale_bias;
+    asc_duplicate_scalar(exponent_mask, 0x7f800000u);
+    asc_duplicate_scalar(inv_scale_bias, 0x7f000000u);
+
+    vector_float sf_ones, sf_two_over_L, sf_neg_two, sf_L;
+    if constexpr (kSoftClampFlag) {
+        asc_duplicate_scalar(sf_ones, 1.0f);
+        asc_duplicate_scalar(sf_two_over_L, 2.0f / activation_clamp);
+        asc_duplicate_scalar(sf_neg_two, -2.0f);
+        asc_duplicate_scalar(sf_L, activation_clamp);
+    }
+
+    auto gate_ptr = input;
+    auto up_ptr = input + BLOCK_N / 2;
+    auto output_ptr = reinterpret_cast<__ubuf__ uint8_t*>(output);
+
+    for (uint32_t m_idx = 0; m_idx < valid_m; m_idx += kNumRowsPerIteration) {
+        vector_float gate[kNumPairs], up[kNumPairs], value[kNumPairs];
+        #pragma unroll
+        for (uint32_t m_offset = 0; m_offset < kNumRowsPerIteration; ++m_offset) {
+            const uint32_t pair_idx = m_offset * kNumPairsPerRow;
+            vector_bfloat16_t gate_bf16, up_bf16;
+            asc_loadalign_postupdate(gate_bf16, gate_ptr, BLOCK_N);
+            asc_loadalign_postupdate(up_bf16, up_ptr, BLOCK_N);
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(gate[pair_idx]),
+                      reinterpret_cast<vector_bfloat16_t&>(gate[pair_idx + 1]), zero_bf16, gate_bf16);
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(up[pair_idx]),
+                      reinterpret_cast<vector_bfloat16_t&>(up[pair_idx + 1]), zero_bf16, up_bf16);
+        }
+
+        vector_float route_weight[kNumRowsPerIteration];
+        if constexpr (kApplyRouteWeight) {
+            asc_loadalign_brc_postupdate(route_weight[0], route_weights, 1);
+            asc_loadalign_brc_postupdate(route_weight[1], route_weights, 1);
+        }
+
+        #pragma unroll
+        for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++pair_idx) {
+            if constexpr (kSoftClampFlag) {
+                vector_float two_z, denom;
+                asc_mul(two_z, gate[pair_idx], sf_two_over_L, pair_mask_b32);
+                asc_exp(two_z, two_z, pair_mask_b32);
+                asc_add_scalar(two_z, two_z, 1.0f, pair_mask_b32);
+                asc_div(denom, sf_ones, two_z, pair_mask_b32);
+                asc_mul(denom, denom, sf_neg_two, pair_mask_b32);
+                asc_add_scalar(denom, denom, 1.0f, pair_mask_b32);
+                asc_mul(gate[pair_idx], denom, sf_L, pair_mask_b32);
+
+                asc_mul(two_z, up[pair_idx], sf_two_over_L, pair_mask_b32);
+                asc_exp(two_z, two_z, pair_mask_b32);
+                asc_add_scalar(two_z, two_z, 1.0f, pair_mask_b32);
+                asc_div(denom, sf_ones, two_z, pair_mask_b32);
+                asc_mul(denom, denom, sf_neg_two, pair_mask_b32);
+                asc_add_scalar(denom, denom, 1.0f, pair_mask_b32);
+                asc_mul(up[pair_idx], denom, sf_L, pair_mask_b32);
+            } else {
+                asc_min_scalar(gate[pair_idx], gate[pair_idx], activation_clamp, pair_mask_b32);
+                asc_min_scalar(up[pair_idx], up[pair_idx], activation_clamp, pair_mask_b32);
+                asc_max_scalar(up[pair_idx], up[pair_idx], -activation_clamp, pair_mask_b32);
+            }
+            asc_exp_sub(value[pair_idx], reinterpret_cast<vector_float&>(zero_bf16), gate[pair_idx], pair_mask_b32);
+        }
+
+        #pragma unroll
+        for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++pair_idx) {
+            asc_add_scalar(value[pair_idx], value[pair_idx], 1.0f, pair_mask_b32);
+            asc_div(value[pair_idx], gate[pair_idx], value[pair_idx], pair_mask_b32);
+            asc_mul(value[pair_idx], value[pair_idx], up[pair_idx], pair_mask_b32);
+            if constexpr (kApplyRouteWeight) {
+                asc_mul(value[pair_idx], value[pair_idx], route_weight[pair_idx / kNumPairsPerRow], pair_mask_b32);
+            }
+        }
+
+        if constexpr (kSGLangQuant) {
+            const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+            #pragma unroll
+            for (uint32_t i = 0; i < kNumPairs; ++i) {
+                vector_bfloat16_t rounded;
+                asc_float2bfloat16_rn(rounded, value[i], pair_mask_b32, ASC_POSITION_EVEN);
+                asc_bfloat162float(value[i], rounded, mask_b16, ASC_POSITION_EVEN);
+            }
+        }
+
+        #pragma unroll
+        for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++pair_idx) {
+            const uint32_t m_offset = pair_idx / kNumPairsPerRow;
+            const uint32_t sf_pair_idx = pair_idx % kNumPairsPerRow;
+            vector_uint32_t bits[2];
+            asc_abs(reinterpret_cast<vector_float&>(bits[0]), value[pair_idx], pair_mask_b32);
+            asc_reduce_max(bits[1], bits[0], high_group_mask_b32);
+            asc_reduce_max(bits[0], bits[0], group_mask_b32);
+            asc_duplicate(bits[0], bits[0], pair_mask_b32);
+            asc_duplicate(bits[1], bits[1], pair_mask_b32);
+
+            asc_select(bits[0], bits[0], bits[1], group_mask_b32);
+            asc_max_scalar(bits[0], bits[0], 0x38d1b717u, pair_mask_b32);
+            if constexpr (!kSGLangQuant) {
+                asc_add_scalar(bits[0], bits[0], 0x001fffffu, pair_mask_b32);
+            }
+            asc_and(bits[0], bits[0], exponent_mask, pair_mask_b32);
+            asc_add_scalar(reinterpret_cast<vector_int32_t&>(bits[0]),
+                           reinterpret_cast<vector_int32_t&>(bits[0]), -0x04000000, pair_mask_b32);
+            asc_min_scalar(bits[0], bits[0], 0x7f000000u, pair_mask_b32);
+            vector_uint32_t inv_scale_bits;
+            asc_sub(inv_scale_bits, inv_scale_bias, bits[0], pair_mask_b32);
+            asc_mul(value[pair_idx], value[pair_idx], reinterpret_cast<vector_float&>(inv_scale_bits), pair_mask_b32);
+
+            vector_fp8_e4m3fn_t value_fp8;
+            if constexpr (kSGLangQuant) {
+                asc_min_scalar(value[pair_idx], value[pair_idx], 448.0f, pair_mask_b32);
+                asc_max_scalar(value[pair_idx], value[pair_idx], -448.0f, pair_mask_b32);
+            }
+            asc_float2e4m3_rn_sat(value_fp8, value[pair_idx], pair_mask_b32, ASC_DISPERSE_FIRST_QUARTER);
+            asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(output_ptr),
+                                        reinterpret_cast<vector_uint32_t&>(value_fp8), pair_mask_b32);
+            output_ptr += MX_SF_DIVISOR;
+
+            asc_shiftright_scalar(bits[0], bits[0], 23, pair_mask_b32);
+            asc_gather(bits[1], bits[0], high_group_idx);
+            vector_uint8_t packed_sf_half, unused_sf_half;
+            asc_intlv(packed_sf_half, unused_sf_half, reinterpret_cast<vector_uint8_t&>(bits[0]),
+                      reinterpret_cast<vector_uint8_t&>(bits[1]));
+            asc_storealign_1st(output_sf + sf_pair_idx * STORE_BLOCK_M,
+                               reinterpret_cast<vector_int16_t&>(packed_sf_half), m_idx + m_offset);
         }
     }
 }
@@ -1740,6 +2037,186 @@ __simd_vf__ inline void vf_check_sentinel(
     asc_storealign_1st(status, acc0, static_cast<int32_t>(status_idx));
 }
 
+template <uint32_t kHidden>
+__simd_vf__ inline void vf_unpack_bf16_to_f32(__ubuf__ bfloat16_t* src, __ubuf__ float* dst) {
+    constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_bfloat16_t zero_bf16;
+    asc_duplicate_scalar(zero_bf16, 0);
+    auto src_ptr = src;
+    auto dst_ptr = dst;
+    for (uint32_t ch = 0; ch < kHidden; ch += kNumChannelsPerVector) {
+        vector_bfloat16_t v;
+        vector_float f0, f1;
+        asc_loadalign_postupdate(v, src_ptr, kNumChannelsPerVector);
+        asc_intlv(reinterpret_cast<vector_bfloat16_t&>(f0),
+                  reinterpret_cast<vector_bfloat16_t&>(f1), zero_bf16, v);
+        asc_storealign_postupdate(dst_ptr, f0, kNumChannelsPerVector / 2, mask_b32);
+        asc_storealign_postupdate(dst_ptr, f1, kNumChannelsPerVector / 2, mask_b32);
+    }
+}
+
+template <bool kHasShared, bool kCheckSentinel>
+__simd_callee__ inline void combine_reduce_rms_sentinel_f32_vec(
+    __ubuf__ bfloat16_t* inputs,
+    __ubuf__ float*& sum_f32_ptr,
+    uint32_t channel_idx,
+    uint32_t num_routed,
+    uint32_t num_channels,
+    const vector_bfloat16_t& zero_bf16,
+    vector_uint16_t& smax0,
+    vector_uint16_t& smax1,
+    vector_float& square_sum) {
+    constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+    const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_float sum0, sum1;
+    auto input_ptr = inputs + channel_idx;
+    if (num_routed > 0) {
+        vector_bfloat16_t first;
+        asc_loadalign_postupdate(first, input_ptr, num_channels);
+        if constexpr (kCheckSentinel) {
+            asc_max(smax0, smax0, reinterpret_cast<vector_uint16_t&>(first), mask_b16);
+        }
+        asc_intlv(reinterpret_cast<vector_bfloat16_t&>(sum0),
+                  reinterpret_cast<vector_bfloat16_t&>(sum1), zero_bf16, first);
+        uint32_t r = 1;
+        for (; r + 1 < num_routed; r += 2) {
+            vector_bfloat16_t va, vb;
+            vector_float f0, f1, g0, g1;
+            asc_loadalign_postupdate(va, input_ptr, num_channels);
+            asc_loadalign_postupdate(vb, input_ptr, num_channels);
+            if constexpr (kCheckSentinel) {
+                asc_max(smax1, smax1, reinterpret_cast<vector_uint16_t&>(va), mask_b16);
+                asc_max(smax0, smax0, reinterpret_cast<vector_uint16_t&>(vb), mask_b16);
+            }
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(f0),
+                      reinterpret_cast<vector_bfloat16_t&>(f1), zero_bf16, va);
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(g0),
+                      reinterpret_cast<vector_bfloat16_t&>(g1), zero_bf16, vb);
+            asc_add(sum0, sum0, f0, mask_b32);
+            asc_add(sum1, sum1, f1, mask_b32);
+            asc_add(sum0, sum0, g0, mask_b32);
+            asc_add(sum1, sum1, g1, mask_b32);
+        }
+        if (r < num_routed) {
+            vector_bfloat16_t v;
+            vector_float v0, v1;
+            asc_loadalign_postupdate(v, input_ptr, num_channels);
+            if constexpr (kCheckSentinel) {
+                asc_max(smax1, smax1, reinterpret_cast<vector_uint16_t&>(v), mask_b16);
+            }
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(v0),
+                      reinterpret_cast<vector_bfloat16_t&>(v1), zero_bf16, v);
+            asc_add(sum0, sum0, v0, mask_b32);
+            asc_add(sum1, sum1, v1, mask_b32);
+        }
+    } else {
+        asc_duplicate_scalar(sum0, 0.0f);
+        asc_duplicate_scalar(sum1, 0.0f);
+    }
+    if constexpr (kHasShared) {
+        vector_bfloat16_t sh;
+        vector_float sh0, sh1;
+        asc_loadalign(sh, input_ptr);
+        asc_intlv(reinterpret_cast<vector_bfloat16_t&>(sh0),
+                  reinterpret_cast<vector_bfloat16_t&>(sh1), zero_bf16, sh);
+        asc_add(sum0, sum0, sh0, mask_b32);
+        asc_add(sum1, sum1, sh1, mask_b32);
+    }
+    // Preserve exact BF16-rounded sum semantics, store directly as FP32 to avoid re-unpack in vf_rms_norm_f32
+    vector_bfloat16_t output0, output1;
+    asc_float2bfloat16_rn(output0, sum0, mask_b32, ASC_POSITION_EVEN);
+    asc_float2bfloat16_rn(output1, sum1, mask_b32, ASC_POSITION_EVEN);
+    asc_bfloat162float(sum0, output0, mask_b16, ASC_POSITION_EVEN);
+    asc_bfloat162float(sum1, output1, mask_b16, ASC_POSITION_EVEN);
+    asc_storealign_postupdate(sum_f32_ptr, sum0, kNumChannelsPerVector / 2, mask_b32);
+    asc_storealign_postupdate(sum_f32_ptr, sum1, kNumChannelsPerVector / 2, mask_b32);
+    asc_mul(sum0, sum0, sum0, mask_b32);
+    asc_add(square_sum, square_sum, sum0, mask_b32);
+    asc_mul(sum1, sum1, sum1, mask_b32);
+    asc_add(square_sum, square_sum, sum1, mask_b32);
+}
+
+template <bool kHasShared, bool kCheck512BOnly>
+__simd_vf__ inline void vf_combine_reduce_rms_sentinel_f32(
+    __ubuf__ bfloat16_t* inputs,
+    __ubuf__ float* sum_f32,
+    uint32_t num_routed,
+    uint32_t num_channels,
+    __ubuf__ float* row_square_sum,
+    __ubuf__ uint16_t* status) {
+    constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+    const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_bfloat16_t zero_bf16;
+    asc_duplicate_scalar(zero_bf16, 0);
+    vector_uint16_t smax0, smax1;
+    asc_duplicate_scalar(smax0, uint16_t{0});
+    asc_duplicate_scalar(smax1, uint16_t{0});
+    vector_float square_sum;
+    asc_duplicate_scalar(square_sum, 0.0f);
+    auto sum_f32_ptr = sum_f32;
+    if constexpr (kCheck512BOnly) {
+        for (uint32_t ch = 0; ch < num_channels; ch += 2 * kNumChannelsPerVector) {
+            combine_reduce_rms_sentinel_f32_vec<kHasShared, false>(
+                inputs, sum_f32_ptr, ch, num_routed, num_channels, zero_bf16, smax0, smax1, square_sum);
+            combine_reduce_rms_sentinel_f32_vec<kHasShared, true>(
+                inputs, sum_f32_ptr, ch + kNumChannelsPerVector, num_routed, num_channels, zero_bf16, smax0, smax1, square_sum);
+        }
+    } else {
+        for (uint32_t ch = 0; ch < num_channels; ch += kNumChannelsPerVector) {
+            combine_reduce_rms_sentinel_f32_vec<kHasShared, true>(
+                inputs, sum_f32_ptr, ch, num_routed, num_channels, zero_bf16, smax0, smax1, square_sum);
+        }
+    }
+    asc_storealign(row_square_sum, square_sum, mask_b32);
+    asc_max(smax0, smax0, smax1, mask_b16);
+    asc_reduce_max(smax0, smax0, mask_b16);
+    asc_storealign_1st(status, smax0, 0);
+}
+
+template <uint32_t kHidden>
+__simd_vf__ inline void vf_rms_norm_f32(
+    __ubuf__ float* sum_f32,
+    __ubuf__ float* weight_f32,
+    __ubuf__ bfloat16_t* out_bf16,
+    float rms_eps,
+    __ubuf__ float* row_square_sum) {
+    constexpr uint32_t kVecF32 = sizeof(vector_float) / sizeof(float);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_float inv_rms, one;
+    asc_loadalign(inv_rms, row_square_sum);
+    asc_reduce_sum(inv_rms, inv_rms, mask_b32);
+    asc_duplicate(inv_rms, inv_rms, mask_b32);
+    asc_duplicate_scalar(one, 1.0f, mask_b32);
+    asc_mul_scalar(inv_rms, inv_rms, 1.0f / kHidden, mask_b32);
+    asc_add_scalar(inv_rms, inv_rms, rms_eps, mask_b32);
+    asc_sqrt(inv_rms, inv_rms, mask_b32);
+    asc_div(inv_rms, one, inv_rms, mask_b32);
+    auto s_ptr = sum_f32;
+    auto w_ptr = weight_f32;
+    auto o_ptr = out_bf16;
+    for (uint32_t ch = 0; ch < kHidden; ch += 2 * kVecF32) {
+        vector_float v0, v1, w0, w1;
+        vector_bfloat16_t p0, p1;
+        asc_loadalign_postupdate(v0, s_ptr, kVecF32);
+        asc_loadalign_postupdate(v1, s_ptr, kVecF32);
+        asc_loadalign_postupdate(w0, w_ptr, kVecF32);
+        asc_loadalign_postupdate(w1, w_ptr, kVecF32);
+        asc_mul(v0, v0, inv_rms, mask_b32);
+        asc_mul(v1, v1, inv_rms, mask_b32);
+        asc_mul(v0, v0, w0, mask_b32);
+        asc_mul(v1, v1, w1, mask_b32);
+        asc_float2bfloat16_rn(p0, v0, mask_b32, ASC_POSITION_EVEN);
+        asc_float2bfloat16_rn(p1, v1, mask_b32, ASC_POSITION_EVEN);
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(o_ptr), reinterpret_cast<vector_float&>(p0), mask_b32);
+        o_ptr += kVecF32;
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(o_ptr), reinterpret_cast<vector_float&>(p1), mask_b32);
+        o_ptr += kVecF32;
+    }
+}
+
 template <bool kHasShared>
 __simd_vf__ inline void vf_combine_reduce_rms_sentinel(
     __ubuf__ bfloat16_t* inputs,
@@ -1992,6 +2469,8 @@ struct CombineReduceState {
     uint32_t token_idx = 0;
     uint32_t channel_idx = 0;
     uint32_t stage_idx = 0;
+    uint32_t out_stage = 0;
+    uint32_t speculative = 1;
     uint32_t num_remaining_tokens = 0;
     uint32_t shared_output_ready = 0;
     uint32_t blocking_rank_idx = 0;
@@ -1999,6 +2478,12 @@ struct CombineReduceState {
     uint64_t combine_ready_prefix[kWs.config.num_ranks]{};
     uint32_t reduced_token_mask[cdiv(kWs.config.num_max_tokens_per_rank, kNumAIVs * kNumBitsPerWord)]{};
 };
+
+inline constexpr bool kCanFastRMSNormSentinel =
+    kLowLatency && kHasRMSNorm && kUseSentinelCombine &&
+    (kWs.config.num_topk + (kHasSharedExperts ? 1u : 0u) < 32u) &&
+    (256u + (kWs.config.num_topk + (kHasSharedExperts ? 1u : 0u)) * kWs.config.hidden * sizeof(bfloat16_t) +
+     2u * kWs.config.hidden * sizeof(float) + 256u + 2u * kWs.config.hidden * sizeof(bfloat16_t) <= UBSizeBytes);
 
 __aicore__ constexpr uint32_t combine_meta_row_bytes() {
     return aligned(static_cast<uint32_t>(kWs.config.num_topk * sizeof(uint32_t)), kDataBlockBytes);
@@ -2441,6 +2926,7 @@ __aicore__ inline bool advance_combine_reduce(
         if (state.channel_idx == 0) {
             uint64_t valid_routed = 0;
             uint64_t metadata = 0;
+            const bool do_tail_probe = true;
             for (uint32_t topk_slot_idx = 0; topk_slot_idx < kConfig.num_topk; ++topk_slot_idx) {
                 const uint32_t token_topk_idx = token_idx * kConfig.num_topk + topk_slot_idx;
                 if (topk_slot_idx == 0 || token_topk_idx % 2 == 0) {
@@ -2450,12 +2936,14 @@ __aicore__ inline bool advance_combine_reduce(
                 if (dst_metadata == ~uint32_t{0}) {
                     all_routes_valid = false;
                 } else if constexpr (kSentinel) {
-                    const auto row_ptr = combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden;
-                    const auto tail_ptr = reinterpret_cast<__gm__ uint64_t*>(row_ptr + kConfig.hidden) - 1;
-                    if (asc_load_dev(tail_ptr) == kCombineSentinelU64) {
-                        state.blocking_rank_idx = dst_metadata >> 24;
-                        state.token_idx = next_token_idx;
-                        return false;
+                    if (do_tail_probe) {
+                        const auto row_ptr = combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden;
+                        const auto tail_ptr = reinterpret_cast<__gm__ uint64_t*>(row_ptr + kConfig.hidden) - 1;
+                        if (asc_load_dev(tail_ptr) == kCombineSentinelU64) {
+                            state.blocking_rank_idx = dst_metadata >> 24;
+                            state.token_idx = next_token_idx;
+                            return false;
+                        }
                     }
                     valid_routed |= 1ull << topk_slot_idx;
                 } else if (!is_route_ready(dst_metadata)) {
@@ -2468,8 +2956,72 @@ __aicore__ inline bool advance_combine_reduce(
             }
         }
 
-        // Fast single-chunk fused RMSNorm + Sentinel path (1 2D MTE2 burst + 1 fused SIMD pass + 0 extra loads!)
-        if constexpr (kSentinel && kFinalCombine && kHasRMSNorm) {
+        // Ultra-fast single-chunk fused RMSNorm + 512B URMA Sentinel + Pre-Unpacked FP32 Weight + Double-Buffered Output
+        if constexpr (kCanFastRMSNormSentinel && kFinalCombine) {
+            constexpr uint64_t kRoutedMask64 = (1ull << kConfig.num_topk) - 1ull;
+            constexpr uint64_t kRowBytes = kConfig.hidden * sizeof(bfloat16_t);
+            constexpr uint64_t kRouteStrideBytes = static_cast<uint64_t>(kConfig.num_max_tokens_per_rank) * kRowBytes;
+            constexpr bool kCheck512BOnly = kCombineUrma && (kRowBytes % 512 == 0);
+            constexpr uint32_t kInputsEnd = kSentinelHeaderBytes + kNumCombineInputs * kConfig.hidden * sizeof(bfloat16_t);
+            constexpr ub_ptr<float> ub_sum_f32(1, kConfig.hidden, kInputsEnd);
+            constexpr ub_ptr<float> ub_weight_f32(1, kConfig.hidden, ub_sum_f32.offset(1));
+            constexpr ub_ptr<float> ub_sq_fast(1, sizeof(vector_float) / sizeof(float), ub_weight_f32.offset(1));
+            constexpr ub_ptr<bfloat16_t> ub_out_fast(1, kConfig.hidden, ub_sq_fast.offset(1));
+
+            wait<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, 0);
+            const auto ub_inputs = ub_reduce_inputs[0].ptr();
+            uint32_t num_routed = 0;
+            if (state.active_routed_mask == kRoutedMask64) {
+                copy_gm_to_ub(ub_inputs, combine_input + kConfig.get_combine_m_idx(0, token_idx) * kConfig.hidden,
+                              kConfig.num_topk, kConfig.hidden, kRouteStrideBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                num_routed = kConfig.num_topk;
+            } else {
+                for (uint64_t m = state.active_routed_mask; m != 0; m &= m - 1ull) {
+                    const uint32_t topk_slot_idx = static_cast<uint32_t>(asc_ffz(~m));
+                    copy_gm_to_ub(ub_inputs + num_routed * kConfig.hidden,
+                                  combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden,
+                                  1, kConfig.hidden, kRowBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                    ++num_routed;
+                }
+            }
+            if constexpr (kHasSharedExperts) {
+                copy_gm_to_ub(ub_inputs + num_routed * kConfig.hidden,
+                              shared_output + static_cast<uint64_t>(token_idx) * kConfig.hidden,
+                              1, kConfig.hidden, kRowBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+            }
+            notify<PIPE_MTE2, PIPE_V>(kReduceFull, 0);
+            wait<PIPE_MTE2, PIPE_V>(kReduceFull, 0);
+            vf_combine_reduce_rms_sentinel_f32<kHasSharedExperts, kCheck512BOnly>(
+                ub_inputs, ub_sum_f32.ptr(), num_routed, kConfig.hidden, ub_sq_fast.ptr(), ub_sentinel_status);
+            notify<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, 0);
+            notify<PIPE_V, PIPE_S>(kSentinelChecked, 0);
+            wait<PIPE_V, PIPE_S>(kSentinelChecked, 0);
+            if (reinterpret_cast<__ubuf__ volatile uint16_t*>(ub_sentinel_status)[0] == kCombineSentinelBF16) {
+                state.speculative = 0u;
+                state.token_idx = next_token_idx;
+                return false;
+            }
+            const uint32_t os = state.out_stage;
+            state.out_stage = os ^ 1u;
+            wait<PIPE_MTE3, PIPE_V>(kOutputRowEmpty, os);
+            vf_rms_norm_f32<kConfig.hidden>(ub_sum_f32.ptr(), ub_weight_f32.ptr(), ub_out_fast[os].ptr(), rms_eps, ub_sq_fast.ptr());
+            notify<PIPE_V, PIPE_MTE3>(kReduceOutputFull, os);
+            wait<PIPE_V, PIPE_MTE3>(kReduceOutputFull, os);
+            copy_ub_to_gm(output + static_cast<uint64_t>(token_idx) * kConfig.hidden,
+                          ub_out_fast[os].ptr(), 1, kConfig.hidden, kRowBytes,
+                          asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+            notify<PIPE_MTE3, PIPE_V>(kOutputRowEmpty, os);
+            state.speculative = 1u;
+            state.token_idx = next_token_idx;
+            state.reduced_token_mask[word_idx] |= token_bit;
+            --state.num_remaining_tokens;
+            if (--num_steps == 0) {
+                return state.num_remaining_tokens == 0;
+            }
+            continue;
+        }
+        // Fallback single-chunk fused RMSNorm + Sentinel path
+        if constexpr (kSentinel && kFinalCombine && kHasRMSNorm && !kCanFastRMSNormSentinel) {
             if (num_chunk_channels == kConfig.hidden) {
                 constexpr uint64_t kRoutedMask64 = (1ull << kConfig.num_topk) - 1ull;
                 constexpr uint64_t kRowBytes = kConfig.hidden * sizeof(bfloat16_t);
@@ -2649,10 +3201,23 @@ __aicore__ inline void combine_reduce_final(
     static_assert(ub_reduce_inputs.shape_n > 0, "Combine UB overflow");
     if constexpr (kHasRMSNorm) {
         constexpr uint32_t kWeightBytes = kConfig.hidden * sizeof(bfloat16_t);
-        constexpr ub_ptr<bfloat16_t> ub_weight(1, kConfig.hidden, UBSizeBytes - 2 * kWeightBytes - sizeof(vector_float));
-        copy_gm_to_ub(ub_weight, rms_weight, kWeightBytes);
-        notify<PIPE_MTE2, PIPE_V>(kReduceFull);
-        wait<PIPE_MTE2, PIPE_V>(kReduceFull);
+        if constexpr (kCanFastRMSNormSentinel) {
+            constexpr uint32_t kInputsEnd = kSentinelHeaderBytes + kNumCombineInputs * kConfig.hidden * sizeof(bfloat16_t);
+            constexpr ub_ptr<float> ub_sum_f32(1, kConfig.hidden, kInputsEnd);
+            constexpr ub_ptr<float> ub_weight_f32(1, kConfig.hidden, ub_sum_f32.offset(1));
+            constexpr ub_ptr<float> ub_sq_fast(1, sizeof(vector_float) / sizeof(float), ub_weight_f32.offset(1));
+            constexpr ub_ptr<bfloat16_t> ub_out_fast(1, kConfig.hidden, ub_sq_fast.offset(1));
+            copy_gm_to_ub(ub_out_fast[0], rms_weight, kWeightBytes);
+            notify<PIPE_MTE2, PIPE_V>(kReduceFull);
+            wait<PIPE_MTE2, PIPE_V>(kReduceFull);
+            vf_unpack_bf16_to_f32<kConfig.hidden>(ub_out_fast[0].ptr(), ub_weight_f32.ptr());
+            notify<PIPE_MTE3, PIPE_V>(kOutputRowEmpty, 1);
+        } else {
+            constexpr ub_ptr<bfloat16_t> ub_weight(1, kConfig.hidden, UBSizeBytes - 2 * kWeightBytes - sizeof(vector_float));
+            copy_gm_to_ub(ub_weight, rms_weight, kWeightBytes);
+            notify<PIPE_MTE2, PIPE_V>(kReduceFull);
+            wait<PIPE_MTE2, PIPE_V>(kReduceFull);
+        }
     }
     constexpr uint32_t kPreloadStages =
         kSentinel
@@ -2844,6 +3409,8 @@ __aicore__ inline void reset_reduce(CombineReduceState& r, uint32_t aiv_idx, uin
     r.token_idx = aiv_idx;
     r.channel_idx = 0;
     r.stage_idx = 0;
+    r.out_stage = 0;
+    r.speculative = 1;
     r.num_remaining_tokens = num_tokens > aiv_idx ? cdiv(num_tokens - aiv_idx, kNumAIVs) : 0;
     r.shared_output_ready = 0;
     r.blocking_rank_idx = 0;
@@ -2857,17 +3424,36 @@ __aicore__ inline void reset_reduce(CombineReduceState& r, uint32_t aiv_idx, uin
     }
 }
 
-__aicore__ inline void aic_init(int64_t* st_raw) {
+__aicore__ inline void aic_init(int64_t* st_raw, int32_t* aic_stage) {
     auto& st = *reinterpret_cast<AicState*>(st_raw);
     for (uint32_t i = 0; i < 4; ++i) {
         st.schedule.task_base[i] = 0;
     }
+    st.schedule.dyn_cursor = 0;
+    st.schedule.dyn_count = ~uint32_t{0};
     reset_cursor(st.expert_cursors[0]);
     reset_cursor(st.expert_cursors[1]);
     st.num_routed_m_blocks = 0;
     st.metadata_ready = 0;
     st.routed_l1b_initialized = 0;
+    aic_stage[0] = 0;  // s_l1
+    aic_stage[1] = 0;  // s_sf
+    aic_stage[2] = 0;  // s_l0a
+    aic_stage[3] = 0;  // s_l0b
+    aic_stage[4] = 1;  // wait_before_l0a
+    aic_stage[5] = 0;  // l0c_stage
+    aic_stage[6] = 0;  // l1_ub_stage
     asc_set_mmad_direction_n();
+}
+
+__aicore__ inline void aic_reset_l1_stage(int32_t* aic_stage) {
+    aic_stage[0] = 0;
+}
+
+__aicore__ inline void aic_drain_l0c() {
+}
+
+__aicore__ inline void aic_prime_l0c() {
 }
 
 __aicore__ inline int32_t aic_next_task(
@@ -2881,7 +3467,7 @@ __aicore__ inline int32_t aic_next_task(
     while (true) {
         BlockPhase block_phase;
         const uint32_t task_idx = take_linear_task(
-            num_tokens, st.num_routed_m_blocks, st.schedule, core_idx, block_phase, st.metadata_ready != 0);
+            buffer, num_tokens, st.num_routed_m_blocks, st.schedule, core_idx, block_phase, st.metadata_ready != 0);
         if (block_phase == BlockPhase::kDone) {
             out_meta[15] = static_cast<int32_t>(st.num_routed_m_blocks);
             return 0;
@@ -3193,6 +3779,282 @@ __aicore__ inline void aic_copy_l0c_to_ub_m128(
         0);
 }
 
+template <bool kIsLinear1>
+__aicore__ inline void aic_run_gemm_m128_impl(
+    __gm__ uint8_t* buffer,
+    uint32_t rank_idx,
+    uint32_t num_issued,
+    int32_t is_shared,
+    uint32_t valid_m,
+    uint32_t aligned_m,
+    uint32_t pool_blk,
+    uint32_t n_blk,
+    uint32_t w_blk,
+    int32_t sf_reuse,
+    uint32_t in_blk,
+    uint32_t num_sh_m_blks,
+    uint32_t num_l1_n_blks,
+    int32_t reuse_sh,
+    int32_t* aic_stage,
+    __gm__ const fp8_e4_t* src_a,
+    __gm__ const uint16_t* src_sfa,
+    __gm__ const fp8_e4_t* sh_w,
+    __gm__ const uint16_t* w_sf,
+    __ubuf__ bfloat16_t* ub_accum_base,
+    __cbuf__ fp8_e4_t* l1a_0,
+    __cbuf__ fp8_e4_t* l1a_1,
+    __cbuf__ fp8_e4_t* l1a_2,
+    __cbuf__ fp8_e4_t* l1b_0,
+    __cbuf__ fp8_e4_t* l1b_1,
+    __cbuf__ fp8_e4_t* l1b_2,
+    __cbuf__ uint16_t* l1_sfa_0,
+    __cbuf__ uint16_t* l1_sfa_1,
+    __cbuf__ uint16_t* l1_sfa_2,
+    __cbuf__ uint16_t* l1_sfa_3,
+    __cbuf__ uint16_t* l1_sfb_0,
+    __cbuf__ uint16_t* l1_sfb_1,
+    __cbuf__ uint16_t* l1_sfb_2,
+    __cbuf__ uint16_t* l1_sfb_3,
+    __ca__ fp8_e4_t* l0a_0,
+    __ca__ fp8_e4_t* l0a_1,
+    __cb__ fp8_e4_t* l0b_0,
+    __cb__ fp8_e4_t* l0b_1,
+    __cc__ float* l0c_0,
+    __cc__ float* l0c_1) {
+    __cbuf__ fp8_e4_t* const l1a_ptrs[3] = {l1a_0, l1a_1, l1a_2};
+    __cbuf__ fp8_e4_t* const l1b_ptrs[3] = {l1b_0, l1b_1, l1b_2};
+    __cbuf__ uint16_t* const l1_sfa_ptrs[4] = {l1_sfa_0, l1_sfa_1, l1_sfa_2, l1_sfa_3};
+    __cbuf__ uint16_t* const l1_sfb_ptrs[4] = {l1_sfb_0, l1_sfb_1, l1_sfb_2, l1_sfb_3};
+    __ca__ fp8_e4_t* const l0a_ptrs[2] = {l0a_0, l0a_1};
+    __cb__ fp8_e4_t* const l0b_ptrs[2] = {l0b_0, l0b_1};
+    constexpr auto& kConfig = kWs.config;
+    const uint32_t num_k = kIsLinear1
+        ? kConfig.hidden
+        : (is_shared ? kConfig.shared_intermediate_hidden : kConfig.intermediate_hidden);
+    const uint32_t num_k_blks = num_k / BLOCK_K;
+    const uint32_t sf_total = num_k / MX_SF_DIVISOR;
+    const uint32_t in_m0 = in_blk * BLOCK_M;
+    const uint32_t am128 = s4_min(aligned_m, 128u);
+    const uint32_t vm128 = s4_min(valid_m, 128u);
+    const uint32_t m_fr = am128 / FRAC_MN;
+    __gm__ bfloat16_t* const out_gm = is_shared ? kWs.shared_output.get_ptr(buffer) : kWs.routed.output.get_ptr(buffer);
+
+    uint32_t s_l1 = static_cast<uint32_t>(aic_stage[0]);
+    uint32_t s_sf = static_cast<uint32_t>(aic_stage[1]);
+    uint32_t s_l0a = static_cast<uint32_t>(aic_stage[2]);
+    uint32_t s_l0b = static_cast<uint32_t>(aic_stage[3]);
+    uint32_t wait_l0a = static_cast<uint32_t>(aic_stage[4]);
+    const uint32_t l0c_stage = static_cast<uint32_t>(aic_stage[5]);
+    uint32_t l1_ub_stage = static_cast<uint32_t>(aic_stage[6]);
+
+    __cc__ float* const c0 = l0c_0;
+    __cc__ float* const c1 = l0c_1;
+
+    for (uint32_t kb = 0; kb < num_k_blks; ++kb) {
+        const uint32_t k0 = kb * BLOCK_K;
+        const uint32_t sf_pair = kb * 4u;
+        const uint32_t num_cp = s4_min(32u, sf_total - sf_pair);
+        const bool is_sf_load = (kb & 7u) == 0u;
+        const uint32_t ev_sf = 3u + s_sf;
+
+        if (is_shared) {
+            asc_sync_wait(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(s_l1));
+            aic_copy_shared_b_stage(l1b_ptrs[s_l1], 0u, sh_w, w_blk, k0, BLOCK_K, num_k, reuse_sh);
+        }
+        if (is_sf_load) {
+            asc_sync_wait(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(ev_sf));
+            aic_copy_sfb_stage(l1_sfb_ptrs[s_sf], 0u, w_sf, w_blk, sf_pair, num_cp, sf_total, sf_reuse);
+        }
+        if (kb == 0u && (!is_shared || !kIsLinear1)) {
+            aic_wait_input(buffer, rank_idx, is_shared, kIsLinear1 ? 1 : 0, num_sh_m_blks, pool_blk, num_l1_n_blks);
+        }
+        if (!is_shared) {
+            asc_sync_wait(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(s_l1));
+        }
+        aic_copy_a_stage(l1a_ptrs[s_l1], 0u, src_a, in_m0, k0, vm128, BLOCK_K, num_k);
+        asc_sync_notify(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(s_l1));
+
+        if (is_sf_load) {
+            if constexpr (kIsLinear1) {
+                aic_copy_sfa_row_stage(l1_sfa_ptrs[s_sf], 0u, src_sfa, in_m0, sf_pair, vm128, num_cp, sf_total);
+            } else {
+                aic_copy_sfa_col_stage(l1_sfa_ptrs[s_sf], 0u, src_sfa, in_blk, sf_pair, vm128, num_cp, sf_total);
+            }
+            asc_sync_notify(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(ev_sf));
+        }
+
+        asc_sync_wait(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(s_l1));
+
+        const uint32_t sf_in = (kb & 7u) * 4u;
+        const bool is_first_k = (kb == 0u);
+        const bool is_last_k = (kb == num_k_blks - 1u);
+
+        if (wait_l0a) {
+            asc_sync_wait(PIPE_M, PIPE_MTE1, static_cast<event_t>(s_l0b));
+        }
+        aic_load_l0a_m128_stage(l0a_ptrs[s_l0a], 0u, l1a_ptrs[s_l1], 0u, l1_sfa_ptrs[s_sf], 0u, m_fr, sf_in, is_sf_load ? 1 : 0, ev_sf);
+        if (!is_shared) {
+            asc_sync_notify(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(s_l1));
+            wait_intra<PIPE_MTE1, 0>(kL1BFull, s_l1);
+        }
+
+        // n_sub == 0 (cols 0..127)
+        if (!wait_l0a) {
+            asc_sync_wait(PIPE_M, PIPE_MTE1, static_cast<event_t>(s_l0b));
+        }
+        {
+            __ca__ fp8_e4_t* const l0a = l0a_ptrs[s_l0a];
+            __cb__ fp8_e4_t* const l0b = l0b_ptrs[s_l0b];
+            __cbuf__ fp8_e4_t* const l1b = l1b_ptrs[s_l1];
+            __cbuf__ uint16_t* const l1_sfb = l1_sfb_ptrs[s_sf];
+            asc_copy_l12l0b(l0b, l1b, 0, 0, 8, 8, 16, 8);
+            asc_copy_l12l0b_mx(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(l0b)) / 16u,
+                               reinterpret_cast<__cbuf__ fp8_e8m0_t*>(l1_sfb), 0, sf_in, 8, 4, 32, 4);
+            asc_sync_notify(PIPE_MTE1, PIPE_M, static_cast<event_t>(s_l0b));
+            asc_sync_wait(PIPE_MTE1, PIPE_M, static_cast<event_t>(s_l0b));
+            asc_mmad_mx(c0, l0a, l0b, am128, 256, 128,
+                        is_last_k ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP,
+                        true, false, is_first_k);
+            asc_sync_notify(PIPE_M, PIPE_MTE1, static_cast<event_t>(s_l0b));
+        }
+        s_l0b ^= 1u;
+
+        if (is_last_k) {
+            if constexpr (kIsLinear1) {
+                wait_intra<PIPE_FIX, 1>(kLinear1Empty, l1_ub_stage);
+                __ubuf__ bfloat16_t* const ub_dst = ub_accum_base + static_cast<uint64_t>(l1_ub_stage) * (STORE_BLOCK_M * BLOCK_N);
+                asc_set_l0c_copy_nz_para(1, 0, 0);
+                asc_copy_l0c2ub(ub_dst, c0, 128, vm128, BLOCK_N, am128, 1,
+                                static_cast<asc_dual_dst_mode>(0), asc_unit_flag_mode::ENABLE_UPDATE,
+                                static_cast<asc_quant_mode>(16), asc_relu_pre_mode::NONE, false, true, false, false);
+            } else {
+                if (!is_shared) {
+                    aic_wait_ring_output(buffer, rank_idx, num_sh_m_blks, pool_blk);
+                }
+                const uint32_t fix_s = num_issued & 1u;
+                wait_intra<PIPE_FIX, 1>(kLinear2Empty, fix_s);
+                __gm__ bfloat16_t* const dst0 =
+                    out_gm + static_cast<uint64_t>(in_m0) * kConfig.hidden + static_cast<uint64_t>(n_blk) * BLOCK_N;
+                asc_set_l0c2gm_nz2nd(1, 0, 0);
+                asc_copy_l0c2gm(dst0, c0, 128, vm128, kConfig.hidden, am128,
+                                asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_unit_flag_mode::ENABLE_UPDATE,
+                                static_cast<asc_quant_mode>(16), asc_relu_pre_mode::NONE, false, true, false, false);
+            }
+        }
+
+        // n_sub == 1 (cols 128..255)
+        asc_sync_wait(PIPE_M, PIPE_MTE1, static_cast<event_t>(s_l0b));
+        {
+            __ca__ fp8_e4_t* const l0a = l0a_ptrs[s_l0a];
+            __cb__ fp8_e4_t* const l0b = l0b_ptrs[s_l0b];
+            __cbuf__ fp8_e4_t* const l1b = l1b_ptrs[s_l1];
+            __cbuf__ uint16_t* const l1_sfb = l1_sfb_ptrs[s_sf];
+            asc_copy_l12l0b(l0b, l1b, 8, 0, 8, 8, 16, 8);
+            asc_copy_l12l0b_mx(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(l0b)) / 16u,
+                               reinterpret_cast<__cbuf__ fp8_e8m0_t*>(l1_sfb), 8, sf_in, 8, 4, 32, 4);
+            asc_sync_notify(PIPE_MTE1, PIPE_M, static_cast<event_t>(s_l0b));
+            asc_sync_wait(PIPE_MTE1, PIPE_M, static_cast<event_t>(s_l0b));
+            asc_mmad_mx(c1, l0a, l0b, am128, 256, 128,
+                        is_last_k ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP,
+                        true, false, is_first_k);
+            asc_sync_notify(PIPE_M, PIPE_MTE1, static_cast<event_t>(s_l0b));
+        }
+        s_l0b ^= 1u;
+
+        if (is_last_k) {
+            if constexpr (kIsLinear1) {
+                __ubuf__ bfloat16_t* const ub_dst =
+                    ub_accum_base + static_cast<uint64_t>(l1_ub_stage) * (STORE_BLOCK_M * BLOCK_N) + 128u;
+                asc_set_l0c_copy_nz_para(1, 0, 0);
+                asc_copy_l0c2ub(ub_dst, c1, 128, vm128, BLOCK_N, am128, 1,
+                                static_cast<asc_dual_dst_mode>(0), asc_unit_flag_mode::ENABLE_UPDATE,
+                                static_cast<asc_quant_mode>(16), asc_relu_pre_mode::NONE, false, true, false, false);
+                notify_intra<PIPE_FIX, 1>(kLinear1Full, l1_ub_stage);
+                l1_ub_stage ^= 1u;
+            } else {
+                const uint32_t fix_s = num_issued & 1u;
+                __gm__ bfloat16_t* const dst1 =
+                    out_gm + static_cast<uint64_t>(in_m0) * kConfig.hidden + static_cast<uint64_t>(n_blk) * BLOCK_N + 128u;
+                asc_set_l0c2gm_nz2nd(1, 0, 0);
+                asc_copy_l0c2gm(dst1, c1, 128, vm128, kConfig.hidden, am128,
+                                asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, asc_unit_flag_mode::ENABLE_UPDATE,
+                                static_cast<asc_quant_mode>(16), asc_relu_pre_mode::NONE, false, true, false, false);
+                notify_intra<PIPE_FIX, 1>(kLinear2Full, fix_s);
+            }
+        }
+
+        wait_l0a = 0u;
+        s_l0a ^= 1u;
+
+        if (!is_shared) {
+            notify_intra<PIPE_MTE1, 0>(kL1BEmpty, s_l1);
+        } else {
+            asc_sync_notify(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(s_l1));
+        }
+        s_l1 = (s_l1 == 2u) ? 0u : (s_l1 + 1u);
+        if (((kb & 7u) == 7u) || is_last_k) {
+            asc_sync_notify(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(ev_sf));
+            s_sf = (s_sf + 1u) & 3u;
+        }
+    }
+
+    aic_stage[0] = static_cast<int32_t>(s_l1);
+    aic_stage[1] = static_cast<int32_t>(s_sf);
+    aic_stage[2] = static_cast<int32_t>(s_l0a);
+    aic_stage[3] = static_cast<int32_t>(s_l0b);
+    aic_stage[4] = static_cast<int32_t>(wait_l0a);
+    aic_stage[5] = static_cast<int32_t>(l0c_stage ^ 1u);
+    aic_stage[6] = static_cast<int32_t>(l1_ub_stage);
+}
+
+__aicore__ inline void aic_run_gemm_m128_l1(
+    __gm__ uint8_t* buffer, uint32_t rank_idx, uint32_t num_issued, int32_t is_shared,
+    uint32_t valid_m, uint32_t aligned_m, uint32_t pool_blk, uint32_t n_blk, uint32_t w_blk,
+    int32_t sf_reuse, uint32_t in_blk, uint32_t num_sh_m_blks, uint32_t num_l1_n_blks, int32_t reuse_sh,
+    int32_t* aic_stage,
+    __gm__ const fp8_e4_t* src_a, __gm__ const uint16_t* src_sfa,
+    __gm__ const fp8_e4_t* sh_w, __gm__ const uint16_t* w_sf,
+    __ubuf__ bfloat16_t* ub_accum_base,
+    __cbuf__ fp8_e4_t* l1a_0, __cbuf__ fp8_e4_t* l1a_1, __cbuf__ fp8_e4_t* l1a_2,
+    __cbuf__ fp8_e4_t* l1b_0, __cbuf__ fp8_e4_t* l1b_1, __cbuf__ fp8_e4_t* l1b_2,
+    __cbuf__ uint16_t* l1_sfa_0, __cbuf__ uint16_t* l1_sfa_1, __cbuf__ uint16_t* l1_sfa_2, __cbuf__ uint16_t* l1_sfa_3,
+    __cbuf__ uint16_t* l1_sfb_0, __cbuf__ uint16_t* l1_sfb_1, __cbuf__ uint16_t* l1_sfb_2, __cbuf__ uint16_t* l1_sfb_3,
+    __ca__ fp8_e4_t* l0a_0, __ca__ fp8_e4_t* l0a_1,
+    __cb__ fp8_e4_t* l0b_0, __cb__ fp8_e4_t* l0b_1,
+    __cc__ float* l0c_0, __cc__ float* l0c_1) {
+    aic_run_gemm_m128_impl<true>(
+        buffer, rank_idx, num_issued, is_shared, valid_m, aligned_m, pool_blk, n_blk, w_blk,
+        sf_reuse, in_blk, num_sh_m_blks, num_l1_n_blks, reuse_sh, aic_stage,
+        src_a, src_sfa, sh_w, w_sf, ub_accum_base,
+        l1a_0, l1a_1, l1a_2, l1b_0, l1b_1, l1b_2,
+        l1_sfa_0, l1_sfa_1, l1_sfa_2, l1_sfa_3, l1_sfb_0, l1_sfb_1, l1_sfb_2, l1_sfb_3,
+        l0a_0, l0a_1, l0b_0, l0b_1, l0c_0, l0c_1);
+}
+
+__aicore__ inline void aic_run_gemm_m128_l2(
+    __gm__ uint8_t* buffer, uint32_t rank_idx, uint32_t num_issued, int32_t is_shared,
+    uint32_t valid_m, uint32_t aligned_m, uint32_t pool_blk, uint32_t n_blk, uint32_t w_blk,
+    int32_t sf_reuse, uint32_t in_blk, uint32_t num_sh_m_blks, uint32_t num_l1_n_blks, int32_t reuse_sh,
+    int32_t* aic_stage,
+    __gm__ const fp8_e4_t* src_a, __gm__ const uint16_t* src_sfa,
+    __gm__ const fp8_e4_t* sh_w, __gm__ const uint16_t* w_sf,
+    __ubuf__ bfloat16_t* ub_accum_base,
+    __cbuf__ fp8_e4_t* l1a_0, __cbuf__ fp8_e4_t* l1a_1, __cbuf__ fp8_e4_t* l1a_2,
+    __cbuf__ fp8_e4_t* l1b_0, __cbuf__ fp8_e4_t* l1b_1, __cbuf__ fp8_e4_t* l1b_2,
+    __cbuf__ uint16_t* l1_sfa_0, __cbuf__ uint16_t* l1_sfa_1, __cbuf__ uint16_t* l1_sfa_2, __cbuf__ uint16_t* l1_sfa_3,
+    __cbuf__ uint16_t* l1_sfb_0, __cbuf__ uint16_t* l1_sfb_1, __cbuf__ uint16_t* l1_sfb_2, __cbuf__ uint16_t* l1_sfb_3,
+    __ca__ fp8_e4_t* l0a_0, __ca__ fp8_e4_t* l0a_1,
+    __cb__ fp8_e4_t* l0b_0, __cb__ fp8_e4_t* l0b_1,
+    __cc__ float* l0c_0, __cc__ float* l0c_1) {
+    aic_run_gemm_m128_impl<false>(
+        buffer, rank_idx, num_issued, is_shared, valid_m, aligned_m, pool_blk, n_blk, w_blk,
+        sf_reuse, in_blk, num_sh_m_blks, num_l1_n_blks, reuse_sh, aic_stage,
+        src_a, src_sfa, sh_w, w_sf, ub_accum_base,
+        l1a_0, l1a_1, l1a_2, l1b_0, l1b_1, l1b_2,
+        l1_sfa_0, l1_sfa_1, l1_sfa_2, l1_sfa_3, l1_sfb_0, l1_sfb_1, l1_sfb_2, l1_sfb_3,
+        l0a_0, l0a_1, l0b_0, l0b_1, l0c_0, l0c_1);
+}
+
 __aicore__ inline void aic_cleanup(
     __gm__ uint8_t* buffer, uint32_t core_idx, uint32_t num_tokens, uint32_t num_routed_m_blocks) {
     constexpr auto& kConfig = kWs.config;
@@ -3218,6 +4080,10 @@ __aicore__ inline void aic_cleanup(
         asc_store_dev(kWs.combine_ready_prefix.get_ptr(buffer, peer_idx), uint64_t{0});
     }
     if (core_idx == 0) {
+        if constexpr (kLowLatency && (kWs.config.num_src_indices * sizeof(uint64_t) >= sizeof(DynScheduleTable))) {
+            auto* tbl = reinterpret_cast<__gm__ DynScheduleTable*>(kWs.src_token_metadata.get_ptr(buffer));
+            asc_store_dev(&tbl->ready_magic, uint32_t{0});
+        }
         asc_store_dev(kWs.routed_m_block_count.get_ptr(buffer), uint32_t{0});
         const uint64_t epoch = asc_load_dev(kWs.dispatch_epoch.get_ptr(buffer));
         const auto retired = kWs.retired.get_ptr(buffer);
@@ -3269,6 +4135,8 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
     st.schedule.task_base[1] = 0;
     st.schedule.task_base[2] = ~uint32_t{0};
     st.schedule.task_base[3] = ~uint32_t{0};
+    st.schedule.dyn_cursor = 0;
+    st.schedule.dyn_count = ~uint32_t{0};
     reset_cursor(st.expert_cursors[0]);
     reset_cursor(st.expert_cursors[1]);
     reset_reduce(st.reduce, 2 * core_idx, num_tokens);
@@ -3299,7 +4167,7 @@ __aicore__ inline int32_t aiv0_next_task(
     constexpr auto& kConfig = kWs.config;
     auto& st = *reinterpret_cast<Aiv0State*>(st_raw);
     BlockPhase block_phase;
-    const uint32_t task_idx = take_linear_task<true>(num_tokens, num_routed_m_blocks, st.schedule, core_idx, block_phase, true);
+    const uint32_t task_idx = take_linear_task<true>(buffer, num_tokens, num_routed_m_blocks, st.schedule, core_idx, block_phase, true);
     if (block_phase == BlockPhase::kDone) {
         return 0;
     }
@@ -3595,6 +4463,7 @@ struct EpilogueState {
     BlockPhase phase = BlockPhase::kNone;
     uint32_t m_idx_in_block = 0;
     uint32_t num_completed_gemms = 0;
+    uint32_t l1_ub_stage = 0;
 };
 
 struct CombinePushState {
@@ -3623,8 +4492,8 @@ struct Aiv1State {
 };
 
 static_assert(sizeof(AicState) <= 16 * sizeof(int64_t), "AicState overflow");
-static_assert(sizeof(Aiv0State) <= (80u + kWs.config.num_ranks) * sizeof(int64_t), "Aiv0State overflow");
-static_assert(sizeof(Aiv1State) <= (80u + kWs.config.num_ranks) * sizeof(int64_t), "Aiv1State overflow");
+static_assert(sizeof(Aiv0State) <= (96u + kWs.config.num_ranks) * sizeof(int64_t), "Aiv0State overflow");
+static_assert(sizeof(Aiv1State) <= (96u + kWs.config.num_ranks) * sizeof(int64_t), "Aiv1State overflow");
 
 __aicore__ inline void aiv1_publish_block_progress(
     __gm__ uint8_t* buffer, uint32_t core_idx, ProgressStage stage, uint32_t slot_idx) {
@@ -3675,12 +4544,15 @@ __aicore__ inline void aiv1_init(
     for (uint32_t i = 0; i < 4; ++i) {
         st.epi.schedule.task_base[i] = 0;
     }
+    st.epi.schedule.dyn_cursor = 0;
+    st.epi.schedule.dyn_count = ~uint32_t{0};
     reset_cursor(st.epi.expert);
     st.epi.task_idx = 0;
     st.epi.valid_m = 0;
     st.epi.phase = BlockPhase::kNone;
     st.epi.m_idx_in_block = 0;
     st.epi.num_completed_gemms = 0;
+    st.epi.l1_ub_stage = 0;
     reset_cursor(st.push.expert);
     st.push.stage_idx = 0;
     st.push.pool_block_idx = 0;
@@ -3781,7 +4653,7 @@ __aicore__ inline int32_t aiv1_poll_epilogue_impl(
     }
 
     if (epi.phase == BlockPhase::kNone) {
-        epi.task_idx = take_linear_task(num_tokens, st.num_routed_m_blocks, epi.schedule, core_idx, epi.phase, st.metadata_ready != 0);
+        epi.task_idx = take_linear_task(buffer, num_tokens, st.num_routed_m_blocks, epi.schedule, core_idx, epi.phase, st.metadata_ready != 0);
     }
     if (!st.metadata_ready && (kLowLatency || epi.phase != BlockPhase::kSharedLinear1) &&
         asc_load_dev(kWs.progress.metadata_ready.get_ptr(buffer, core_idx)) == kMetadataComplete) {
@@ -3842,9 +4714,10 @@ __aicore__ inline int32_t aiv1_poll_epilogue_impl(
         epi.valid_m = is_shared ? s4_min(num_tokens - pool_block_idx * BLOCK_M, BLOCK_M)
                                 : epi.expert.advance_to(buffer, pool_block_idx);
     }
-    const uint32_t stage_idx = epi.m_idx_in_block / STORE_BLOCK_M;
-    const uint32_t stage_m_begin = stage_idx * STORE_BLOCK_M;
+    const uint32_t chunk_idx = epi.m_idx_in_block / STORE_BLOCK_M;
+    const uint32_t stage_m_begin = chunk_idx * STORE_BLOCK_M;
     const uint32_t stage_valid_m = s4_min(STORE_BLOCK_M, epi.valid_m - stage_m_begin);
+    const uint32_t ub_stage = epi.l1_ub_stage;
 
     const bool load_route_weights = (!is_shared) && (!kSGLangSharedExpert);
     if (load_route_weights) {
@@ -3855,17 +4728,18 @@ __aicore__ inline int32_t aiv1_poll_epilogue_impl(
                       stage_valid_m * sizeof(float), asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
         notify<PIPE_MTE2, PIPE_V>(kTopkFull);
     }
-    wait_intra<PIPE_V, 1>(kLinear1Full, stage_idx);
+    wait_intra<PIPE_V, 1>(kLinear1Full, ub_stage);
     if (load_route_weights) {
         wait<PIPE_MTE2, PIPE_V>(kTopkFull);
     }
 
     epi_meta[0] = is_shared ? 1 : 0;
-    epi_meta[1] = static_cast<int32_t>(stage_idx);
+    epi_meta[1] = static_cast<int32_t>(ub_stage);
     epi_meta[2] = static_cast<int32_t>(stage_valid_m);
     epi_meta[3] = static_cast<int32_t>(pool_block_idx);
     epi_meta[4] = static_cast<int32_t>(epi.task_idx % num_n_blocks);
     epi_meta[5] = static_cast<int32_t>(num_n_blocks);
+    epi_meta[6] = static_cast<int32_t>(stage_m_begin);
     return 1;
 }
 
@@ -3885,23 +4759,24 @@ __aicore__ inline void aiv1_finish_epilogue_stage(
     int64_t* st_raw,
     uint32_t core_idx,
     int32_t is_shared,
-    int32_t stage_idx,
+    int32_t ub_stage,
     int32_t stage_valid_m,
     int32_t pool_block_idx,
     int32_t n_block_idx,
-    int32_t num_n_blocks) {
+    int32_t num_n_blocks,
+    int32_t stage_m_begin) {
     constexpr auto& kConfig = kWs.config;
     auto& st = *reinterpret_cast<Aiv1State*>(st_raw);
     auto& epi = st.epi;
 
     epi.m_idx_in_block += static_cast<uint32_t>(stage_valid_m);
+    epi.l1_ub_stage = static_cast<uint32_t>(ub_stage) ^ 1u;
     if (!is_shared && !kSGLangSharedExpert) {
         notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
     }
     notify<PIPE_V, PIPE_MTE3>(kQuantFull);
     wait<PIPE_V, PIPE_MTE3>(kQuantFull);
 
-    const uint32_t stage_m_begin = static_cast<uint32_t>(stage_idx) * STORE_BLOCK_M;
     const uint64_t output_m_idx =
         static_cast<uint64_t>(is_shared ? static_cast<uint32_t>(pool_block_idx)
                                         : kConfig.get_ring_block_idx(static_cast<uint32_t>(pool_block_idx))) *
@@ -3910,26 +4785,26 @@ __aicore__ inline void aiv1_finish_epilogue_stage(
     const uint32_t num_cols = static_cast<uint32_t>(num_n_blocks) * (BLOCK_N / 2);
     const uint32_t num_sf_pairs = num_cols / MX_SF_DIVISOR;
     const auto dst = dst_layout.data.get_ptr(
-        buffer, (output_m_idx + stage_m_begin) * num_cols + static_cast<uint32_t>(n_block_idx) * (BLOCK_N / 2));
+        buffer, (output_m_idx + static_cast<uint32_t>(stage_m_begin)) * num_cols + static_cast<uint32_t>(n_block_idx) * (BLOCK_N / 2));
     const auto dst_sf = dst_layout.sf.get_ptr(
-        buffer, output_m_idx * num_sf_pairs + static_cast<uint32_t>(n_block_idx) * kAiv1NumOutputSFPairs * BLOCK_M + stage_m_begin);
+        buffer, output_m_idx * num_sf_pairs + static_cast<uint32_t>(n_block_idx) * kAiv1NumOutputSFPairs * BLOCK_M + static_cast<uint32_t>(stage_m_begin));
 
     copy_ub_to_gm(
         dst,
-        ub_ptr<uint8_t>(STORE_BLOCK_M, BLOCK_N / 2, kUbAccum[stage_idx].addr).ptr(),
+        ub_ptr<uint8_t>(STORE_BLOCK_M, BLOCK_N / 2, kUbAccum[ub_stage].addr).ptr(),
         static_cast<uint32_t>(stage_valid_m),
         BLOCK_N / 2,
         num_cols,
         kWriteThroughShare);
     copy_ub_to_gm(
         dst_sf,
-        kUbOutputSF[stage_idx].ptr(),
+        kUbOutputSF[ub_stage].ptr(),
         kAiv1NumOutputSFPairs,
         static_cast<uint32_t>(stage_valid_m),
         BLOCK_M * sizeof(int16_t),
         kWriteThroughShare,
         STORE_BLOCK_M * sizeof(int16_t));
-    notify_intra<PIPE_MTE3, 1>(kLinear1Empty, static_cast<uint32_t>(stage_idx));
+    notify_intra<PIPE_MTE3, 1>(kLinear1Empty, static_cast<uint32_t>(ub_stage));
 
     if (epi.m_idx_in_block != epi.valid_m) {
         return;
