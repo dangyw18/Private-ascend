@@ -179,6 +179,7 @@ class Stage4WorkspaceLayout:
     num_topk: int
     hidden: int
     intermediate_hidden: int
+    num_ai_cores: int = K_NUM_AI_CORES
 
     def __post_init__(self):
         self.shared_intermediate_hidden = self.num_shared_experts * self.intermediate_hidden
@@ -198,8 +199,8 @@ class Stage4WorkspaceLayout:
 
         num_compute_blocks = (
             1
-            + _cdiv(K_NUM_AI_CORES, self.hidden // BLOCK_N)
-            + _cdiv(3 * K_NUM_AI_CORES, self.intermediate_hidden // (BLOCK_N // 2))
+            + _cdiv(self.num_ai_cores, self.hidden // BLOCK_N)
+            + _cdiv(3 * self.num_ai_cores, self.intermediate_hidden // (BLOCK_N // 2))
         )
         ring_blks = _aligned(num_compute_blocks + 2 * K_NUM_COMPLETION_M_BLOCKS, K_NUM_COMPLETION_M_BLOCKS)
         self.num_ring_blocks = min(self.num_max_m_blocks, ring_blks)
@@ -225,11 +226,11 @@ class Stage4WorkspaceLayout:
         self.off_expert_recv_stats = alloc(K_NUM_MAX_EXPERTS, 4)
         self.off_fast_src_metadata = alloc(2 * self.fast_bank_elems, 8, K_BUF_ALIGN_BYTES)
         self.off_routed_m_block_count = alloc(1, 4, K_L2_SECTOR_BYTES)
-        self.off_urma_jetty_cache = alloc(K_NUM_AI_CORES * K_JETTY_CACHE_BYTES_PER_CORE, 1, K_BUF_ALIGN_BYTES)
+        self.off_urma_jetty_cache = alloc(self.num_ai_cores * K_JETTY_CACHE_BYTES_PER_CORE, 1, K_BUF_ALIGN_BYTES)
 
         self.off_progress_blocks = alloc(4 * self.num_max_progress_blocks * K_NUM_PROGRESS_SHARDS, K_L2_SECTOR_BYTES)
-        self.off_progress_num_issued = alloc(K_NUM_AI_CORES, K_L2_SECTOR_BYTES)
-        self.off_progress_metadata_ready = alloc(K_NUM_AI_CORES, K_L2_SECTOR_BYTES)
+        self.off_progress_num_issued = alloc(self.num_ai_cores, K_L2_SECTOR_BYTES)
+        self.off_progress_metadata_ready = alloc(self.num_ai_cores, K_L2_SECTOR_BYTES)
 
         self.off_expert_src_m_end = alloc((self.num_experts // self.num_ranks) * self.src_m_end_gm_stride, 4, K_BUF_ALIGN_BYTES)
         self.off_expert_src_m_stride = alloc(self.num_experts // self.num_ranks, 4, K_L2_SECTOR_BYTES)
@@ -639,6 +640,8 @@ def build_mega_moe_stage4(
     shared_routed_post_scale: float | None = None,
     combine_urma: bool = False,
     use_sentinel_combine: bool | None = None,
+    trace: bool = False,
+    num_ai_cores: int = K_NUM_AI_CORES,
 ):
     """Compile the Stage 4 1:1 AscendC-Parity TileLang Mega-MoE kernel (1 launch / rank, Prefill & Decode)."""
     if combine_urma:
@@ -668,6 +671,7 @@ def build_mega_moe_stage4(
         num_topk=num_topk,
         hidden=hidden,
         intermediate_hidden=intermediate_hidden,
+        num_ai_cores=num_ai_cores,
     )
 
     E_local = num_experts // num_ranks
@@ -706,6 +710,8 @@ def build_mega_moe_stage4(
         f"#define TL_S4_USE_SENTINEL {1 if use_sentinel else 0}\n"
         f"#define TL_S4_COMBINE_URMA {1 if combine_urma else 0}\n"
         f"#define TL_S4_SOFT_CLAMP {1 if soft_clamp else 0}\n"
+        f"#define TL_S4_TRACE {1 if trace else 0}\n"
+        f"#define TL_S4_NUM_AI_CORES {num_ai_cores}\n"
         + STAGE4_COMM_SRC
     )
 
@@ -841,18 +847,30 @@ def build_mega_moe_stage4(
                 T.ascend_set_flag("M_MTE1", 1)
 
         @T.macro
-        def load_l0a_and_sfa_m128(am, sf_in, s_l1, s_sf, s_l0a, l1a_0, sfa0, l0a_0, wait_sf):
+        def load_l0a_and_sfa_m128(
+            am, sf_in, s_l1, s_sf, s_l0a,
+            l1a_0, l1a_1, l1a_2,
+            sfa0, sfa1, sfa2, sfa3,
+            l0a_0, l0a_1,
+            wait_sf,
+        ):
             m_fr = am // 16
             wsf = T.Select(wait_sf, 1, 0)
             ev_sf = 3 + s_sf
             T.call_extern(
                 "handle",
-                "tl_mega_s4::aic_load_l0a_m128_stage",
+                "tl_mega_s4::aic_load_l0a_m128_ptrs",
                 T.address_of(l0a_0[0, 0]),
+                T.address_of(l0a_1[0, 0]),
                 s_l0a,
                 T.address_of(l1a_0[0, 0]),
+                T.address_of(l1a_1[0, 0]),
+                T.address_of(l1a_2[0, 0]),
                 s_l1,
                 T.address_of(sfa0[0, 0]),
+                T.address_of(sfa1[0, 0]),
+                T.address_of(sfa2[0, 0]),
+                T.address_of(sfa3[0, 0]),
                 s_sf,
                 m_fr,
                 sf_in,
@@ -861,20 +879,34 @@ def build_mega_moe_stage4(
             )
 
         @T.macro
-        def load_l0b_and_mad_m128(am, n0, sf_in, s_l1, s_sf, s_l0a, s_l0b, is_first_k, is_last_k, l1b_0, sfb0, l0a_0, l0b_0, l0c_cur):
+        def load_l0b_and_mad_m128(
+            am, n0, sf_in, s_l1, s_sf, s_l0a, s_l0b, is_first_k, is_last_k,
+            l1b_0, l1b_1, l1b_2,
+            sfb0, sfb1, sfb2, sfb3,
+            l0a_0, l0a_1,
+            l0b_0, l0b_1,
+            l0c_cur,
+        ):
             uf = T.Select(is_last_k, 3, 2)
             clr = T.Select(is_first_k, 1, 0)
             T.call_extern(
                 "handle",
-                "tl_mega_s4::aic_load_l0b_and_mad_m128_stage",
+                "tl_mega_s4::aic_load_l0b_and_mad_m128_ptrs",
                 T.address_of(l0c_cur[0, 0]),
                 T.address_of(l0a_0[0, 0]),
+                T.address_of(l0a_1[0, 0]),
                 s_l0a,
                 T.address_of(l0b_0[0, 0]),
+                T.address_of(l0b_1[0, 0]),
                 s_l0b,
                 T.address_of(l1b_0[0, 0]),
+                T.address_of(l1b_1[0, 0]),
+                T.address_of(l1b_2[0, 0]),
                 s_l1,
                 T.address_of(sfb0[0, 0]),
+                T.address_of(sfb1[0, 0]),
+                T.address_of(sfb2[0, 0]),
+                T.address_of(sfb3[0, 0]),
                 s_sf,
                 n0,
                 sf_in,
@@ -1023,7 +1055,9 @@ def build_mega_moe_stage4(
                         T.ascend_wait_flag("M_MTE1", T.min(T.max(s_l0b, 0), 1))
                     load_l0a_and_sfa_m128(
                         am128, sf_in, s_l1, s_sf, s_l0a,
-                        l1a_0, l1_sfa_0, l0a_0,
+                        l1a_0, l1a_1, l1a_2,
+                        l1_sfa_0, l1_sfa_1, l1_sfa_2, l1_sfa_3,
+                        l0a_0, l0a_1,
                         is_sf_load,
                     )
                     if is_shared == 0:
@@ -1037,7 +1071,9 @@ def build_mega_moe_stage4(
                     load_l0b_and_mad_m128(
                         am128, 0, sf_in, s_l1, s_sf, s_l0a, s_l0b,
                         is_first_k, is_last_k,
-                        l1b_0, l1_sfb_0, l0a_0, l0b_0, l0c_0,
+                        l1b_0, l1b_1, l1b_2,
+                        l1_sfb_0, l1_sfb_1, l1_sfb_2, l1_sfb_3,
+                        l0a_0, l0a_1, l0b_0, l0b_1, l0c_0,
                     )
                     s_l0b = 1 - s_l0b
                     if is_last_k:
@@ -1085,7 +1121,9 @@ def build_mega_moe_stage4(
                     load_l0b_and_mad_m128(
                         am128, 128, sf_in, s_l1, s_sf, s_l0a, s_l0b,
                         is_first_k, is_last_k,
-                        l1b_0, l1_sfb_0, l0a_0, l0b_0, l0c_1,
+                        l1b_0, l1b_1, l1b_2,
+                        l1_sfb_0, l1_sfb_1, l1_sfb_2, l1_sfb_3,
+                        l0a_0, l0a_1, l0b_0, l0b_1, l0c_1,
                     )
                     s_l0b = 1 - s_l0b
                     if is_last_k:
@@ -1362,7 +1400,7 @@ def build_mega_moe_stage4(
             urma_channels_addr,
             urma_rows,
         ):
-            with T.Kernel(K_NUM_AI_CORES) as block_idx:
+            with T.Kernel(num_ai_cores) as block_idx:
                 T.import_source(header_src)
 
                 # Keep TileLang's dynamic UB allocation at 192 KiB (ub_accum=128 KiB + ub_v_scratch=64 KiB)
@@ -1515,7 +1553,7 @@ def build_mega_moe_stage4(
                                     )
                                     T.call_extern("handle", "tl_mega_s4::aic_prime_l0c")
                             else:
-                                if valid_m < 0:
+                                if valid_m <= 128:
                                     if is_shared == 1:
                                         T.call_extern(
                                             "handle",
@@ -1791,7 +1829,16 @@ def build_mega_moe_stage4(
                                 e_sh = epi_meta[0]
                                 e_stg = epi_meta[1]
                                 e_vm = epi_meta[2]
-                                if sglang_shared:
+                                if low_latency:
+                                    T.call_extern(
+                                        "handle",
+                                        "tl_mega_s4::aiv1_run_swiglu_quant",
+                                        e_sh,
+                                        e_stg,
+                                        e_vm,
+                                        activation_clamp,
+                                    )
+                                elif sglang_shared:
                                     tl_s4_swiglu_quant_inplace_ub(
                                         ub_accum, e_stg, ub_rw_f32, ub_sf_i16, e_vm, activation_clamp, False, soft_clamp, True
                                     )
@@ -1890,7 +1937,7 @@ def build_mega_moe_stage4(
                 activation_clamp: T.float32,
                 rms_eps: T.float32,
                 urma_channels_addr: T.int64,
-                urma_rows: T.Tensor((K_NUM_AI_CORES,), "int32"),
+                urma_rows: T.Tensor((num_ai_cores,), "int32"),
             ):
                 run_stage4_kernel(
                     ws_u8, peer_offsets, in_x, in_x_sf, r_l1_x, r_l1_sf, r_l2_x, r_l2_sf, r_out,
