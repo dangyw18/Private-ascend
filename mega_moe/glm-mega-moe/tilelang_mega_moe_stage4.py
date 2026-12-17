@@ -28,8 +28,13 @@ import sys
 import torch
 import torch_npu
 
-sys.path.insert(0, "/home/dyw/tilelang")
-sys.path.insert(0, str(Path(__file__).resolve().parent / "standalone_ops"))
+_THIS_DIR = Path(__file__).resolve().parent
+if len(_THIS_DIR.parents) >= 3:
+    _REPO_ROOT = _THIS_DIR.parents[2]
+    if (_REPO_ROOT / "tilelang").is_dir() and str(_REPO_ROOT) not in sys.path:
+        sys.path.append(str(_REPO_ROOT))
+if str(_THIS_DIR / "standalone_ops") not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR / "standalone_ops"))
 
 import tilelang
 import tilelang.ascend.language as T
@@ -91,7 +96,9 @@ def ensure_urma_lib() -> ctypes.CDLL:
             "-o",
             str(tmp_so),
         ]
-        subprocess.run(cmd, check=True)
+        gxx_env = os.environ.copy()
+        gxx_env.pop("CPLUS_INCLUDE_PATH", None)
+        subprocess.run(cmd, check=True, env=gxx_env)
         os.replace(tmp_so, TL_URMA_SO_PATH)
     lib = ctypes.CDLL(str(TL_URMA_SO_PATH))
     lib.tl_urma_create.argtypes = [
@@ -179,7 +186,6 @@ class Stage4WorkspaceLayout:
     num_topk: int
     hidden: int
     intermediate_hidden: int
-    num_ai_cores: int = K_NUM_AI_CORES
 
     def __post_init__(self):
         self.shared_intermediate_hidden = self.num_shared_experts * self.intermediate_hidden
@@ -199,8 +205,8 @@ class Stage4WorkspaceLayout:
 
         num_compute_blocks = (
             1
-            + _cdiv(self.num_ai_cores, self.hidden // BLOCK_N)
-            + _cdiv(3 * self.num_ai_cores, self.intermediate_hidden // (BLOCK_N // 2))
+            + _cdiv(K_NUM_AI_CORES, self.hidden // BLOCK_N)
+            + _cdiv(3 * K_NUM_AI_CORES, self.intermediate_hidden // (BLOCK_N // 2))
         )
         ring_blks = _aligned(num_compute_blocks + 2 * K_NUM_COMPLETION_M_BLOCKS, K_NUM_COMPLETION_M_BLOCKS)
         self.num_ring_blocks = min(self.num_max_m_blocks, ring_blks)
@@ -226,11 +232,11 @@ class Stage4WorkspaceLayout:
         self.off_expert_recv_stats = alloc(K_NUM_MAX_EXPERTS, 4)
         self.off_fast_src_metadata = alloc(2 * self.fast_bank_elems, 8, K_BUF_ALIGN_BYTES)
         self.off_routed_m_block_count = alloc(1, 4, K_L2_SECTOR_BYTES)
-        self.off_urma_jetty_cache = alloc(self.num_ai_cores * K_JETTY_CACHE_BYTES_PER_CORE, 1, K_BUF_ALIGN_BYTES)
+        self.off_urma_jetty_cache = alloc(K_NUM_AI_CORES * K_JETTY_CACHE_BYTES_PER_CORE, 1, K_BUF_ALIGN_BYTES)
 
         self.off_progress_blocks = alloc(4 * self.num_max_progress_blocks * K_NUM_PROGRESS_SHARDS, K_L2_SECTOR_BYTES)
-        self.off_progress_num_issued = alloc(self.num_ai_cores, K_L2_SECTOR_BYTES)
-        self.off_progress_metadata_ready = alloc(self.num_ai_cores, K_L2_SECTOR_BYTES)
+        self.off_progress_num_issued = alloc(K_NUM_AI_CORES, K_L2_SECTOR_BYTES)
+        self.off_progress_metadata_ready = alloc(K_NUM_AI_CORES, K_L2_SECTOR_BYTES)
 
         self.off_expert_src_m_end = alloc((self.num_experts // self.num_ranks) * self.src_m_end_gm_stride, 4, K_BUF_ALIGN_BYTES)
         self.off_expert_src_m_stride = alloc(self.num_experts // self.num_ranks, 4, K_L2_SECTOR_BYTES)
@@ -405,6 +411,50 @@ def tl_s4_dequant_fp4_to_fp8_ub(ub_fp4_i8, slot_idx, ub_nz, nz_idx, num_nz_stage
 
 
 @T.macro
+def _quant_store_pair(
+    v_vec,
+    row,
+    pair_idx: int,
+    stage_idx,
+    out_bytes,
+    ub_sf_i16,
+    mask_f32,
+    mask32_f32,
+    mask_hi32_f32,
+    mask16,
+    exp_mask,
+    sub8_exp,
+    inv_bias,
+    hi_idx_u32,
+    sglang_quant: bool = False,
+):
+    """Quantize 64 FP32 lanes (2x32 MXFP8 blocks) and store packed FP8 + UE8M0 scale pair."""
+    if sglang_quant:
+        v_vec = T.simd.vcvt(T.simd.vcvt(v_vec, "bfloat16", mask_f32), "float32", mask16)
+    abs_v = T.reinterpret(T.simd.vabs(v_vec, mask_f32), "uint32x64")
+    hi_max = T.simd.vdupv(T.simd.vcmax(abs_v, mask_hi32_f32))
+    lo_max = T.simd.vdupv(T.simd.vcmax(abs_v, mask32_f32))
+    sel_max = T.simd.vsel(lo_max, hi_max, mask32_f32)
+    sel_min = T.simd.vmaxs(sel_max, T.uint32(0x38D1B717), mask_f32)
+    sel_adj = sel_min if sglang_quant else T.simd.vadds(sel_min, T.uint32(0x001FFFFF), mask_f32)
+    exp_bits = T.simd.vmins(
+        T.simd.vsub(T.simd.vand(sel_adj, exp_mask, mask_f32), sub8_exp, mask_f32),
+        T.uint32(0x7F000000),
+        mask_f32,
+    )
+    inv_scale = T.reinterpret(T.simd.vsub(inv_bias, exp_bits, mask_f32), "float32x64")
+    scaled = T.simd.vmul(v_vec, inv_scale, mask_f32)
+    if sglang_quant:
+        scaled = T.simd.vmaxs(T.simd.vmins(scaled, T.float32(448.0), mask_f32), T.float32(-448.0), mask_f32)
+    fp8_vec = T.simd.vcvt(scaled, "float8_e4m3fn", mask_f32)
+    T.simd.vsts(out_bytes[stage_idx, row, pair_idx * 64], fp8_vec, mask_f32, "PK4_B32")
+    e_sh = T.simd.vshrs(exp_bits, 23, mask_f32)
+    e_hi = T.simd.vselr(e_sh, hi_idx_u32)
+    sf_pk, _unused = T.simd.vintlv(T.reinterpret(e_sh, "uint8x256"), T.reinterpret(e_hi, "uint8x256"))
+    T.simd.vsts(ub_sf_i16[256 + stage_idx * 256 + pair_idx * 128 + row], T.reinterpret(sf_pk, "int16x128"), mask16, "ONEPT_B16")
+
+
+@T.macro
 def tl_s4_swiglu_quant_inplace_ub(
     ub_accum,
     stage_idx,
@@ -418,8 +468,9 @@ def tl_s4_swiglu_quant_inplace_ub(
 ):
     """In-place SwiGLU + optional soft_clamp (GLM-CSA) + optional route_weight + 1x32 MXFP8 Quant (with optional SGLang mode).
 
-    Compile-time specialized on `soft_clamp` and `sglang_quant` for zero runtime overhead when disabled;
-    when `soft_clamp=True`, 4-way interleaves `g0/g1/u0/u1` tanh ops to hide vexp/vdiv latency.
+    1:1 AscendC vf_swiglu_quant parity: 2-row (4-vector) unrolled loop hiding vexpdif/vdiv latency,
+    PK4_B32 direct FP8 quarter-pack store, and vselr+vintlv+ONEPT_B16 direct UE8M0 scale store.
+    Compile-time specialized on `soft_clamp` and `sglang_quant` for zero overhead when disabled.
     """
     with T.SimdVF():
         out_bytes = T.view(ub_accum, (2, 512, 128), dtype="uint8")
@@ -427,198 +478,135 @@ def tl_s4_swiglu_quant_inplace_ub(
         mask32_f32 = T.simd.pset(32, "PAT_VL32")
         mask_hi32_f32 = T.simd.pnot(mask32_f32, mask_f32)
         mask16 = T.simd.pset(16)
-        mask_fp8 = T.simd.pset(8, "PAT_VL128")
 
         zero_bf16 = T.simd.vdup(T.bfloat16(0), "bfloat16")
-        zero_f32 = T.simd.vdup(T.float32(0.0), "float32")
+        zero_f32 = T.reinterpret(zero_bf16, "float32x64")
         exp_mask = T.simd.vdup(T.uint32(0x7F800000), "uint32")
         sub8_exp = T.simd.vdup(T.uint32(0x04000000), "uint32")
         inv_bias = T.simd.vdup(T.uint32(0x7F000000), "uint32")
-        indices = T.reinterpret(T.simd.vci(0, "int16"), "uint16x128")
+        hi_idx_u32 = T.simd.vadds(T.reinterpret(T.simd.vci(0, "int32"), "uint32x64"), T.uint32(32), mask32_f32)
         if soft_clamp:
-            sf_ones = T.simd.vdup(T.float32(1.0), "float32")
-            sf_two_over_L = T.simd.vdup(T.float32(2.0) / clamp_val, "float32")
-            sf_neg_two = T.simd.vdup(T.float32(-2.0), "float32")
-            sf_L = T.simd.vdup(clamp_val, "float32")
+            sf_two_over_L = T.float32(2.0) / clamp_val
+            sf_neg_two_L = T.simd.vdup(T.float32(-2.0) * clamp_val, "float32")
 
-        for pair in T.serial(valid_m // 2):
-            r0 = pair * 2
-            r1 = pair * 2 + 1
-            rm0 = T.simd.vcmps(indices, T.uint16(r0), mask16, op="eq")
-            rm1 = T.simd.vcmps(indices, T.uint16(r1), mask16, op="eq")
+        gate_ptr = T.simd.make_ubuf_ptr(T.access_ptr(ub_accum[stage_idx, 0, 0], "r", extent=32768), "bfloat16")
+        up_ptr = T.simd.make_ubuf_ptr(T.access_ptr(ub_accum[stage_idx, 0, 128], "r", extent=32640), "bfloat16")
+        if apply_weight:
+            rw_ptr = T.simd.make_ubuf_ptr(T.access_ptr(ub_rw_f32[0], "r", extent=128), "float32")
 
-            g0_a, g1_a = T.simd.vintlv(zero_bf16, T.simd.vld(ub_accum[stage_idx, r0, 0]))
-            u0_a, u1_a = T.simd.vintlv(zero_bf16, T.simd.vld(ub_accum[stage_idx, r0, 128]))
-            g0_b, g1_b = T.simd.vintlv(zero_bf16, T.simd.vld(ub_accum[stage_idx, r1, 0]))
-            u0_b, u1_b = T.simd.vintlv(zero_bf16, T.simd.vld(ub_accum[stage_idx, r1, 128]))
+        for m2 in T.serial((valid_m + 1) // 2):
+            r0 = m2 * 2
+            r1 = r0 + 1
+
+            # Load 2 rows of gate/up as 4 FP32 vectors (odd valid_m safely uses padding row < 128)
+            g_bf16_0, gate_ptr = T.simd.vld(gate_ptr, post_inc=256)
+            u_bf16_0, up_ptr = T.simd.vld(up_ptr, post_inc=256)
+            g_bf16_1, gate_ptr = T.simd.vld(gate_ptr, post_inc=256)
+            u_bf16_1, up_ptr = T.simd.vld(up_ptr, post_inc=256)
+            g0_raw, g1_raw = T.simd.vintlv(zero_bf16, g_bf16_0)
+            u0_raw, u1_raw = T.simd.vintlv(zero_bf16, u_bf16_0)
+            g2_raw, g3_raw = T.simd.vintlv(zero_bf16, g_bf16_1)
+            u2_raw, u3_raw = T.simd.vintlv(zero_bf16, u_bf16_1)
 
             if soft_clamp:
-                tz_g0_a = T.simd.vmul(T.reinterpret(g0_a, "float32x64"), sf_two_over_L, mask_f32)
-                tz_g1_a = T.simd.vmul(T.reinterpret(g1_a, "float32x64"), sf_two_over_L, mask_f32)
-                tz_u0_a = T.simd.vmul(T.reinterpret(u0_a, "float32x64"), sf_two_over_L, mask_f32)
-                tz_u1_a = T.simd.vmul(T.reinterpret(u1_a, "float32x64"), sf_two_over_L, mask_f32)
-                tz_g0_b = T.simd.vmul(T.reinterpret(g0_b, "float32x64"), sf_two_over_L, mask_f32)
-                tz_g1_b = T.simd.vmul(T.reinterpret(g1_b, "float32x64"), sf_two_over_L, mask_f32)
-                tz_u0_b = T.simd.vmul(T.reinterpret(u0_b, "float32x64"), sf_two_over_L, mask_f32)
-                tz_u1_b = T.simd.vmul(T.reinterpret(u1_b, "float32x64"), sf_two_over_L, mask_f32)
-                ez_g0_a = T.simd.vadds(T.simd.vexp(tz_g0_a, mask_f32), T.float32(1.0), mask_f32)
-                ez_g1_a = T.simd.vadds(T.simd.vexp(tz_g1_a, mask_f32), T.float32(1.0), mask_f32)
-                ez_u0_a = T.simd.vadds(T.simd.vexp(tz_u0_a, mask_f32), T.float32(1.0), mask_f32)
-                ez_u1_a = T.simd.vadds(T.simd.vexp(tz_u1_a, mask_f32), T.float32(1.0), mask_f32)
-                ez_g0_b = T.simd.vadds(T.simd.vexp(tz_g0_b, mask_f32), T.float32(1.0), mask_f32)
-                ez_g1_b = T.simd.vadds(T.simd.vexp(tz_g1_b, mask_f32), T.float32(1.0), mask_f32)
-                ez_u0_b = T.simd.vadds(T.simd.vexp(tz_u0_b, mask_f32), T.float32(1.0), mask_f32)
-                ez_u1_b = T.simd.vadds(T.simd.vexp(tz_u1_b, mask_f32), T.float32(1.0), mask_f32)
-                g0_ca = T.simd.vmul(T.simd.vadds(T.simd.vmul(T.simd.vdiv(sf_ones, ez_g0_a, mask_f32), sf_neg_two, mask_f32), T.float32(1.0), mask_f32), sf_L, mask_f32)
-                g1_ca = T.simd.vmul(T.simd.vadds(T.simd.vmul(T.simd.vdiv(sf_ones, ez_g1_a, mask_f32), sf_neg_two, mask_f32), T.float32(1.0), mask_f32), sf_L, mask_f32)
-                u0_ca = T.simd.vmul(T.simd.vadds(T.simd.vmul(T.simd.vdiv(sf_ones, ez_u0_a, mask_f32), sf_neg_two, mask_f32), T.float32(1.0), mask_f32), sf_L, mask_f32)
-                u1_ca = T.simd.vmul(T.simd.vadds(T.simd.vmul(T.simd.vdiv(sf_ones, ez_u1_a, mask_f32), sf_neg_two, mask_f32), T.float32(1.0), mask_f32), sf_L, mask_f32)
-                g0_cb = T.simd.vmul(T.simd.vadds(T.simd.vmul(T.simd.vdiv(sf_ones, ez_g0_b, mask_f32), sf_neg_two, mask_f32), T.float32(1.0), mask_f32), sf_L, mask_f32)
-                g1_cb = T.simd.vmul(T.simd.vadds(T.simd.vmul(T.simd.vdiv(sf_ones, ez_g1_b, mask_f32), sf_neg_two, mask_f32), T.float32(1.0), mask_f32), sf_L, mask_f32)
-                u0_cb = T.simd.vmul(T.simd.vadds(T.simd.vmul(T.simd.vdiv(sf_ones, ez_u0_b, mask_f32), sf_neg_two, mask_f32), T.float32(1.0), mask_f32), sf_L, mask_f32)
-                u1_cb = T.simd.vmul(T.simd.vadds(T.simd.vmul(T.simd.vdiv(sf_ones, ez_u1_b, mask_f32), sf_neg_two, mask_f32), T.float32(1.0), mask_f32), sf_L, mask_f32)
+                # GLM-CSA soft clamp: L * tanh(x / L) = L + (-2L) / (exp(min(2x/L, 80)) + 1)
+                # 4-way pipelined bare HW SFU vexp/vdiv (precision="ftz_true") + algebraic fold (zero RAW stalls)
+                tz_g0 = T.simd.vmuls(T.reinterpret(g0_raw, "float32x64"), sf_two_over_L, mask_f32)
+                tz_g1 = T.simd.vmuls(T.reinterpret(g1_raw, "float32x64"), sf_two_over_L, mask_f32)
+                tz_u0 = T.simd.vmuls(T.reinterpret(u0_raw, "float32x64"), sf_two_over_L, mask_f32)
+                tz_u1 = T.simd.vmuls(T.reinterpret(u1_raw, "float32x64"), sf_two_over_L, mask_f32)
+                tz_g0 = T.simd.vmins(tz_g0, T.float32(80.0), mask_f32)
+                tz_g1 = T.simd.vmins(tz_g1, T.float32(80.0), mask_f32)
+                tz_u0 = T.simd.vmins(tz_u0, T.float32(80.0), mask_f32)
+                tz_u1 = T.simd.vmins(tz_u1, T.float32(80.0), mask_f32)
+                ex_g0 = T.simd.vexp(tz_g0, mask_f32, precision="ftz_true")
+                ex_g1 = T.simd.vexp(tz_g1, mask_f32, precision="ftz_true")
+                ex_u0 = T.simd.vexp(tz_u0, mask_f32, precision="ftz_true")
+                ex_u1 = T.simd.vexp(tz_u1, mask_f32, precision="ftz_true")
+                ez_g0 = T.simd.vadds(ex_g0, T.float32(1.0), mask_f32)
+                ez_g1 = T.simd.vadds(ex_g1, T.float32(1.0), mask_f32)
+                ez_u0 = T.simd.vadds(ex_u0, T.float32(1.0), mask_f32)
+                ez_u1 = T.simd.vadds(ex_u1, T.float32(1.0), mask_f32)
+                d_g0 = T.simd.vdiv(sf_neg_two_L, ez_g0, mask_f32, precision="ftz_true")
+                d_g1 = T.simd.vdiv(sf_neg_two_L, ez_g1, mask_f32, precision="ftz_true")
+                d_u0 = T.simd.vdiv(sf_neg_two_L, ez_u0, mask_f32, precision="ftz_true")
+                d_u1 = T.simd.vdiv(sf_neg_two_L, ez_u1, mask_f32, precision="ftz_true")
+                g0 = T.simd.vadds(d_g0, clamp_val, mask_f32)
+                g1 = T.simd.vadds(d_g1, clamp_val, mask_f32)
+                u0 = T.simd.vadds(d_u0, clamp_val, mask_f32)
+                u1 = T.simd.vadds(d_u1, clamp_val, mask_f32)
+                e0 = T.simd.vexpdif(zero_f32, g0, mask_f32)
+                e1 = T.simd.vexpdif(zero_f32, g1, mask_f32)
+
+                tz_g2 = T.simd.vmuls(T.reinterpret(g2_raw, "float32x64"), sf_two_over_L, mask_f32)
+                tz_g3 = T.simd.vmuls(T.reinterpret(g3_raw, "float32x64"), sf_two_over_L, mask_f32)
+                tz_u2 = T.simd.vmuls(T.reinterpret(u2_raw, "float32x64"), sf_two_over_L, mask_f32)
+                tz_u3 = T.simd.vmuls(T.reinterpret(u3_raw, "float32x64"), sf_two_over_L, mask_f32)
+                tz_g2 = T.simd.vmins(tz_g2, T.float32(80.0), mask_f32)
+                tz_g3 = T.simd.vmins(tz_g3, T.float32(80.0), mask_f32)
+                tz_u2 = T.simd.vmins(tz_u2, T.float32(80.0), mask_f32)
+                tz_u3 = T.simd.vmins(tz_u3, T.float32(80.0), mask_f32)
+                ex_g2 = T.simd.vexp(tz_g2, mask_f32, precision="ftz_true")
+                ex_g3 = T.simd.vexp(tz_g3, mask_f32, precision="ftz_true")
+                ex_u2 = T.simd.vexp(tz_u2, mask_f32, precision="ftz_true")
+                ex_u3 = T.simd.vexp(tz_u3, mask_f32, precision="ftz_true")
+                ez_g2 = T.simd.vadds(ex_g2, T.float32(1.0), mask_f32)
+                ez_g3 = T.simd.vadds(ex_g3, T.float32(1.0), mask_f32)
+                ez_u2 = T.simd.vadds(ex_u2, T.float32(1.0), mask_f32)
+                ez_u3 = T.simd.vadds(ex_u3, T.float32(1.0), mask_f32)
+                d_g2 = T.simd.vdiv(sf_neg_two_L, ez_g2, mask_f32, precision="ftz_true")
+                d_g3 = T.simd.vdiv(sf_neg_two_L, ez_g3, mask_f32, precision="ftz_true")
+                d_u2 = T.simd.vdiv(sf_neg_two_L, ez_u2, mask_f32, precision="ftz_true")
+                d_u3 = T.simd.vdiv(sf_neg_two_L, ez_u3, mask_f32, precision="ftz_true")
+                g2 = T.simd.vadds(d_g2, clamp_val, mask_f32)
+                g3 = T.simd.vadds(d_g3, clamp_val, mask_f32)
+                u2 = T.simd.vadds(d_u2, clamp_val, mask_f32)
+                u3 = T.simd.vadds(d_u3, clamp_val, mask_f32)
+                e2 = T.simd.vexpdif(zero_f32, g2, mask_f32)
+                e3 = T.simd.vexpdif(zero_f32, g3, mask_f32)
             else:
-                g0_ca = T.simd.vmins(T.reinterpret(g0_a, "float32x64"), clamp_val, mask_f32)
-                g1_ca = T.simd.vmins(T.reinterpret(g1_a, "float32x64"), clamp_val, mask_f32)
-                u0_ca = T.simd.vmaxs(T.simd.vmins(T.reinterpret(u0_a, "float32x64"), clamp_val, mask_f32), -clamp_val, mask_f32)
-                u1_ca = T.simd.vmaxs(T.simd.vmins(T.reinterpret(u1_a, "float32x64"), clamp_val, mask_f32), -clamp_val, mask_f32)
-                g0_cb = T.simd.vmins(T.reinterpret(g0_b, "float32x64"), clamp_val, mask_f32)
-                g1_cb = T.simd.vmins(T.reinterpret(g1_b, "float32x64"), clamp_val, mask_f32)
-                u0_cb = T.simd.vmaxs(T.simd.vmins(T.reinterpret(u0_b, "float32x64"), clamp_val, mask_f32), -clamp_val, mask_f32)
-                u1_cb = T.simd.vmaxs(T.simd.vmins(T.reinterpret(u1_b, "float32x64"), clamp_val, mask_f32), -clamp_val, mask_f32)
-
-            e0_a = T.simd.vadds(T.simd.vexp(T.simd.vsub(zero_f32, g0_ca, mask_f32), mask_f32), T.float32(1.0), mask_f32)
-            e1_a = T.simd.vadds(T.simd.vexp(T.simd.vsub(zero_f32, g1_ca, mask_f32), mask_f32), T.float32(1.0), mask_f32)
-            e0_b = T.simd.vadds(T.simd.vexp(T.simd.vsub(zero_f32, g0_cb, mask_f32), mask_f32), T.float32(1.0), mask_f32)
-            e1_b = T.simd.vadds(T.simd.vexp(T.simd.vsub(zero_f32, g1_cb, mask_f32), mask_f32), T.float32(1.0), mask_f32)
-
-            if apply_weight:
-                wv_a = T.simd.vld(ub_rw_f32[r0], "BRC_B32")
-                wv_b = T.simd.vld(ub_rw_f32[r1], "BRC_B32")
-                v0_a = T.simd.vmul(T.simd.vmul(T.simd.vdiv(g0_ca, e0_a, mask_f32), u0_ca, mask_f32), wv_a, mask_f32)
-                v1_a = T.simd.vmul(T.simd.vmul(T.simd.vdiv(g1_ca, e1_a, mask_f32), u1_ca, mask_f32), wv_a, mask_f32)
-                v0_b = T.simd.vmul(T.simd.vmul(T.simd.vdiv(g0_cb, e0_b, mask_f32), u0_cb, mask_f32), wv_b, mask_f32)
-                v1_b = T.simd.vmul(T.simd.vmul(T.simd.vdiv(g1_cb, e1_b, mask_f32), u1_cb, mask_f32), wv_b, mask_f32)
-            else:
-                v0_a = T.simd.vmul(T.simd.vdiv(g0_ca, e0_a, mask_f32), u0_ca, mask_f32)
-                v1_a = T.simd.vmul(T.simd.vdiv(g1_ca, e1_a, mask_f32), u1_ca, mask_f32)
-                v0_b = T.simd.vmul(T.simd.vdiv(g0_cb, e0_b, mask_f32), u0_cb, mask_f32)
-                v1_b = T.simd.vmul(T.simd.vdiv(g1_cb, e1_b, mask_f32), u1_cb, mask_f32)
-
-            if sglang_quant:
-                v0_a = T.simd.vcvt(T.simd.vcvt(v0_a, "bfloat16", mask_f32), "float32", mask16)
-                v1_a = T.simd.vcvt(T.simd.vcvt(v1_a, "bfloat16", mask_f32), "float32", mask16)
-                v0_b = T.simd.vcvt(T.simd.vcvt(v0_b, "bfloat16", mask_f32), "float32", mask16)
-                v1_b = T.simd.vcvt(T.simd.vcvt(v1_b, "bfloat16", mask_f32), "float32", mask16)
-
-            abs0_a = T.reinterpret(T.simd.vabs(v0_a, mask_f32), "uint32x64")
-            abs1_a = T.reinterpret(T.simd.vabs(v1_a, mask_f32), "uint32x64")
-            abs0_b = T.reinterpret(T.simd.vabs(v0_b, mask_f32), "uint32x64")
-            abs1_b = T.reinterpret(T.simd.vabs(v1_b, mask_f32), "uint32x64")
-            sel0_a = T.simd.vsel(T.simd.vdupv(T.simd.vcmax(abs0_a, mask32_f32)), T.simd.vdupv(T.simd.vcmax(abs0_a, mask_hi32_f32)), mask32_f32)
-            sel1_a = T.simd.vsel(T.simd.vdupv(T.simd.vcmax(abs1_a, mask32_f32)), T.simd.vdupv(T.simd.vcmax(abs1_a, mask_hi32_f32)), mask32_f32)
-            sel0_b = T.simd.vsel(T.simd.vdupv(T.simd.vcmax(abs0_b, mask32_f32)), T.simd.vdupv(T.simd.vcmax(abs0_b, mask_hi32_f32)), mask32_f32)
-            sel1_b = T.simd.vsel(T.simd.vdupv(T.simd.vcmax(abs1_b, mask32_f32)), T.simd.vdupv(T.simd.vcmax(abs1_b, mask_hi32_f32)), mask32_f32)
-            s0m_a = T.simd.vmaxs(sel0_a, T.uint32(0x38D1B717), mask_f32)
-            s1m_a = T.simd.vmaxs(sel1_a, T.uint32(0x38D1B717), mask_f32)
-            s0m_b = T.simd.vmaxs(sel0_b, T.uint32(0x38D1B717), mask_f32)
-            s1m_b = T.simd.vmaxs(sel1_b, T.uint32(0x38D1B717), mask_f32)
-            s0j_a = s0m_a if sglang_quant else T.simd.vadds(s0m_a, T.uint32(0x001FFFFF), mask_f32)
-            s1j_a = s1m_a if sglang_quant else T.simd.vadds(s1m_a, T.uint32(0x001FFFFF), mask_f32)
-            s0j_b = s0m_b if sglang_quant else T.simd.vadds(s0m_b, T.uint32(0x001FFFFF), mask_f32)
-            s1j_b = s1m_b if sglang_quant else T.simd.vadds(s1m_b, T.uint32(0x001FFFFF), mask_f32)
-            eb0_a = T.simd.vmins(T.simd.vsub(T.simd.vand(s0j_a, exp_mask, mask_f32), sub8_exp, mask_f32), T.uint32(0x7F000000), mask_f32)
-            eb1_a = T.simd.vmins(T.simd.vsub(T.simd.vand(s1j_a, exp_mask, mask_f32), sub8_exp, mask_f32), T.uint32(0x7F000000), mask_f32)
-            eb0_b = T.simd.vmins(T.simd.vsub(T.simd.vand(s0j_b, exp_mask, mask_f32), sub8_exp, mask_f32), T.uint32(0x7F000000), mask_f32)
-            eb1_b = T.simd.vmins(T.simd.vsub(T.simd.vand(s1j_b, exp_mask, mask_f32), sub8_exp, mask_f32), T.uint32(0x7F000000), mask_f32)
-            sc0_a = T.simd.vmul(v0_a, T.reinterpret(T.simd.vsub(inv_bias, eb0_a, mask_f32), "float32x64"), mask_f32)
-            sc1_a = T.simd.vmul(v1_a, T.reinterpret(T.simd.vsub(inv_bias, eb1_a, mask_f32), "float32x64"), mask_f32)
-            sc0_b = T.simd.vmul(v0_b, T.reinterpret(T.simd.vsub(inv_bias, eb0_b, mask_f32), "float32x64"), mask_f32)
-            sc1_b = T.simd.vmul(v1_b, T.reinterpret(T.simd.vsub(inv_bias, eb1_b, mask_f32), "float32x64"), mask_f32)
-            if sglang_quant:
-                sc0_a = T.simd.vmaxs(T.simd.vmins(sc0_a, T.float32(448.0), mask_f32), T.float32(-448.0), mask_f32)
-                sc1_a = T.simd.vmaxs(T.simd.vmins(sc1_a, T.float32(448.0), mask_f32), T.float32(-448.0), mask_f32)
-                sc0_b = T.simd.vmaxs(T.simd.vmins(sc0_b, T.float32(448.0), mask_f32), T.float32(-448.0), mask_f32)
-                sc1_b = T.simd.vmaxs(T.simd.vmins(sc1_b, T.float32(448.0), mask_f32), T.float32(-448.0), mask_f32)
-            fp8_0a = T.simd.vcvt(sc0_a, "float8_e4m3fn", mask_f32)
-            fp8_1a = T.simd.vcvt(sc1_a, "float8_e4m3fn", mask_f32)
-            fp8_0b = T.simd.vcvt(sc0_b, "float8_e4m3fn", mask_f32)
-            fp8_1b = T.simd.vcvt(sc1_b, "float8_e4m3fn", mask_f32)
-            e0s_a = T.simd.vshrs(eb0_a, 23, mask_f32)
-            e1s_a = T.simd.vshrs(eb1_a, 23, mask_f32)
-            e0s_b = T.simd.vshrs(eb0_b, 23, mask_f32)
-            e1s_b = T.simd.vshrs(eb1_b, 23, mask_f32)
-            sf0u_a = T.simd.vor(T.simd.vdupv(T.simd.vcmax(e0s_a, mask32_f32)), T.simd.vshls(T.simd.vdupv(T.simd.vcmax(e0s_a, mask_hi32_f32)), 8, mask_f32), mask_f32)
-            sf1u_a = T.simd.vor(T.simd.vdupv(T.simd.vcmax(e1s_a, mask32_f32)), T.simd.vshls(T.simd.vdupv(T.simd.vcmax(e1s_a, mask_hi32_f32)), 8, mask_f32), mask_f32)
-            sf0u_b = T.simd.vor(T.simd.vdupv(T.simd.vcmax(e0s_b, mask32_f32)), T.simd.vshls(T.simd.vdupv(T.simd.vcmax(e0s_b, mask_hi32_f32)), 8, mask_f32), mask_f32)
-            sf1u_b = T.simd.vor(T.simd.vdupv(T.simd.vcmax(e1s_b, mask32_f32)), T.simd.vshls(T.simd.vdupv(T.simd.vcmax(e1s_b, mask_hi32_f32)), 8, mask_f32), mask_f32)
-            T.simd.vsts(ub_sf_i16[256 + stage_idx * 256], T.reinterpret(T.simd.vor(sf0u_a, T.simd.vshls(sf0u_a, 16, mask_f32), mask_f32), "int16x128"), rm0, "NORM_B16")
-            T.simd.vsts(ub_sf_i16[256 + stage_idx * 256 + 128], T.reinterpret(T.simd.vor(sf1u_a, T.simd.vshls(sf1u_a, 16, mask_f32), mask_f32), "int16x128"), rm0, "NORM_B16")
-            T.simd.vsts(ub_sf_i16[256 + stage_idx * 256], T.reinterpret(T.simd.vor(sf0u_b, T.simd.vshls(sf0u_b, 16, mask_f32), mask_f32), "int16x128"), rm1, "NORM_B16")
-            T.simd.vsts(ub_sf_i16[256 + stage_idx * 256 + 128], T.reinterpret(T.simd.vor(sf1u_b, T.simd.vshls(sf1u_b, 16, mask_f32), mask_f32), "int16x128"), rm1, "NORM_B16")
-            c_a, _u_a = T.simd.vdintlv(T.reinterpret(fp8_0a, "uint16x128"), T.reinterpret(fp8_1a, "uint16x128"))
-            c_b, _u_b = T.simd.vdintlv(T.reinterpret(fp8_0b, "uint16x128"), T.reinterpret(fp8_1b, "uint16x128"))
-            T.simd.vsts(out_bytes[stage_idx, r0, 0], T.simd.vpack(c_a), mask_fp8, "NORM_B8")
-            T.simd.vsts(out_bytes[stage_idx, r1, 0], T.simd.vpack(c_b), mask_fp8, "NORM_B8")
-
-        if (valid_m & 1) == 1:
-            row = valid_m - 1
-            row_mask = T.simd.vcmps(indices, T.uint16(row), mask16, op="eq")
-            g0_raw, g1_raw = T.simd.vintlv(zero_bf16, T.simd.vld(ub_accum[stage_idx, row, 0]))
-            u0_raw, u1_raw = T.simd.vintlv(zero_bf16, T.simd.vld(ub_accum[stage_idx, row, 128]))
-            if soft_clamp:
-                tz_g0 = T.simd.vmul(T.reinterpret(g0_raw, "float32x64"), sf_two_over_L, mask_f32)
-                tz_g1 = T.simd.vmul(T.reinterpret(g1_raw, "float32x64"), sf_two_over_L, mask_f32)
-                tz_u0 = T.simd.vmul(T.reinterpret(u0_raw, "float32x64"), sf_two_over_L, mask_f32)
-                tz_u1 = T.simd.vmul(T.reinterpret(u1_raw, "float32x64"), sf_two_over_L, mask_f32)
-                ez_g0 = T.simd.vadds(T.simd.vexp(tz_g0, mask_f32), T.float32(1.0), mask_f32)
-                ez_g1 = T.simd.vadds(T.simd.vexp(tz_g1, mask_f32), T.float32(1.0), mask_f32)
-                ez_u0 = T.simd.vadds(T.simd.vexp(tz_u0, mask_f32), T.float32(1.0), mask_f32)
-                ez_u1 = T.simd.vadds(T.simd.vexp(tz_u1, mask_f32), T.float32(1.0), mask_f32)
-                g0 = T.simd.vmul(T.simd.vadds(T.simd.vmul(T.simd.vdiv(sf_ones, ez_g0, mask_f32), sf_neg_two, mask_f32), T.float32(1.0), mask_f32), sf_L, mask_f32)
-                g1 = T.simd.vmul(T.simd.vadds(T.simd.vmul(T.simd.vdiv(sf_ones, ez_g1, mask_f32), sf_neg_two, mask_f32), T.float32(1.0), mask_f32), sf_L, mask_f32)
-                u0 = T.simd.vmul(T.simd.vadds(T.simd.vmul(T.simd.vdiv(sf_ones, ez_u0, mask_f32), sf_neg_two, mask_f32), T.float32(1.0), mask_f32), sf_L, mask_f32)
-                u1 = T.simd.vmul(T.simd.vadds(T.simd.vmul(T.simd.vdiv(sf_ones, ez_u1, mask_f32), sf_neg_two, mask_f32), T.float32(1.0), mask_f32), sf_L, mask_f32)
-            else:
+                # Clamp + fused exp(0 - gate) across all 4 vectors back-to-back to hide vexp latency
                 g0 = T.simd.vmins(T.reinterpret(g0_raw, "float32x64"), clamp_val, mask_f32)
-                g1 = T.simd.vmins(T.reinterpret(g1_raw, "float32x64"), clamp_val, mask_f32)
                 u0 = T.simd.vmaxs(T.simd.vmins(T.reinterpret(u0_raw, "float32x64"), clamp_val, mask_f32), -clamp_val, mask_f32)
+                e0 = T.simd.vexpdif(zero_f32, g0, mask_f32)
+
+                g1 = T.simd.vmins(T.reinterpret(g1_raw, "float32x64"), clamp_val, mask_f32)
                 u1 = T.simd.vmaxs(T.simd.vmins(T.reinterpret(u1_raw, "float32x64"), clamp_val, mask_f32), -clamp_val, mask_f32)
-            e0 = T.simd.vadds(T.simd.vexp(T.simd.vsub(zero_f32, g0, mask_f32), mask_f32), T.float32(1.0), mask_f32)
-            e1 = T.simd.vadds(T.simd.vexp(T.simd.vsub(zero_f32, g1, mask_f32), mask_f32), T.float32(1.0), mask_f32)
+                e1 = T.simd.vexpdif(zero_f32, g1, mask_f32)
+
+                g2 = T.simd.vmins(T.reinterpret(g2_raw, "float32x64"), clamp_val, mask_f32)
+                u2 = T.simd.vmaxs(T.simd.vmins(T.reinterpret(u2_raw, "float32x64"), clamp_val, mask_f32), -clamp_val, mask_f32)
+                e2 = T.simd.vexpdif(zero_f32, g2, mask_f32)
+
+                g3 = T.simd.vmins(T.reinterpret(g3_raw, "float32x64"), clamp_val, mask_f32)
+                u3 = T.simd.vmaxs(T.simd.vmins(T.reinterpret(u3_raw, "float32x64"), clamp_val, mask_f32), -clamp_val, mask_f32)
+                e3 = T.simd.vexpdif(zero_f32, g3, mask_f32)
+
+            # SwiGLU + optional route_weight across all 4 vectors (4-way pipelined bare HW asc_div hiding SFU latency)
+            e0 = T.simd.vadds(e0, T.float32(1.0), mask_f32)
+            e1 = T.simd.vadds(e1, T.float32(1.0), mask_f32)
+            e2 = T.simd.vadds(e2, T.float32(1.0), mask_f32)
+            e3 = T.simd.vadds(e3, T.float32(1.0), mask_f32)
+            q0 = T.simd.vdiv(g0, e0, mask_f32, precision="ftz_true")
+            q1 = T.simd.vdiv(g1, e1, mask_f32, precision="ftz_true")
+            q2 = T.simd.vdiv(g2, e2, mask_f32, precision="ftz_true")
+            q3 = T.simd.vdiv(g3, e3, mask_f32, precision="ftz_true")
+            v0 = T.simd.vmul(q0, u0, mask_f32)
+            v1 = T.simd.vmul(q1, u1, mask_f32)
+            v2 = T.simd.vmul(q2, u2, mask_f32)
+            v3 = T.simd.vmul(q3, u3, mask_f32)
             if apply_weight:
-                w_vec = T.simd.vld(ub_rw_f32[row], "BRC_B32")
-                v0 = T.simd.vmul(T.simd.vmul(T.simd.vdiv(g0, e0, mask_f32), u0, mask_f32), w_vec, mask_f32)
-                v1 = T.simd.vmul(T.simd.vmul(T.simd.vdiv(g1, e1, mask_f32), u1, mask_f32), w_vec, mask_f32)
-            else:
-                v0 = T.simd.vmul(T.simd.vdiv(g0, e0, mask_f32), u0, mask_f32)
-                v1 = T.simd.vmul(T.simd.vdiv(g1, e1, mask_f32), u1, mask_f32)
-            if sglang_quant:
-                v0 = T.simd.vcvt(T.simd.vcvt(v0, "bfloat16", mask_f32), "float32", mask16)
-                v1 = T.simd.vcvt(T.simd.vcvt(v1, "bfloat16", mask_f32), "float32", mask16)
-            abs0 = T.reinterpret(T.simd.vabs(v0, mask_f32), "uint32x64")
-            abs1 = T.reinterpret(T.simd.vabs(v1, mask_f32), "uint32x64")
-            sel0_min = T.simd.vmaxs(T.simd.vsel(T.simd.vdupv(T.simd.vcmax(abs0, mask32_f32)), T.simd.vdupv(T.simd.vcmax(abs0, mask_hi32_f32)), mask32_f32), T.uint32(0x38D1B717), mask_f32)
-            sel1_min = T.simd.vmaxs(T.simd.vsel(T.simd.vdupv(T.simd.vcmax(abs1, mask32_f32)), T.simd.vdupv(T.simd.vcmax(abs1, mask_hi32_f32)), mask32_f32), T.uint32(0x38D1B717), mask_f32)
-            sel0_adj = sel0_min if sglang_quant else T.simd.vadds(sel0_min, T.uint32(0x001FFFFF), mask_f32)
-            sel1_adj = sel1_min if sglang_quant else T.simd.vadds(sel1_min, T.uint32(0x001FFFFF), mask_f32)
-            exp0_bits = T.simd.vmins(T.simd.vsub(T.simd.vand(sel0_adj, exp_mask, mask_f32), sub8_exp, mask_f32), T.uint32(0x7F000000), mask_f32)
-            exp1_bits = T.simd.vmins(T.simd.vsub(T.simd.vand(sel1_adj, exp_mask, mask_f32), sub8_exp, mask_f32), T.uint32(0x7F000000), mask_f32)
-            scaled0 = T.simd.vmul(v0, T.reinterpret(T.simd.vsub(inv_bias, exp0_bits, mask_f32), "float32x64"), mask_f32)
-            scaled1 = T.simd.vmul(v1, T.reinterpret(T.simd.vsub(inv_bias, exp1_bits, mask_f32), "float32x64"), mask_f32)
-            if sglang_quant:
-                scaled0 = T.simd.vmaxs(T.simd.vmins(scaled0, T.float32(448.0), mask_f32), T.float32(-448.0), mask_f32)
-                scaled1 = T.simd.vmaxs(T.simd.vmins(scaled1, T.float32(448.0), mask_f32), T.float32(-448.0), mask_f32)
-            fp8_0 = T.simd.vcvt(scaled0, "float8_e4m3fn", mask_f32)
-            fp8_1 = T.simd.vcvt(scaled1, "float8_e4m3fn", mask_f32)
-            e0_sh = T.simd.vshrs(exp0_bits, 23, mask_f32)
-            e1_sh = T.simd.vshrs(exp1_bits, 23, mask_f32)
-            sf0_u32 = T.simd.vor(T.simd.vdupv(T.simd.vcmax(e0_sh, mask32_f32)), T.simd.vshls(T.simd.vdupv(T.simd.vcmax(e0_sh, mask_hi32_f32)), 8, mask_f32), mask_f32)
-            sf1_u32 = T.simd.vor(T.simd.vdupv(T.simd.vcmax(e1_sh, mask32_f32)), T.simd.vshls(T.simd.vdupv(T.simd.vcmax(e1_sh, mask_hi32_f32)), 8, mask_f32), mask_f32)
-            T.simd.vsts(ub_sf_i16[256 + stage_idx * 256], T.reinterpret(T.simd.vor(sf0_u32, T.simd.vshls(sf0_u32, 16, mask_f32), mask_f32), "int16x128"), row_mask, "NORM_B16")
-            T.simd.vsts(ub_sf_i16[256 + stage_idx * 256 + 128], T.reinterpret(T.simd.vor(sf1_u32, T.simd.vshls(sf1_u32, 16, mask_f32), mask_f32), "int16x128"), row_mask, "NORM_B16")
-            compact, _unused = T.simd.vdintlv(T.reinterpret(fp8_0, "uint16x128"), T.reinterpret(fp8_1, "uint16x128"))
-            T.simd.vsts(out_bytes[stage_idx, row, 0], T.simd.vpack(compact), mask_fp8, "NORM_B8")
+                w0, rw_ptr = T.simd.vld(rw_ptr, "BRC_B32", post_inc=1)
+                w1, rw_ptr = T.simd.vld(rw_ptr, "BRC_B32", post_inc=1)
+                v0 = T.simd.vmul(v0, w0, mask_f32)
+                v1 = T.simd.vmul(v1, w0, mask_f32)
+                v2 = T.simd.vmul(v2, w1, mask_f32)
+                v3 = T.simd.vmul(v3, w1, mask_f32)
+
+            _quant_store_pair(v0, r0, 0, stage_idx, out_bytes, ub_sf_i16, mask_f32, mask32_f32, mask_hi32_f32, mask16, exp_mask, sub8_exp, inv_bias, hi_idx_u32, sglang_quant)
+            _quant_store_pair(v1, r0, 1, stage_idx, out_bytes, ub_sf_i16, mask_f32, mask32_f32, mask_hi32_f32, mask16, exp_mask, sub8_exp, inv_bias, hi_idx_u32, sglang_quant)
+            _quant_store_pair(v2, r1, 0, stage_idx, out_bytes, ub_sf_i16, mask_f32, mask32_f32, mask_hi32_f32, mask16, exp_mask, sub8_exp, inv_bias, hi_idx_u32, sglang_quant)
+            _quant_store_pair(v3, r1, 1, stage_idx, out_bytes, ub_sf_i16, mask_f32, mask32_f32, mask_hi32_f32, mask16, exp_mask, sub8_exp, inv_bias, hi_idx_u32, sglang_quant)
 
 
 # ===========================================================================
@@ -640,10 +628,27 @@ def build_mega_moe_stage4(
     shared_routed_post_scale: float | None = None,
     combine_urma: bool = False,
     use_sentinel_combine: bool | None = None,
-    trace: bool = False,
-    num_ai_cores: int = K_NUM_AI_CORES,
+    early_shared_l2: bool = False,
+    rms_sentinel_half_db: bool = True,
+    lpt_schedule: bool = False,
+    trace_offset_bytes: int = 0,
+    sim_meta_delay_cycles: int = 0,
+    sim_pull_delay_cycles: int = 0,
+    sim_push_delay_cycles: int = 0,
+    sim_tail_delay_cycles: int = 0,
 ):
-    """Compile the Stage 4 1:1 AscendC-Parity TileLang Mega-MoE kernel (1 launch / rank, Prefill & Decode)."""
+    """Compile the Stage 4 1:1 AscendC-Parity TileLang Mega-MoE kernel (1 launch / rank, Prefill & Decode).
+
+    Optional GLM-CSA / SGLang / EP64 modes (compile-time specialized, zero overhead when disabled):
+      - `soft_clamp=True`: applies smooth `L * tanh(x / L)` to gate and up (requires finite positive
+        `activation_clamp` at launch time; passing `+inf` or `<= 0` produces NaN/invalid clamp).
+      - `shared_routed_post_scale`: finite float enabling SGLang semantics (defers route weights to
+        Combine, rounds routed sum to BF16 before scaling and adding shared output, and uses SGLang
+        BF16-round + floor-UE8M0 + clamp-448 MXFP8 quant). Requires `num_shared_experts > 0` and
+        `has_rms_norm=False`.
+      - `combine_urma=True`: enables 2-lane HCOMM UBC_CTP (URMA) Combine Push with dual-bank `0xFF`
+        Sentinel protocol (`use_sentinel_combine=True`) for EP8/16/32/64 low-latency Decode.
+    """
     if combine_urma:
         assert low_latency and num_ranks in (8, 16, 32, 64), (
             f"combine_urma=True requires low_latency=True and num_ranks in (8,16,32,64), got low_latency={low_latency}, num_ranks={num_ranks}"
@@ -671,7 +676,6 @@ def build_mega_moe_stage4(
         num_topk=num_topk,
         hidden=hidden,
         intermediate_hidden=intermediate_hidden,
-        num_ai_cores=num_ai_cores,
     )
 
     E_local = num_experts // num_ranks
@@ -682,7 +686,6 @@ def build_mega_moe_stage4(
     SF_CHUNK = 32
     MAD_M, MAD_N, MAD_K = 256, 128, 128
     NUM_FP4_STAGES = 4
-    NUM_NZ_STAGES = 2 if low_latency else 1
     FP4_STAGE_BYTES = BLOCK_N * BLOCK_K // 2
     V_SCRATCH_BYTES = BLOCK_N * BLOCK_K
 
@@ -693,7 +696,7 @@ def build_mega_moe_stage4(
     RING_ROWS = ws_layout.num_ring_rows
     SH_M_BLKS = max(ws_layout.num_max_shared_m_blocks, 1)
     PADDED_SH_ROWS = max(ws_layout.num_padded_shared_rows, BLOCK_M)
-    WS_BYTES = ws_layout.num_aligned_bytes
+    WS_BYTES = max(ws_layout.num_aligned_bytes, int(trace_offset_bytes) + 4096) if trace_offset_bytes else ws_layout.num_aligned_bytes
 
     header_src = (
         f"#define TL_S4_NUM_RANKS {num_ranks}\n"
@@ -710,8 +713,14 @@ def build_mega_moe_stage4(
         f"#define TL_S4_USE_SENTINEL {1 if use_sentinel else 0}\n"
         f"#define TL_S4_COMBINE_URMA {1 if combine_urma else 0}\n"
         f"#define TL_S4_SOFT_CLAMP {1 if soft_clamp else 0}\n"
-        f"#define TL_S4_TRACE {1 if trace else 0}\n"
-        f"#define TL_S4_NUM_AI_CORES {num_ai_cores}\n"
+        f"#define TL_S4_EARLY_SHARED_L2 {1 if early_shared_l2 else 0}\n"
+        f"#define TL_S4_RMS_SENTINEL_HALF_DB {1 if rms_sentinel_half_db else 0}\n"
+        f"#define TL_S4_LPT_SCHEDULE {1 if lpt_schedule else 0}\n"
+        f"#define TL_S4_TRACE_OFFSET {int(trace_offset_bytes)}ull\n"
+        f"#define TL_S4_SIM_META_DELAY_CYCLES {int(sim_meta_delay_cycles)}ull\n"
+        f"#define TL_S4_SIM_PULL_DELAY_CYCLES {int(sim_pull_delay_cycles)}ull\n"
+        f"#define TL_S4_SIM_PUSH_DELAY_CYCLES {int(sim_push_delay_cycles)}ull\n"
+        f"#define TL_S4_SIM_TAIL_DELAY_CYCLES {int(sim_tail_delay_cycles)}ull\n"
         + STAGE4_COMM_SRC
     )
 
@@ -730,190 +739,187 @@ def build_mega_moe_stage4(
     def _jit_factory():
         # Zero-branch arithmetic stage helpers (1:1 AscendC layout: contiguous L1/L0 slots)
         @T.macro
-        def copy_a_to_l1(src_mat, m0, k0, vm, vk, num_k_c, s_l1, l1a_0):
-            T.call_extern("handle", "tl_mega_s4::aic_copy_a_stage", T.address_of(l1a_0[0, 0]), s_l1, T.address_of(src_mat[0, 0]), m0, k0, vm, vk, num_k_c)
+        def copy_a_to_l1(src_mat, m0, k0, vm, vk, num_k_c, s_l1, l1a):
+            T.call_extern("handle", "tl_mega_s4::aic_copy_a_stage", T.address_of(l1a[0, 0, 0]), s_l1, T.address_of(src_mat[0, 0]), m0, k0, vm, vk, num_k_c)
 
         @T.macro
-        def copy_sh_b_to_l1(sh_w, w_blk, k0, vk, num_k_val, reuse_sh, s_l1, l1b_0):
-            T.call_extern("handle", "tl_mega_s4::aic_copy_shared_b_stage", T.address_of(l1b_0[0, 0]), s_l1, T.address_of(sh_w[0, 0, 0]), w_blk, k0, vk, num_k_val, reuse_sh)
+        def copy_sh_b_to_l1(sh_w, w_blk, k0, vk, num_k_val, reuse_sh, s_l1, l1b):
+            T.call_extern("handle", "tl_mega_s4::aic_copy_shared_b_stage", T.address_of(l1b[0, 0, 0]), s_l1, T.address_of(sh_w[0, 0, 0]), w_blk, k0, vk, num_k_val, reuse_sh)
 
         @T.macro
-        def copy_sfa_row_to_l1(src_sf, m0, sf0, vm, cp, sf_total_c, s_sf, sfa0):
-            T.call_extern("handle", "tl_mega_s4::aic_copy_sfa_row_stage", T.address_of(sfa0[0, 0]), s_sf, T.address_of(src_sf[0, 0]), m0, sf0, vm, cp, sf_total_c)
+        def copy_sfa_row_to_l1(src_sf, m0, sf0, vm, cp, sf_total_c, s_sf, l1_sfa):
+            T.call_extern("handle", "tl_mega_s4::aic_copy_sfa_row_stage", T.address_of(l1_sfa[0, 0, 0]), s_sf, T.address_of(src_sf[0, 0]), m0, sf0, vm, cp, sf_total_c)
 
         @T.macro
-        def copy_sfa_col_to_l1(src_sf_blk, blk, sf0, vm, cp, sf_total_c, s_sf, sfa0):
-            T.call_extern("handle", "tl_mega_s4::aic_copy_sfa_col_stage", T.address_of(sfa0[0, 0]), s_sf, T.address_of(src_sf_blk[0, 0, 0]), blk, sf0, vm, cp, sf_total_c)
+        def copy_sfa_col_to_l1(src_sf_blk, blk, sf0, vm, cp, sf_total_c, s_sf, l1_sfa):
+            T.call_extern("handle", "tl_mega_s4::aic_copy_sfa_col_stage", T.address_of(l1_sfa[0, 0, 0]), s_sf, T.address_of(src_sf_blk[0, 0, 0]), blk, sf0, vm, cp, sf_total_c)
 
         @T.macro
-        def copy_sfb_to_l1(src_bsf, w_blk, sf0, cp, sf_total_c, sf_reuse, s_sf, sfb0):
-            T.call_extern("handle", "tl_mega_s4::aic_copy_sfb_stage", T.address_of(sfb0[0, 0]), s_sf, T.address_of(src_bsf[0, 0, 0]), w_blk, sf0, cp, sf_total_c, sf_reuse)
+        def copy_sfb_to_l1(src_bsf, w_blk, sf0, cp, sf_total_c, sf_reuse, s_sf, l1_sfb):
+            T.call_extern("handle", "tl_mega_s4::aic_copy_sfb_stage", T.address_of(l1_sfb[0, 0, 0]), s_sf, T.address_of(src_bsf[0, 0, 0]), w_blk, sf0, cp, sf_total_c, sf_reuse)
 
         @T.macro
-        def load_l0a_and_sfa(am, km, sf_in, s_l1, s_sf, s_l0a, l1a_0, l1a_1, l1a_2, sfa0, sfa1, sfa2, sfa3, l0a_0, l0a_1, l0a_sf_0, l0a_sf_1, wait_sf):
-            if s_l0a == 0:
-                if s_l1 == 0:
-                    T.copy(l1a_0[0:am, km : km + 128], l0a_0[0:am, 0:128])
-                elif s_l1 == 1:
-                    T.copy(l1a_1[0:am, km : km + 128], l0a_0[0:am, 0:128])
-                else:
-                    T.copy(l1a_2[0:am, km : km + 128], l0a_0[0:am, 0:128])
-                if wait_sf:
-                    T.ascend_wait_flag("MTE2_MTE1", 3 + T.min(T.max(s_sf, 0), 3))
-                if s_sf == 0:
-                    T.copy(sfa0[0:am, sf_in : sf_in + 2], l0a_sf_0[0:am, 0:2])
-                elif s_sf == 1:
-                    T.copy(sfa1[0:am, sf_in : sf_in + 2], l0a_sf_0[0:am, 0:2])
-                elif s_sf == 2:
-                    T.copy(sfa2[0:am, sf_in : sf_in + 2], l0a_sf_0[0:am, 0:2])
-                else:
-                    T.copy(sfa3[0:am, sf_in : sf_in + 2], l0a_sf_0[0:am, 0:2])
-            else:
-                if s_l1 == 0:
-                    T.copy(l1a_0[0:am, km : km + 128], l0a_1[0:am, 0:128])
-                elif s_l1 == 1:
-                    T.copy(l1a_1[0:am, km : km + 128], l0a_1[0:am, 0:128])
-                else:
-                    T.copy(l1a_2[0:am, km : km + 128], l0a_1[0:am, 0:128])
-                if wait_sf:
-                    T.ascend_wait_flag("MTE2_MTE1", 3 + T.min(T.max(s_sf, 0), 3))
-                if s_sf == 0:
-                    T.copy(sfa0[0:am, sf_in : sf_in + 2], l0a_sf_1[0:am, 0:2])
-                elif s_sf == 1:
-                    T.copy(sfa1[0:am, sf_in : sf_in + 2], l0a_sf_1[0:am, 0:2])
-                elif s_sf == 2:
-                    T.copy(sfa2[0:am, sf_in : sf_in + 2], l0a_sf_1[0:am, 0:2])
-                else:
-                    T.copy(sfa3[0:am, sf_in : sf_in + 2], l0a_sf_1[0:am, 0:2])
-
-        @T.macro
-        def load_l0b_and_mad(am, n0, km, sf_in, s_l1, s_sf, s_l0a, s_l0b, is_first_k, is_last_k, l1b_0, l1b_1, l1b_2, sfb0, sfb1, sfb2, sfb3, l0a_0, l0a_1, l0a_sf_0, l0a_sf_1, l0b_0, l0b_1, l0b_sf_0, l0b_sf_1, l0c_cur):
-            uf = T.Select(is_last_k, 3, 2)
-            if s_l0b == 0:
-                if s_l1 == 0:
-                    T.copy(l1b_0[n0 : n0 + 128, km : km + 128], l0b_0[0:128, 0:128])
-                elif s_l1 == 1:
-                    T.copy(l1b_1[n0 : n0 + 128, km : km + 128], l0b_0[0:128, 0:128])
-                else:
-                    T.copy(l1b_2[n0 : n0 + 128, km : km + 128], l0b_0[0:128, 0:128])
-                if s_sf == 0:
-                    T.copy(sfb0[n0 : n0 + 128, sf_in : sf_in + 2], l0b_sf_0[0:128, 0:2])
-                elif s_sf == 1:
-                    T.copy(sfb1[n0 : n0 + 128, sf_in : sf_in + 2], l0b_sf_0[0:128, 0:2])
-                elif s_sf == 2:
-                    T.copy(sfb2[n0 : n0 + 128, sf_in : sf_in + 2], l0b_sf_0[0:128, 0:2])
-                else:
-                    T.copy(sfb3[n0 : n0 + 128, sf_in : sf_in + 2], l0b_sf_0[0:128, 0:2])
-                T.ascend_set_flag("MTE1_M", 0)
-                T.ascend_wait_flag("MTE1_M", 0)
-                if s_l0a == 0:
-                    if is_first_k:
-                        T.gemm_blockscaled(l0a_0[0:am, 0:128], l0b_0[0:128, 0:128], l0c_cur[0:am, 0:128], l0a_sf_0[0:am, 0:2], l0b_sf_0[0:128, 0:2], transpose_B=True, clear_accum=True, unit_flag_ctrl=uf)
-                    else:
-                        T.gemm_blockscaled(l0a_0[0:am, 0:128], l0b_0[0:128, 0:128], l0c_cur[0:am, 0:128], l0a_sf_0[0:am, 0:2], l0b_sf_0[0:128, 0:2], transpose_B=True, clear_accum=False, unit_flag_ctrl=uf)
-                else:
-                    if is_first_k:
-                        T.gemm_blockscaled(l0a_1[0:am, 0:128], l0b_0[0:128, 0:128], l0c_cur[0:am, 0:128], l0a_sf_1[0:am, 0:2], l0b_sf_0[0:128, 0:2], transpose_B=True, clear_accum=True, unit_flag_ctrl=uf)
-                    else:
-                        T.gemm_blockscaled(l0a_1[0:am, 0:128], l0b_0[0:128, 0:128], l0c_cur[0:am, 0:128], l0a_sf_1[0:am, 0:2], l0b_sf_0[0:128, 0:2], transpose_B=True, clear_accum=False, unit_flag_ctrl=uf)
-                T.ascend_set_flag("M_MTE1", 0)
-            else:
-                if s_l1 == 0:
-                    T.copy(l1b_0[n0 : n0 + 128, km : km + 128], l0b_1[0:128, 0:128])
-                elif s_l1 == 1:
-                    T.copy(l1b_1[n0 : n0 + 128, km : km + 128], l0b_1[0:128, 0:128])
-                else:
-                    T.copy(l1b_2[n0 : n0 + 128, km : km + 128], l0b_1[0:128, 0:128])
-                if s_sf == 0:
-                    T.copy(sfb0[n0 : n0 + 128, sf_in : sf_in + 2], l0b_sf_1[0:128, 0:2])
-                elif s_sf == 1:
-                    T.copy(sfb1[n0 : n0 + 128, sf_in : sf_in + 2], l0b_sf_1[0:128, 0:2])
-                elif s_sf == 2:
-                    T.copy(sfb2[n0 : n0 + 128, sf_in : sf_in + 2], l0b_sf_1[0:128, 0:2])
-                else:
-                    T.copy(sfb3[n0 : n0 + 128, sf_in : sf_in + 2], l0b_sf_1[0:128, 0:2])
-                T.ascend_set_flag("MTE1_M", 1)
-                T.ascend_wait_flag("MTE1_M", 1)
-                if s_l0a == 0:
-                    if is_first_k:
-                        T.gemm_blockscaled(l0a_0[0:am, 0:128], l0b_1[0:128, 0:128], l0c_cur[0:am, 0:128], l0a_sf_0[0:am, 0:2], l0b_sf_1[0:128, 0:2], transpose_B=True, clear_accum=True, unit_flag_ctrl=uf)
-                    else:
-                        T.gemm_blockscaled(l0a_0[0:am, 0:128], l0b_1[0:128, 0:128], l0c_cur[0:am, 0:128], l0a_sf_0[0:am, 0:2], l0b_sf_1[0:128, 0:2], transpose_B=True, clear_accum=False, unit_flag_ctrl=uf)
-                else:
-                    if is_first_k:
-                        T.gemm_blockscaled(l0a_1[0:am, 0:128], l0b_1[0:128, 0:128], l0c_cur[0:am, 0:128], l0a_sf_1[0:am, 0:2], l0b_sf_1[0:128, 0:2], transpose_B=True, clear_accum=True, unit_flag_ctrl=uf)
-                    else:
-                        T.gemm_blockscaled(l0a_1[0:am, 0:128], l0b_1[0:128, 0:128], l0c_cur[0:am, 0:128], l0a_sf_1[0:am, 0:2], l0b_sf_1[0:128, 0:2], transpose_B=True, clear_accum=False, unit_flag_ctrl=uf)
-                T.ascend_set_flag("M_MTE1", 1)
-
-        @T.macro
-        def load_l0a_and_sfa_m128(
-            am, sf_in, s_l1, s_sf, s_l0a,
-            l1a_0, l1a_1, l1a_2,
-            sfa0, sfa1, sfa2, sfa3,
-            l0a_0, l0a_1,
-            wait_sf,
-        ):
+        def load_l0a_and_sfa(is_m128_const: bool, am, km, sf_in, s_l1, s_sf, s_l0a, l1a, l1_sfa, l0a, wait_sf):
             m_fr = am // 16
             wsf = T.Select(wait_sf, 1, 0)
             ev_sf = 3 + s_sf
             T.call_extern(
                 "handle",
-                "tl_mega_s4::aic_load_l0a_m128_ptrs",
-                T.address_of(l0a_0[0, 0]),
-                T.address_of(l0a_1[0, 0]),
+                "tl_mega_s4::aic_load_l0a_stage<256>" if is_m128_const else "tl_mega_s4::aic_load_l0a_stage<128>",
+                T.address_of(l0a[0, 0, 0]),
                 s_l0a,
-                T.address_of(l1a_0[0, 0]),
-                T.address_of(l1a_1[0, 0]),
-                T.address_of(l1a_2[0, 0]),
+                T.address_of(l1a[0, 0, 0]),
                 s_l1,
-                T.address_of(sfa0[0, 0]),
-                T.address_of(sfa1[0, 0]),
-                T.address_of(sfa2[0, 0]),
-                T.address_of(sfa3[0, 0]),
+                T.address_of(l1_sfa[0, 0, 0]),
                 s_sf,
                 m_fr,
+                km,
                 sf_in,
                 wsf,
                 ev_sf,
             )
 
         @T.macro
-        def load_l0b_and_mad_m128(
-            am, n0, sf_in, s_l1, s_sf, s_l0a, s_l0b, is_first_k, is_last_k,
-            l1b_0, l1b_1, l1b_2,
-            sfb0, sfb1, sfb2, sfb3,
-            l0a_0, l0a_1,
-            l0b_0, l0b_1,
-            l0c_cur,
-        ):
+        def load_l0b_and_mad(is_m128_const: bool, am, n0, km, sf_in, s_l1, s_sf, s_l0a, s_l0b, is_first_k, is_last_k, l1b, l1_sfb, l0a, l0b, l0c_cur):
             uf = T.Select(is_last_k, 3, 2)
             clr = T.Select(is_first_k, 1, 0)
             T.call_extern(
                 "handle",
-                "tl_mega_s4::aic_load_l0b_and_mad_m128_ptrs",
+                "tl_mega_s4::aic_load_l0b_and_mad_stage<256>" if is_m128_const else "tl_mega_s4::aic_load_l0b_and_mad_stage<128>",
                 T.address_of(l0c_cur[0, 0]),
-                T.address_of(l0a_0[0, 0]),
-                T.address_of(l0a_1[0, 0]),
+                T.address_of(l0a[0, 0, 0]),
                 s_l0a,
-                T.address_of(l0b_0[0, 0]),
-                T.address_of(l0b_1[0, 0]),
+                T.address_of(l0b[0, 0, 0]),
                 s_l0b,
-                T.address_of(l1b_0[0, 0]),
-                T.address_of(l1b_1[0, 0]),
-                T.address_of(l1b_2[0, 0]),
+                T.address_of(l1b[0, 0, 0]),
                 s_l1,
-                T.address_of(sfb0[0, 0]),
-                T.address_of(sfb1[0, 0]),
-                T.address_of(sfb2[0, 0]),
-                T.address_of(sfb3[0, 0]),
+                T.address_of(l1_sfb[0, 0, 0]),
                 s_sf,
                 n0,
+                km,
                 sf_in,
                 am,
                 uf,
                 clr,
             )
+
+        @T.macro
+        def store_l0c_epilogue(
+            is_l1_const: bool,
+            is_m128_const: bool,
+            n_sub_c: int,
+            is_shared,
+            vm,
+            am,
+            in_m0_sh,
+            in_m0_r,
+            n_blk_c,
+            pool_blk,
+            num_sh_m_blks,
+            num_issued,
+            aic_stage,
+            ws_u8,
+            rank_idx,
+            l0c_cur,
+            ub_accum,
+            sh_out_cur,
+            r_out_cur,
+        ):
+            if (not is_l1_const) and (n_sub_c == 0) and (is_shared == 0):
+                T.call_extern(
+                    "handle",
+                    "tl_mega_s4::aic_wait_ring_output",
+                    T.address_of(ws_u8[0]),
+                    rank_idx,
+                    num_sh_m_blks,
+                    pool_blk,
+                )
+            if is_l1_const:
+                step0 = vm if is_m128_const else T.min(STORE_BLOCK_M, vm)
+                s0 = aic_stage[5]
+                s1 = 1 - s0
+                if s0 == 0:
+                    if n_sub_c == 0:
+                        T.ascend_cross_core_wait_flag(4, "PIPE_FIX", 16 + 0)
+                    T.copy(
+                        l0c_cur[0:step0, 0:MAD_N],
+                        ub_accum[0, 0:step0, n_sub_c * MAD_N : (n_sub_c + 1) * MAD_N],
+                        l0_pitch=am // 16,
+                        unit_flag_ctrl=3,
+                        sub_blockid=1,
+                    )
+                    if n_sub_c == 1:
+                        T.ascend_cross_core_set_flag(4, "PIPE_FIX", 16 + 0)
+                else:
+                    if n_sub_c == 0:
+                        T.ascend_cross_core_wait_flag(4, "PIPE_FIX", 16 + 1)
+                    T.copy(
+                        l0c_cur[0:step0, 0:MAD_N],
+                        ub_accum[1, 0:step0, n_sub_c * MAD_N : (n_sub_c + 1) * MAD_N],
+                        l0_pitch=am // 16,
+                        unit_flag_ctrl=3,
+                        sub_blockid=1,
+                    )
+                    if n_sub_c == 1:
+                        T.ascend_cross_core_set_flag(4, "PIPE_FIX", 16 + 1)
+                if is_m128_const:
+                    if n_sub_c == 1:
+                        aic_stage[5] = s1
+                else:
+                    if vm > STORE_BLOCK_M:
+                        step1 = vm - STORE_BLOCK_M
+                        if s1 == 0:
+                            if n_sub_c == 0:
+                                T.ascend_cross_core_wait_flag(4, "PIPE_FIX", 16 + 0)
+                            T.call_extern(
+                                "handle",
+                                "tl_mega_s4::aic_copy_l0c_to_ub_m128",
+                                T.address_of(ub_accum[0, 0, n_sub_c * MAD_N]),
+                                T.address_of(l0c_cur[0, 0]),
+                                step1,
+                                am,
+                            )
+                            if n_sub_c == 1:
+                                T.ascend_cross_core_set_flag(4, "PIPE_FIX", 16 + 0)
+                        else:
+                            if n_sub_c == 0:
+                                T.ascend_cross_core_wait_flag(4, "PIPE_FIX", 16 + 1)
+                            T.call_extern(
+                                "handle",
+                                "tl_mega_s4::aic_copy_l0c_to_ub_m128",
+                                T.address_of(ub_accum[1, 0, n_sub_c * MAD_N]),
+                                T.address_of(l0c_cur[0, 0]),
+                                step1,
+                                am,
+                            )
+                            if n_sub_c == 1:
+                                T.ascend_cross_core_set_flag(4, "PIPE_FIX", 16 + 1)
+                    else:
+                        if n_sub_c == 1:
+                            aic_stage[5] = s1
+            else:
+                fix_s = num_issued & 1
+                if n_sub_c == 0:
+                    T.ascend_cross_core_wait_flag(4, "PIPE_FIX", 16 + 2 + fix_s)
+                out_col = n_blk_c * BLOCK_N + n_sub_c * MAD_N
+                if is_shared == 1:
+                    T.copy(
+                        l0c_cur[0:vm, 0:MAD_N],
+                        sh_out_cur[in_m0_sh : in_m0_sh + vm, out_col : out_col + MAD_N],
+                        l0_pitch=am // 16,
+                        unit_flag_ctrl=3,
+                        l2_cache_ctrl="NORMAL_FV",
+                    )
+                else:
+                    T.copy(
+                        l0c_cur[0:vm, 0:MAD_N],
+                        r_out_cur[in_m0_r : in_m0_r + vm, out_col : out_col + MAD_N],
+                        l0_pitch=am // 16,
+                        unit_flag_ctrl=3,
+                        l2_cache_ctrl="NORMAL_FV",
+                    )
+                if n_sub_c == 1:
+                    T.ascend_cross_core_set_flag(4, "PIPE_FIX", 16 + 2 + fix_s)
 
         @T.macro
         def run_aic_k_loop(
@@ -936,27 +942,24 @@ def build_mega_moe_stage4(
             num_issued,
             ws_u8,
             rank_idx,
-            in_x_cur,
-            in_x_sf_row_cur,
+            sh_x_cur,
+            sh_sf_cur,
             r_x_cur,
-            r_x_sf_row_cur,
-            sh_l2_x_cur,
-            sh_l2_sf_col_cur,
-            r_l2_x_cur,
-            r_l2_sf_col_cur,
+            r_sf_cur,
             sh_w_cur,
             sh_w_sf_cur,
             r_w_sf_cur,
             sh_out_cur,
             r_out_cur,
             ub_accum,
-            l1a_0, l1a_1, l1a_2,
-            l1b_0, l1b_1, l1b_2,
-            l1_sfa_0, l1_sfa_1, l1_sfa_2, l1_sfa_3,
-            l1_sfb_0, l1_sfb_1, l1_sfb_2, l1_sfb_3,
-            l0a_0, l0a_1, l0a_sf_0, l0a_sf_1,
-            l0b_0, l0b_1, l0b_sf_0, l0b_sf_1,
-            l0c_0, l0c_1,
+            l1a,
+            l1b,
+            l1_sfa,
+            l1_sfb,
+            l0a,
+            l0b,
+            l0c_0,
+            l0c_1,
         ):
             in_blk_sh = T.min(T.max(in_blk, 0), SH_M_BLKS - 1)
             in_blk_r = T.min(T.max(in_blk, 0), RING_BLKS - 1)
@@ -983,15 +986,15 @@ def build_mega_moe_stage4(
                 # 1. Shared B prefetch (before wait_for_block!)
                 if is_shared == 1:
                     T.ascend_wait_flag("MTE1_MTE2", ev_l1)
-                    copy_sh_b_to_l1(sh_w_cur, w_blk_sh, k0, BLOCK_K, k_const_elems, reuse_sh, s_l1, l1b_0)
+                    copy_sh_b_to_l1(sh_w_cur, w_blk_sh, k0, BLOCK_K, k_const_elems, reuse_sh, s_l1, l1b)
 
                 # 2. Weight SF prefetch (once per 32 SF-pairs = 8 K-blocks, before wait_for_block!)
                 if is_sf_load:
                     T.ascend_wait_flag("MTE1_MTE2", ev_sf)
                     if is_shared == 1:
-                        copy_sfb_to_l1(sh_w_sf_cur, w_blk_sh, sf_pair, num_cp, sf_total_c, sf_reuse, s_sf, l1_sfb_0)
+                        copy_sfb_to_l1(sh_w_sf_cur, w_blk_sh, sf_pair, num_cp, sf_total_c, sf_reuse, s_sf, l1_sfb)
                     else:
-                        copy_sfb_to_l1(r_w_sf_cur, w_blk_r, sf_pair, num_cp, sf_total_c, sf_reuse, s_sf, l1_sfb_0)
+                        copy_sfb_to_l1(r_w_sf_cur, w_blk_r, sf_pair, num_cp, sf_total_c, sf_reuse, s_sf, l1_sfb)
 
                 # 3. Wait for activation readiness on kb == 0 (after weights are already in flight!)
                 if kb == 0:
@@ -1011,341 +1014,72 @@ def build_mega_moe_stage4(
                 # 4. Activation A & SFA load
                 if is_shared == 0:
                     T.ascend_wait_flag("MTE1_MTE2", ev_l1)
-                if is_l1_const:
-                    if is_shared == 1:
-                        copy_a_to_l1(in_x_cur, in_m0_sh, k0, valid_m, BLOCK_K, k_const_elems, s_l1, l1a_0)
-                    else:
-                        copy_a_to_l1(r_x_cur, in_m0_r, k0, valid_m, BLOCK_K, k_const_elems, s_l1, l1a_0)
+                if is_shared == 1:
+                    copy_a_to_l1(sh_x_cur, in_m0_sh, k0, valid_m, BLOCK_K, k_const_elems, s_l1, l1a)
                 else:
-                    if is_shared == 1:
-                        copy_a_to_l1(sh_l2_x_cur, in_m0_sh, k0, valid_m, BLOCK_K, k_const_elems, s_l1, l1a_0)
-                    else:
-                        copy_a_to_l1(r_l2_x_cur, in_m0_r, k0, valid_m, BLOCK_K, k_const_elems, s_l1, l1a_0)
+                    copy_a_to_l1(r_x_cur, in_m0_r, k0, valid_m, BLOCK_K, k_const_elems, s_l1, l1a)
                 T.ascend_set_flag("MTE2_MTE1", ev_l1)
 
                 if is_sf_load:
                     if is_l1_const:
                         if is_shared == 1:
-                            copy_sfa_row_to_l1(in_x_sf_row_cur, in_m0_sh, sf_pair, valid_m, num_cp, sf_total_c, s_sf, l1_sfa_0)
+                            copy_sfa_row_to_l1(sh_sf_cur, in_m0_sh, sf_pair, valid_m, num_cp, sf_total_c, s_sf, l1_sfa)
                         else:
-                            copy_sfa_row_to_l1(r_x_sf_row_cur, in_m0_r, sf_pair, valid_m, num_cp, sf_total_c, s_sf, l1_sfa_0)
+                            copy_sfa_row_to_l1(r_sf_cur, in_m0_r, sf_pair, valid_m, num_cp, sf_total_c, s_sf, l1_sfa)
                     else:
                         if is_shared == 1:
-                            copy_sfa_col_to_l1(sh_l2_sf_col_cur, in_blk_sh, sf_pair, valid_m, num_cp, sf_total_c, s_sf, l1_sfa_0)
+                            copy_sfa_col_to_l1(sh_sf_cur, in_blk_sh, sf_pair, valid_m, num_cp, sf_total_c, s_sf, l1_sfa)
                         else:
-                            copy_sfa_col_to_l1(r_l2_sf_col_cur, in_blk_r, sf_pair, valid_m, num_cp, sf_total_c, s_sf, l1_sfa_0)
+                            copy_sfa_col_to_l1(r_sf_cur, in_blk_r, sf_pair, valid_m, num_cp, sf_total_c, s_sf, l1_sfa)
                     T.ascend_set_flag("MTE2_MTE1", ev_sf)
 
-                # 5. Wait for L1A (and L1B for !is_m128_const; for is_m128_const, overlap L0A load with L1B arrival!)
+                # 5. Wait for L1A (and L1B for !is_m128_const; for is_m128_const, overlap L0A load with L1B arrival)
                 T.ascend_wait_flag("MTE2_MTE1", ev_l1)
                 if not is_m128_const:
                     if is_shared == 0:
                         T.ascend_cross_core_wait_flag(4, "PIPE_MTE1", ev_l1)
 
-                # 6. Double-buffered L0A/L0B/MAD loop
-                if is_m128_const:
-                    # Fast path for valid_m <= 128: MAD_M=128, MAD_K=256 (1 K-substep, straight-line n_sub=0,1!)
-                    am128 = T.min(aligned_m, 128)
-                    vm128 = T.min(valid_m, 128)
-                    sf_in = (kb & 7) * 4
-                    is_first_k = kb == 0
-                    is_last_k = kb == (num_k_blks_c - 1)
+                # 6. Double-buffered L0A/L0B/MAD loop (M128: 1x K=256 substep; M256: 2x K=128 substeps)
+                am_k = T.min(aligned_m, 128) if is_m128_const else aligned_m
+                vm_k = T.min(valid_m, 128) if is_m128_const else valid_m
+                for k_sub in T.serial(1 if is_m128_const else 2):
+                    km = 0 if is_m128_const else k_sub * MAD_K
+                    sf_in = (kb & 7) * 4 if is_m128_const else (kb & 7) * 4 + k_sub * 2
+                    is_first_k = (kb == 0) if is_m128_const else ((kb == 0) and (k_sub == 0))
+                    is_last_k = (kb == num_k_blks_c - 1) if is_m128_const else ((kb == num_k_blks_c - 1) and (k_sub == 1))
+                    wait_sf_k = is_sf_load if is_m128_const else (is_sf_load and (k_sub == 0))
 
                     if wait_l0a == 1:
                         T.ascend_wait_flag("M_MTE1", T.min(T.max(s_l0b, 0), 1))
-                    load_l0a_and_sfa_m128(
-                        am128, sf_in, s_l1, s_sf, s_l0a,
-                        l1a_0, l1a_1, l1a_2,
-                        l1_sfa_0, l1_sfa_1, l1_sfa_2, l1_sfa_3,
-                        l0a_0, l0a_1,
-                        is_sf_load,
-                    )
-                    if is_shared == 0:
-                        # L1A is completely consumed by L0A load above; release L1A early and wait L1B now!
-                        T.ascend_set_flag("MTE1_MTE2", ev_l1)
-                        T.ascend_cross_core_wait_flag(4, "PIPE_MTE1", ev_l1)
+                    load_l0a_and_sfa(is_m128_const, am_k, km, sf_in, s_l1, s_sf, s_l0a, l1a, l1_sfa, l0a, wait_sf_k)
+                    if is_m128_const:
+                        if is_shared == 0:
+                            T.ascend_set_flag("MTE1_MTE2", ev_l1)
+                            T.ascend_cross_core_wait_flag(4, "PIPE_MTE1", ev_l1)
 
-                    # n_sub == 0 (cols 0..127)
+                    # N-substep 0 (cols 0..127 -> l0c_0)
                     if wait_l0a == 0:
                         T.ascend_wait_flag("M_MTE1", T.min(T.max(s_l0b, 0), 1))
-                    load_l0b_and_mad_m128(
-                        am128, 0, sf_in, s_l1, s_sf, s_l0a, s_l0b,
-                        is_first_k, is_last_k,
-                        l1b_0, l1b_1, l1b_2,
-                        l1_sfb_0, l1_sfb_1, l1_sfb_2, l1_sfb_3,
-                        l0a_0, l0a_1, l0b_0, l0b_1, l0c_0,
-                    )
+                    load_l0b_and_mad(is_m128_const, am_k, 0, km, sf_in, s_l1, s_sf, s_l0a, s_l0b, is_first_k, is_last_k, l1b, l1_sfb, l0a, l0b, l0c_0)
                     s_l0b = 1 - s_l0b
                     if is_last_k:
-                        if (not is_l1_const) and is_shared == 0:
-                            T.call_extern(
-                                "handle",
-                                "tl_mega_s4::aic_wait_ring_output",
-                                T.address_of(ws_u8[0]),
-                                rank_idx,
-                                num_sh_m_blks,
-                                pool_blk,
-                            )
-                        if is_l1_const:
-                            T.ascend_cross_core_wait_flag(4, "PIPE_FIX", 16 + 0)
-                            T.copy(
-                                l0c_0[0:vm128, 0:MAD_N],
-                                ub_accum[0, 0:vm128, 0:MAD_N],
-                                l0_pitch=am128 // 16,
-                                unit_flag_ctrl=3,
-                                sub_blockid=1,
-                            )
-                        else:
-                            fix_s = num_issued & 1
-                            T.ascend_cross_core_wait_flag(4, "PIPE_FIX", 16 + 2 + fix_s)
-                            out_col0 = n_blk_c * BLOCK_N
-                            if is_shared == 1:
-                                T.copy(
-                                    l0c_0[0:vm128, 0:MAD_N],
-                                    sh_out_cur[in_m0_sh : in_m0_sh + vm128, out_col0 : out_col0 + MAD_N],
-                                    l0_pitch=am128 // 16,
-                                    unit_flag_ctrl=3,
-                                    l2_cache_ctrl="NORMAL_FV",
-                                )
-                            else:
-                                T.copy(
-                                    l0c_0[0:vm128, 0:MAD_N],
-                                    r_out_cur[in_m0_r : in_m0_r + vm128, out_col0 : out_col0 + MAD_N],
-                                    l0_pitch=am128 // 16,
-                                    unit_flag_ctrl=3,
-                                    l2_cache_ctrl="NORMAL_FV",
-                                )
+                        store_l0c_epilogue(
+                            is_l1_const, is_m128_const, 0, is_shared, vm_k, am_k, in_m0_sh, in_m0_r, n_blk_c, pool_blk,
+                            num_sh_m_blks, num_issued, aic_stage, ws_u8, rank_idx, l0c_0, ub_accum, sh_out_cur, r_out_cur,
+                        )
 
-                    # n_sub == 1 (cols 128..255)
+                    # N-substep 1 (cols 128..255 -> l0c_1)
                     T.ascend_wait_flag("M_MTE1", T.min(T.max(s_l0b, 0), 1))
-                    load_l0b_and_mad_m128(
-                        am128, 128, sf_in, s_l1, s_sf, s_l0a, s_l0b,
-                        is_first_k, is_last_k,
-                        l1b_0, l1b_1, l1b_2,
-                        l1_sfb_0, l1_sfb_1, l1_sfb_2, l1_sfb_3,
-                        l0a_0, l0a_1, l0b_0, l0b_1, l0c_1,
-                    )
+                    load_l0b_and_mad(is_m128_const, am_k, MAD_N, km, sf_in, s_l1, s_sf, s_l0a, s_l0b, is_first_k, is_last_k, l1b, l1_sfb, l0a, l0b, l0c_1)
                     s_l0b = 1 - s_l0b
                     if is_last_k:
-                        if is_l1_const:
-                            T.copy(
-                                l0c_1[0:vm128, 0:MAD_N],
-                                ub_accum[0, 0:vm128, MAD_N : 2 * MAD_N],
-                                l0_pitch=am128 // 16,
-                                unit_flag_ctrl=3,
-                                sub_blockid=1,
-                            )
-                            T.ascend_cross_core_set_flag(4, "PIPE_FIX", 16 + 0)
-                        else:
-                            fix_s = num_issued & 1
-                            out_col1 = n_blk_c * BLOCK_N + MAD_N
-                            if is_shared == 1:
-                                T.copy(
-                                    l0c_1[0:vm128, 0:MAD_N],
-                                    sh_out_cur[in_m0_sh : in_m0_sh + vm128, out_col1 : out_col1 + MAD_N],
-                                    l0_pitch=am128 // 16,
-                                    unit_flag_ctrl=3,
-                                    l2_cache_ctrl="NORMAL_FV",
-                                )
-                            else:
-                                T.copy(
-                                    l0c_1[0:vm128, 0:MAD_N],
-                                    r_out_cur[in_m0_r : in_m0_r + vm128, out_col1 : out_col1 + MAD_N],
-                                    l0_pitch=am128 // 16,
-                                    unit_flag_ctrl=3,
-                                    l2_cache_ctrl="NORMAL_FV",
-                                )
-                            T.ascend_cross_core_set_flag(4, "PIPE_FIX", 16 + 2 + fix_s)
+                        store_l0c_epilogue(
+                            is_l1_const, is_m128_const, 1, is_shared, vm_k, am_k, in_m0_sh, in_m0_r, n_blk_c, pool_blk,
+                            num_sh_m_blks, num_issued, aic_stage, ws_u8, rank_idx, l0c_1, ub_accum, sh_out_cur, r_out_cur,
+                        )
 
                     wait_l0a = 0
                     s_l0a = 1 - s_l0a
-                else:
-                    # Full block path for valid_m > 128: MAD_M=256, MAD_K=128 (2 K-substeps of 128 x 2 N-substeps of 128)
-                    for k_sub in T.serial(2):
-                        km = k_sub * MAD_K
-                        sf_in = (kb % 8) * 4 + k_sub * 2
-                        is_first_k = (kb == 0) and (k_sub == 0)
-                        is_last_k = (kb == num_k_blks_c - 1) and (k_sub == 1)
-
-                        if wait_l0a == 1:
-                            T.ascend_wait_flag("M_MTE1", T.min(T.max(s_l0b, 0), 1))
-                        load_l0a_and_sfa(
-                            aligned_m, km, sf_in, s_l1, s_sf, s_l0a,
-                            l1a_0, l1a_1, l1a_2,
-                            l1_sfa_0, l1_sfa_1, l1_sfa_2, l1_sfa_3,
-                            l0a_0, l0a_1, l0a_sf_0, l0a_sf_1,
-                            is_sf_load and (k_sub == 0),
-                        )
-
-                        for n_sub in T.serial(2):
-                            n0 = n_sub * MAD_N
-                            if n_sub != 0 or wait_l0a == 0:
-                                T.ascend_wait_flag("M_MTE1", T.min(T.max(s_l0b, 0), 1))
-                            if n_sub == 0:
-                                load_l0b_and_mad(
-                                    aligned_m, 0, km, sf_in, s_l1, s_sf, s_l0a, s_l0b,
-                                    is_first_k, is_last_k,
-                                    l1b_0, l1b_1, l1b_2,
-                                    l1_sfb_0, l1_sfb_1, l1_sfb_2, l1_sfb_3,
-                                    l0a_0, l0a_1, l0a_sf_0, l0a_sf_1,
-                                    l0b_0, l0b_1, l0b_sf_0, l0b_sf_1,
-                                    l0c_0,
-                                )
-                            else:
-                                load_l0b_and_mad(
-                                    aligned_m, 128, km, sf_in, s_l1, s_sf, s_l0a, s_l0b,
-                                    is_first_k, is_last_k,
-                                    l1b_0, l1b_1, l1b_2,
-                                    l1_sfb_0, l1_sfb_1, l1_sfb_2, l1_sfb_3,
-                                    l0a_0, l0a_1, l0a_sf_0, l0a_sf_1,
-                                    l0b_0, l0b_1, l0b_sf_0, l0b_sf_1,
-                                    l0c_1,
-                                )
-                            s_l0b = 1 - s_l0b
-
-                            if is_last_k:
-                                if (not is_l1_const) and n_sub == 0 and is_shared == 0:
-                                    T.call_extern(
-                                        "handle",
-                                        "tl_mega_s4::aic_wait_ring_output",
-                                        T.address_of(ws_u8[0]),
-                                        rank_idx,
-                                        num_sh_m_blks,
-                                        pool_blk,
-                                    )
-                                if is_l1_const:
-                                    step0 = T.min(STORE_BLOCK_M, valid_m)
-                                    s0 = aic_stage[6]
-                                    s1 = 1 - s0
-                                    if n_sub == 0:
-                                        if s0 == 0:
-                                            T.ascend_cross_core_wait_flag(4, "PIPE_FIX", 16 + 0)
-                                            T.copy(
-                                                l0c_0[0:step0, 0:MAD_N],
-                                                ub_accum[0, 0:step0, 0:MAD_N],
-                                                l0_pitch=aligned_m // 16,
-                                                unit_flag_ctrl=3,
-                                                sub_blockid=1,
-                                            )
-                                        else:
-                                            T.ascend_cross_core_wait_flag(4, "PIPE_FIX", 16 + 1)
-                                            T.copy(
-                                                l0c_0[0:step0, 0:MAD_N],
-                                                ub_accum[1, 0:step0, 0:MAD_N],
-                                                l0_pitch=aligned_m // 16,
-                                                unit_flag_ctrl=3,
-                                                sub_blockid=1,
-                                            )
-                                    else:
-                                        if s0 == 0:
-                                            T.copy(
-                                                l0c_1[0:step0, 0:MAD_N],
-                                                ub_accum[0, 0:step0, MAD_N : 2 * MAD_N],
-                                                l0_pitch=aligned_m // 16,
-                                                unit_flag_ctrl=3,
-                                                sub_blockid=1,
-                                            )
-                                            T.ascend_cross_core_set_flag(4, "PIPE_FIX", 16 + 0)
-                                        else:
-                                            T.copy(
-                                                l0c_1[0:step0, 0:MAD_N],
-                                                ub_accum[1, 0:step0, MAD_N : 2 * MAD_N],
-                                                l0_pitch=aligned_m // 16,
-                                                unit_flag_ctrl=3,
-                                                sub_blockid=1,
-                                            )
-                                            T.ascend_cross_core_set_flag(4, "PIPE_FIX", 16 + 1)
-                                    if valid_m > STORE_BLOCK_M:
-                                        step1 = valid_m - STORE_BLOCK_M
-                                        if n_sub == 0:
-                                            if s1 == 0:
-                                                T.ascend_cross_core_wait_flag(4, "PIPE_FIX", 16 + 0)
-                                                T.call_extern(
-                                                    "handle",
-                                                    "tl_mega_s4::aic_copy_l0c_to_ub_m128",
-                                                    T.address_of(ub_accum[0, 0, 0]),
-                                                    T.address_of(l0c_0[0, 0]),
-                                                    step1,
-                                                    aligned_m,
-                                                )
-                                            else:
-                                                T.ascend_cross_core_wait_flag(4, "PIPE_FIX", 16 + 1)
-                                                T.call_extern(
-                                                    "handle",
-                                                    "tl_mega_s4::aic_copy_l0c_to_ub_m128",
-                                                    T.address_of(ub_accum[1, 0, 0]),
-                                                    T.address_of(l0c_0[0, 0]),
-                                                    step1,
-                                                    aligned_m,
-                                                )
-                                        else:
-                                            if s1 == 0:
-                                                T.call_extern(
-                                                    "handle",
-                                                    "tl_mega_s4::aic_copy_l0c_to_ub_m128",
-                                                    T.address_of(ub_accum[0, 0, MAD_N]),
-                                                    T.address_of(l0c_1[0, 0]),
-                                                    step1,
-                                                    aligned_m,
-                                                )
-                                                T.ascend_cross_core_set_flag(4, "PIPE_FIX", 16 + 0)
-                                            else:
-                                                T.call_extern(
-                                                    "handle",
-                                                    "tl_mega_s4::aic_copy_l0c_to_ub_m128",
-                                                    T.address_of(ub_accum[1, 0, MAD_N]),
-                                                    T.address_of(l0c_1[0, 0]),
-                                                    step1,
-                                                    aligned_m,
-                                                )
-                                                T.ascend_cross_core_set_flag(4, "PIPE_FIX", 16 + 1)
-                                    else:
-                                        if n_sub == 1:
-                                            aic_stage[6] = s1
-                                else:
-                                    fix_s = num_issued & 1
-                                    if n_sub == 0:
-                                        T.ascend_cross_core_wait_flag(4, "PIPE_FIX", 16 + 2 + fix_s)
-                                    out_col = n_blk_c * BLOCK_N + n0
-                                    if is_shared == 1:
-                                        if n_sub == 0:
-                                            T.copy(
-                                                l0c_0[0:valid_m, 0:MAD_N],
-                                                sh_out_cur[in_m0_sh : in_m0_sh + valid_m, out_col : out_col + MAD_N],
-                                                l0_pitch=aligned_m // 16,
-                                                unit_flag_ctrl=3,
-                                                l2_cache_ctrl="NORMAL_FV",
-                                            )
-                                        else:
-                                            T.copy(
-                                                l0c_1[0:valid_m, 0:MAD_N],
-                                                sh_out_cur[in_m0_sh : in_m0_sh + valid_m, out_col : out_col + MAD_N],
-                                                l0_pitch=aligned_m // 16,
-                                                unit_flag_ctrl=3,
-                                                l2_cache_ctrl="NORMAL_FV",
-                                            )
-                                    else:
-                                        if n_sub == 0:
-                                            T.copy(
-                                                l0c_0[0:valid_m, 0:MAD_N],
-                                                r_out_cur[in_m0_r : in_m0_r + valid_m, out_col : out_col + MAD_N],
-                                                l0_pitch=aligned_m // 16,
-                                                unit_flag_ctrl=3,
-                                                l2_cache_ctrl="NORMAL_FV",
-                                            )
-                                        else:
-                                            T.copy(
-                                                l0c_1[0:valid_m, 0:MAD_N],
-                                                r_out_cur[in_m0_r : in_m0_r + valid_m, out_col : out_col + MAD_N],
-                                                l0_pitch=aligned_m // 16,
-                                                unit_flag_ctrl=3,
-                                                l2_cache_ctrl="NORMAL_FV",
-                                            )
-                                    if n_sub == 1:
-                                        T.ascend_cross_core_set_flag(4, "PIPE_FIX", 16 + 2 + fix_s)
-
-                        wait_l0a = 0
-                        s_l0a = 1 - s_l0a
 
                 # 7. Release L1A / L1B / SF credits
                 if is_m128_const:
@@ -1367,6 +1101,62 @@ def build_mega_moe_stage4(
             aic_stage[2] = s_l0a
             aic_stage[3] = s_l0b
             aic_stage[4] = wait_l0a
+
+        @T.macro
+        def run_aic_task(
+            is_l1_const: bool,
+            num_k_blks_c: int,
+            sf_total_c: int,
+            is_shared,
+            valid_m,
+            aligned_m,
+            pool_blk,
+            n_blk,
+            w_blk,
+            sf_reuse,
+            in_blk,
+            num_sh_m_blks,
+            num_l1_n_blks,
+            reuse_sh,
+            aic_stage,
+            num_issued,
+            ws_u8,
+            rank_idx,
+            sh_x_cur,
+            sh_sf_cur,
+            r_x_cur,
+            r_sf_cur,
+            sh_w_cur,
+            sh_w_sf_cur,
+            r_w_sf_cur,
+            sh_out_cur,
+            r_out_cur,
+            ub_accum,
+            l1a,
+            l1b,
+            l1_sfa,
+            l1_sfb,
+            l0a,
+            l0b,
+            l0c_0,
+            l0c_1,
+        ):
+            if valid_m <= 128:
+                run_aic_k_loop(
+                    is_l1_const, True, num_k_blks_c, sf_total_c,
+                    is_shared, valid_m, aligned_m, pool_blk, n_blk, w_blk, sf_reuse, in_blk,
+                    num_sh_m_blks, num_l1_n_blks, reuse_sh, aic_stage, num_issued, ws_u8, rank_idx,
+                    sh_x_cur, sh_sf_cur, r_x_cur, r_sf_cur, sh_w_cur, sh_w_sf_cur, r_w_sf_cur,
+                    sh_out_cur, r_out_cur, ub_accum, l1a, l1b, l1_sfa, l1_sfb, l0a, l0b, l0c_0, l0c_1,
+                )
+            else:
+                run_aic_k_loop(
+                    is_l1_const, False, num_k_blks_c, sf_total_c,
+                    is_shared, valid_m, aligned_m, pool_blk, n_blk, w_blk, sf_reuse, in_blk,
+                    num_sh_m_blks, num_l1_n_blks, reuse_sh, aic_stage, num_issued, ws_u8, rank_idx,
+                    sh_x_cur, sh_sf_cur, r_x_cur, r_sf_cur, sh_w_cur, sh_w_sf_cur, r_w_sf_cur,
+                    sh_out_cur, r_out_cur, ub_accum, l1a, l1b, l1_sfa, l1_sfb, l0a, l0b, l0c_0, l0c_1,
+                )
 
         @T.macro
         def run_stage4_kernel(
@@ -1400,7 +1190,7 @@ def build_mega_moe_stage4(
             urma_channels_addr,
             urma_rows,
         ):
-            with T.Kernel(num_ai_cores) as block_idx:
+            with T.Kernel(K_NUM_AI_CORES) as block_idx:
                 T.import_source(header_src)
 
                 # Keep TileLang's dynamic UB allocation at 192 KiB (ub_accum=128 KiB + ub_v_scratch=64 KiB)
@@ -1410,42 +1200,25 @@ def build_mega_moe_stage4(
                 ub_accum = T.alloc_shared((2, STORE_BLOCK_M, BLOCK_N), "bfloat16")
                 ub_v_scratch = T.alloc_shared((V_SCRATCH_BYTES,), "uint8")
 
-                # L1 (exact 512 KiB): 3x64K A, 3x64K B, 4x16K SFA, 4x16K SFB
-                l1a_0 = T.alloc_l1((BLOCK_M, BLOCK_K), "float8_e4m3fn")
-                l1a_1 = T.alloc_l1((BLOCK_M, BLOCK_K), "float8_e4m3fn")
-                l1a_2 = T.alloc_l1((BLOCK_M, BLOCK_K), "float8_e4m3fn")
-                l1b_0 = T.alloc_l1((BLOCK_N, BLOCK_K), "float8_e4m3fn")
-                l1b_1 = T.alloc_l1((BLOCK_N, BLOCK_K), "float8_e4m3fn")
-                l1b_2 = T.alloc_l1((BLOCK_N, BLOCK_K), "float8_e4m3fn")
-                l1_sfa_0 = T.alloc_l1((BLOCK_M, SF_CHUNK), "uint16")
-                l1_sfa_1 = T.alloc_l1((BLOCK_M, SF_CHUNK), "uint16")
-                l1_sfa_2 = T.alloc_l1((BLOCK_M, SF_CHUNK), "uint16")
-                l1_sfa_3 = T.alloc_l1((BLOCK_M, SF_CHUNK), "uint16")
-                l1_sfb_0 = T.alloc_l1((BLOCK_N, SF_CHUNK), "uint16")
-                l1_sfb_1 = T.alloc_l1((BLOCK_N, SF_CHUNK), "uint16")
-                l1_sfb_2 = T.alloc_l1((BLOCK_N, SF_CHUNK), "uint16")
-                l1_sfb_3 = T.alloc_l1((BLOCK_N, SF_CHUNK), "uint16")
+                # L1 (exact 512 KiB): 3x64K A [0..192K), 3x64K B [192K..384K), 4x16K SFA [384K..448K), 4x16K SFB [448K..512K)
+                l1a = T.alloc_l1((3, BLOCK_M, BLOCK_K), "float8_e4m3fn")
+                l1b = T.alloc_l1((3, BLOCK_N, BLOCK_K), "float8_e4m3fn")
+                l1_sfa = T.alloc_l1((4, BLOCK_M, SF_CHUNK), "uint16")
+                l1_sfb = T.alloc_l1((4, BLOCK_N, SF_CHUNK), "uint16")
 
                 # ===========================================================
                 # AIC: Persistent Manual-Schedule 4-GEMM Pipeline
                 # ===========================================================
                 with T.Cube():
                     # Physical L0A (2x32 KiB), L0B (2x32 KiB), L0C (2x128 KiB) — reused across M128xK256 and M256xK128!
-                    l0a_0 = T.alloc_l0a((MAD_M, MAD_K), "float8_e4m3fn")
-                    l0a_1 = T.alloc_l0a((MAD_M, MAD_K), "float8_e4m3fn")
-                    l0a_sf_0 = T.alloc_l0a_sf(l0a_0)
-                    l0a_sf_1 = T.alloc_l0a_sf(l0a_1)
-                    l0b_0 = T.alloc_l0b((128, 256), "float8_e4m3fn")
-                    l0b_1 = T.alloc_l0b((128, 256), "float8_e4m3fn")
-                    l0b_sf_0 = T.alloc_l0b_sf(l0b_0)
-                    l0b_sf_1 = T.alloc_l0b_sf(l0b_1)
+                    l0a = T.alloc_l0a((2, MAD_M, MAD_K), "float8_e4m3fn")
+                    l0b = T.alloc_l0b((2, 128, 256), "float8_e4m3fn")
                     l0c_0 = T.alloc_l0c((BLOCK_M, MAD_N), "float32")
                     l0c_1 = T.alloc_l0c((BLOCK_M, MAD_N), "float32")
 
                     aic_st = T.alloc_local((16,), "int64")
-                    meta = T.alloc_local((16,), "int32")
-                    aic_stage = T.alloc_local((7,), "int32")
-                    T.call_extern("handle", "tl_mega_s4::aic_init", T.address_of(aic_st[0]), T.address_of(aic_stage[0]))
+                    meta = T.alloc_local((13,), "int32")
+                    T.call_extern("handle", "tl_mega_s4::aic_init", T.address_of(aic_st[0]))
 
                     # Initial reuse credits (exact 1:1 with mega_moe.hpp lines 508-510)
                     T.ascend_set_flag("M_MTE1", 0)
@@ -1458,6 +1231,13 @@ def build_mega_moe_stage4(
                     T.ascend_set_flag("MTE1_MTE2", 5)
                     T.ascend_set_flag("MTE1_MTE2", 6)
 
+                    aic_stage = T.alloc_local((6,), "int32")
+                    aic_stage[0] = 0  # s_l1
+                    aic_stage[1] = 0  # s_sf
+                    aic_stage[2] = 0  # s_l0a
+                    aic_stage[3] = 0  # s_l0b
+                    aic_stage[4] = 1  # wait_before_l0a
+                    aic_stage[5] = 0  # l1_ub_stage
                     num_issued = T.alloc_var("int32", init=0)
                     has_task = T.alloc_var("int32", init=1)
 
@@ -1477,142 +1257,52 @@ def build_mega_moe_stage4(
                             valid_m = T.min(T.max(meta[2], 1), BLOCK_M)
                             m_fracs = T.min(T.max((valid_m + 15) // 16, 1), 16)
                             aligned_m = m_fracs * 16
-                            num_k = meta[4]
-                            num_sf_pairs = meta[5]
-                            pool_blk = meta[6]
-                            n_blk = meta[7]
-                            w_blk = meta[8]
-                            sf_reuse = meta[9]
-                            in_blk = meta[10]
-                            first_handoff = meta[11]
-                            num_sh_m_blks = meta[12]
-                            num_l1_n_blks = meta[13]
-                            reuse_sh = meta[14]
+                            pool_blk = meta[3]
+                            n_blk = meta[4]
+                            w_blk = meta[5]
+                            sf_reuse = meta[6]
+                            in_blk = meta[7]
+                            first_handoff = meta[8]
+                            num_sh_m_blks = meta[9]
+                            num_l1_n_blks = meta[10]
+                            reuse_sh = meta[11]
 
-                            # Hand L1B over to AIV0 on the first routed task
+                            # Hand L1B over to AIV0 on the first routed task, and reclaim L1B back to MTE2
+                            # when transitioning from routed tasks back to Shared Linear 2 (Decode).
                             if first_handoff == 1:
-                                T.call_extern("handle", "tl_mega_s4::aic_reset_l1_stage", T.address_of(aic_stage[0]))
+                                aic_stage[0] = 0
                                 T.ascend_cross_core_set_flag(4, "PIPE_MTE1", 0)
                                 T.ascend_cross_core_set_flag(4, "PIPE_MTE1", 1)
                                 T.ascend_cross_core_set_flag(4, "PIPE_MTE1", 2)
+                            if first_handoff == 2:
+                                T.ascend_wait_flag("MTE1_MTE2", 0)
+                                T.ascend_wait_flag("MTE1_MTE2", 1)
+                                T.ascend_wait_flag("MTE1_MTE2", 2)
+                                T.ascend_set_flag("MTE1_MTE2", 0)
+                                T.ascend_set_flag("MTE1_MTE2", 1)
+                                T.ascend_set_flag("MTE1_MTE2", 2)
 
                             if is_linear1 == 1:
-                                if valid_m <= 128:
-                                    if is_shared == 1:
-                                        T.call_extern(
-                                            "handle",
-                                            "tl_mega_s4::aic_run_gemm_m128_l1",
-                                            T.address_of(ws_u8[0]), rank_idx, num_issued, 1,
-                                            valid_m, aligned_m, pool_blk, n_blk, w_blk, sf_reuse, in_blk,
-                                            num_sh_m_blks, num_l1_n_blks, reuse_sh, T.address_of(aic_stage[0]),
-                                            T.address_of(in_x[0, 0]), T.address_of(in_x_sf[0, 0]),
-                                            T.address_of(sh_w1_nz[0, 0, 0]), T.address_of(sh_w1_sf[0, 0, 0]),
-                                            T.address_of(ub_accum[0, 0, 0]),
-                                            T.address_of(l1a_0[0, 0]), T.address_of(l1a_1[0, 0]), T.address_of(l1a_2[0, 0]),
-                                            T.address_of(l1b_0[0, 0]), T.address_of(l1b_1[0, 0]), T.address_of(l1b_2[0, 0]),
-                                            T.address_of(l1_sfa_0[0, 0]), T.address_of(l1_sfa_1[0, 0]), T.address_of(l1_sfa_2[0, 0]), T.address_of(l1_sfa_3[0, 0]),
-                                            T.address_of(l1_sfb_0[0, 0]), T.address_of(l1_sfb_1[0, 0]), T.address_of(l1_sfb_2[0, 0]), T.address_of(l1_sfb_3[0, 0]),
-                                            T.address_of(l0a_0[0, 0]), T.address_of(l0a_1[0, 0]),
-                                            T.address_of(l0b_0[0, 0]), T.address_of(l0b_1[0, 0]),
-                                            T.address_of(l0c_0[0, 0]), T.address_of(l0c_1[0, 0]),
-                                        )
-                                    else:
-                                        T.call_extern(
-                                            "handle",
-                                            "tl_mega_s4::aic_run_gemm_m128_l1",
-                                            T.address_of(ws_u8[0]), rank_idx, num_issued, 0,
-                                            valid_m, aligned_m, pool_blk, n_blk, w_blk, sf_reuse, in_blk,
-                                            num_sh_m_blks, num_l1_n_blks, reuse_sh, T.address_of(aic_stage[0]),
-                                            T.address_of(r_l1_x[0, 0]), T.address_of(r_l1_sf[0, 0]),
-                                            T.address_of(sh_w1_nz[0, 0, 0]), T.address_of(w1_sf[0, 0, 0]),
-                                            T.address_of(ub_accum[0, 0, 0]),
-                                            T.address_of(l1a_0[0, 0]), T.address_of(l1a_1[0, 0]), T.address_of(l1a_2[0, 0]),
-                                            T.address_of(l1b_0[0, 0]), T.address_of(l1b_1[0, 0]), T.address_of(l1b_2[0, 0]),
-                                            T.address_of(l1_sfa_0[0, 0]), T.address_of(l1_sfa_1[0, 0]), T.address_of(l1_sfa_2[0, 0]), T.address_of(l1_sfa_3[0, 0]),
-                                            T.address_of(l1_sfb_0[0, 0]), T.address_of(l1_sfb_1[0, 0]), T.address_of(l1_sfb_2[0, 0]), T.address_of(l1_sfb_3[0, 0]),
-                                            T.address_of(l0a_0[0, 0]), T.address_of(l0a_1[0, 0]),
-                                            T.address_of(l0b_0[0, 0]), T.address_of(l0b_1[0, 0]),
-                                            T.address_of(l0c_0[0, 0]), T.address_of(l0c_1[0, 0]),
-                                        )
-                                else:
-                                    T.call_extern("handle", "tl_mega_s4::aic_drain_l0c")
-                                    run_aic_k_loop(
-                                        True, False, hidden // BLOCK_K, SF_H,
-                                        is_shared, valid_m, aligned_m, pool_blk, n_blk, w_blk, sf_reuse, in_blk,
-                                        num_sh_m_blks, num_l1_n_blks, reuse_sh,
-                                        aic_stage, num_issued,
-                                        ws_u8, rank_idx,
-                                        in_x, in_x_sf, r_l1_x, r_l1_sf,
-                                        sh_l2_x, sh_l2_sf, r_l2_x, r_l2_sf,
-                                        sh_w1_nz, sh_w1_sf, w1_sf, sh_out, r_out, ub_accum,
-                                        l1a_0, l1a_1, l1a_2, l1b_0, l1b_1, l1b_2,
-                                        l1_sfa_0, l1_sfa_1, l1_sfa_2, l1_sfa_3,
-                                        l1_sfb_0, l1_sfb_1, l1_sfb_2, l1_sfb_3,
-                                        l0a_0, l0a_1, l0a_sf_0, l0a_sf_1,
-                                        l0b_0, l0b_1, l0b_sf_0, l0b_sf_1, l0c_0, l0c_1,
-                                    )
-                                    T.call_extern("handle", "tl_mega_s4::aic_prime_l0c")
+                                run_aic_task(
+                                    True, hidden // BLOCK_K, SF_H,
+                                    is_shared, valid_m, aligned_m, pool_blk, n_blk, w_blk, sf_reuse, in_blk,
+                                    num_sh_m_blks, num_l1_n_blks, reuse_sh, aic_stage, num_issued, ws_u8, rank_idx,
+                                    in_x, in_x_sf, r_l1_x, r_l1_sf, sh_w1_nz, sh_w1_sf, w1_sf,
+                                    sh_out, r_out, ub_accum, l1a, l1b, l1_sfa, l1_sfb, l0a, l0b, l0c_0, l0c_1,
+                                )
                             else:
-                                if valid_m <= 128:
-                                    if is_shared == 1:
-                                        T.call_extern(
-                                            "handle",
-                                            "tl_mega_s4::aic_run_gemm_m128_l2",
-                                            T.address_of(ws_u8[0]), rank_idx, num_issued, 1,
-                                            valid_m, aligned_m, pool_blk, n_blk, w_blk, sf_reuse, in_blk,
-                                            num_sh_m_blks, num_l1_n_blks, reuse_sh, T.address_of(aic_stage[0]),
-                                            T.address_of(sh_l2_x[0, 0]), T.address_of(sh_l2_sf[0, 0, 0]),
-                                            T.address_of(sh_w2_nz[0, 0, 0]), T.address_of(sh_w2_sf[0, 0, 0]),
-                                            T.address_of(ub_accum[0, 0, 0]),
-                                            T.address_of(l1a_0[0, 0]), T.address_of(l1a_1[0, 0]), T.address_of(l1a_2[0, 0]),
-                                            T.address_of(l1b_0[0, 0]), T.address_of(l1b_1[0, 0]), T.address_of(l1b_2[0, 0]),
-                                            T.address_of(l1_sfa_0[0, 0]), T.address_of(l1_sfa_1[0, 0]), T.address_of(l1_sfa_2[0, 0]), T.address_of(l1_sfa_3[0, 0]),
-                                            T.address_of(l1_sfb_0[0, 0]), T.address_of(l1_sfb_1[0, 0]), T.address_of(l1_sfb_2[0, 0]), T.address_of(l1_sfb_3[0, 0]),
-                                            T.address_of(l0a_0[0, 0]), T.address_of(l0a_1[0, 0]),
-                                            T.address_of(l0b_0[0, 0]), T.address_of(l0b_1[0, 0]),
-                                            T.address_of(l0c_0[0, 0]), T.address_of(l0c_1[0, 0]),
-                                        )
-                                    else:
-                                        T.call_extern(
-                                            "handle",
-                                            "tl_mega_s4::aic_run_gemm_m128_l2",
-                                            T.address_of(ws_u8[0]), rank_idx, num_issued, 0,
-                                            valid_m, aligned_m, pool_blk, n_blk, w_blk, sf_reuse, in_blk,
-                                            num_sh_m_blks, num_l1_n_blks, reuse_sh, T.address_of(aic_stage[0]),
-                                            T.address_of(r_l2_x[0, 0]), T.address_of(r_l2_sf[0, 0, 0]),
-                                            T.address_of(sh_w2_nz[0, 0, 0]), T.address_of(w2_sf[0, 0, 0]),
-                                            T.address_of(ub_accum[0, 0, 0]),
-                                            T.address_of(l1a_0[0, 0]), T.address_of(l1a_1[0, 0]), T.address_of(l1a_2[0, 0]),
-                                            T.address_of(l1b_0[0, 0]), T.address_of(l1b_1[0, 0]), T.address_of(l1b_2[0, 0]),
-                                            T.address_of(l1_sfa_0[0, 0]), T.address_of(l1_sfa_1[0, 0]), T.address_of(l1_sfa_2[0, 0]), T.address_of(l1_sfa_3[0, 0]),
-                                            T.address_of(l1_sfb_0[0, 0]), T.address_of(l1_sfb_1[0, 0]), T.address_of(l1_sfb_2[0, 0]), T.address_of(l1_sfb_3[0, 0]),
-                                            T.address_of(l0a_0[0, 0]), T.address_of(l0a_1[0, 0]),
-                                            T.address_of(l0b_0[0, 0]), T.address_of(l0b_1[0, 0]),
-                                            T.address_of(l0c_0[0, 0]), T.address_of(l0c_1[0, 0]),
-                                        )
-                                else:
-                                    T.call_extern("handle", "tl_mega_s4::aic_drain_l0c")
-                                    run_aic_k_loop(
-                                        False, False, intermediate_hidden // BLOCK_K, SF_I,
-                                        is_shared, valid_m, aligned_m, pool_blk, n_blk, w_blk, sf_reuse, in_blk,
-                                        num_sh_m_blks, num_l1_n_blks, reuse_sh,
-                                        aic_stage, num_issued,
-                                        ws_u8, rank_idx,
-                                        in_x, in_x_sf, r_l1_x, r_l1_sf,
-                                        sh_l2_x, sh_l2_sf, r_l2_x, r_l2_sf,
-                                        sh_w2_nz, sh_w2_sf, w2_sf, sh_out, r_out, ub_accum,
-                                        l1a_0, l1a_1, l1a_2, l1b_0, l1b_1, l1b_2,
-                                        l1_sfa_0, l1_sfa_1, l1_sfa_2, l1_sfa_3,
-                                        l1_sfb_0, l1_sfb_1, l1_sfb_2, l1_sfb_3,
-                                        l0a_0, l0a_1, l0a_sf_0, l0a_sf_1,
-                                        l0b_0, l0b_1, l0b_sf_0, l0b_sf_1, l0c_0, l0c_1,
-                                    )
-                                    T.call_extern("handle", "tl_mega_s4::aic_prime_l0c")
+                                run_aic_task(
+                                    False, intermediate_hidden // BLOCK_K, SF_I,
+                                    is_shared, valid_m, aligned_m, pool_blk, n_blk, w_blk, sf_reuse, in_blk,
+                                    num_sh_m_blks, num_l1_n_blks, reuse_sh, aic_stage, num_issued, ws_u8, rank_idx,
+                                    sh_l2_x, sh_l2_sf, r_l2_x, r_l2_sf, sh_w2_nz, sh_w2_sf, w2_sf,
+                                    sh_out, r_out, ub_accum, l1a, l1b, l1_sfa, l1_sfb, l0a, l0b, l0c_0, l0c_1,
+                                )
 
                             num_issued = num_issued + 1
                             T.call_extern("handle", "tl_mega_s4::aic_store_issued", T.address_of(ws_u8[0]), block_idx, num_issued)
 
-                    T.call_extern("handle", "tl_mega_s4::aic_cleanup", T.address_of(ws_u8[0]), block_idx, num_tokens, meta[15])
+                    T.call_extern("handle", "tl_mega_s4::aic_cleanup", T.address_of(ws_u8[0]), block_idx, num_tokens, meta[12])
 
                 # ===========================================================
                 # AIV0 (sid == 0) & AIV1 (sid == 1)
@@ -1623,7 +1313,6 @@ def build_mega_moe_stage4(
                         #   Prefill: [0..128K)=4x32K FP4, [128K..192K)=1x64K NZ, [192K..256K)=early reduce
                         #   Decode : [0..128K)=4x32K FP4, [128K..256K)=2x64K NZ (1:1 AscendC full 4xFP4 + 2xNZ)
                         ub_nz = T.view(ub_v_scratch, (1, BLOCK_N, BLOCK_K), dtype="uint8")
-                        ub_fp4_view = T.view(ub_accum, (NUM_FP4_STAGES, FP4_STAGE_BYTES), dtype="uint8")
                         ub_fp4_i8 = T.view(ub_accum, (NUM_FP4_STAGES, FP4_STAGE_BYTES), dtype="int8")
 
                         aiv0_st = T.alloc_local((96 + num_ranks,), "int64")
@@ -1651,7 +1340,6 @@ def build_mega_moe_stage4(
                             T.ascend_set_flag("MTE3_V", 1)
 
                         s_fp4 = T.alloc_var("int32", init=0)
-                        s_nz = T.alloc_var("int32", init=0)
                         s_l1b = T.alloc_var("int32", init=0)
                         v0_stages = T.alloc_local((3,), "int32")
                         v0_stages[0] = 0
@@ -1681,7 +1369,7 @@ def build_mega_moe_stage4(
                                         T.call_extern(
                                             "handle",
                                             "tl_mega_s4::aiv0_process_task_ll",
-                                            T.address_of(l1b_0[0, 0]),
+                                            T.address_of(l1b[0, 0, 0]),
                                             T.address_of(w1_nz[0, 0, 0]),
                                             v0_w_blk,
                                             hidden,
@@ -1692,7 +1380,7 @@ def build_mega_moe_stage4(
                                         T.call_extern(
                                             "handle",
                                             "tl_mega_s4::aiv0_process_task_ll",
-                                            T.address_of(l1b_0[0, 0]),
+                                            T.address_of(l1b[0, 0, 0]),
                                             T.address_of(w2_nz[0, 0, 0]),
                                             v0_w_blk,
                                             intermediate_hidden,
@@ -1709,8 +1397,8 @@ def build_mega_moe_stage4(
                                         if v0_is_l1 == 1:
                                             T.call_extern(
                                                 "handle",
-                                                "tl_mega_s4::aiv0_load_fp4",
-                                                T.address_of(ub_fp4_view[ev_fp4, 0]),
+                                                "tl_mega_s4::aiv0_load_fp4_stage",
+                                                ev_fp4,
                                                 T.address_of(w1_nz[0, 0, 0]),
                                                 v0_w_blk,
                                                 k0,
@@ -1721,8 +1409,8 @@ def build_mega_moe_stage4(
                                         else:
                                             T.call_extern(
                                                 "handle",
-                                                "tl_mega_s4::aiv0_load_fp4",
-                                                T.address_of(ub_fp4_view[ev_fp4, 0]),
+                                                "tl_mega_s4::aiv0_load_fp4_stage",
+                                                ev_fp4,
                                                 T.address_of(w2_nz[0, 0, 0]),
                                                 v0_w_blk,
                                                 k0,
@@ -1742,12 +1430,7 @@ def build_mega_moe_stage4(
 
                                         T.ascend_wait_flag("V_MTE3", 0)
                                         T.ascend_cross_core_wait_flag(4, "PIPE_MTE3", ev_l1b)
-                                        if s_l1b == 0:
-                                            T.call_extern("handle", "tl_mega_s4::aiv0_copy_nz_to_l1b", T.address_of(l1b_0[0, 0]), T.address_of(ub_nz[0, 0, 0]))
-                                        elif s_l1b == 1:
-                                            T.call_extern("handle", "tl_mega_s4::aiv0_copy_nz_to_l1b", T.address_of(l1b_1[0, 0]), T.address_of(ub_nz[0, 0, 0]))
-                                        else:
-                                            T.call_extern("handle", "tl_mega_s4::aiv0_copy_nz_to_l1b", T.address_of(l1b_2[0, 0]), T.address_of(ub_nz[0, 0, 0]))
+                                        T.call_extern("handle", "tl_mega_s4::aiv0_copy_nz_to_l1b_stage", T.address_of(l1b[0, 0, 0]), s_l1b, 0)
                                         T.ascend_cross_core_set_flag(4, "PIPE_MTE3", ev_l1b)
                                         T.ascend_set_flag("MTE3_V", 0)
 
@@ -1829,16 +1512,7 @@ def build_mega_moe_stage4(
                                 e_sh = epi_meta[0]
                                 e_stg = epi_meta[1]
                                 e_vm = epi_meta[2]
-                                if low_latency:
-                                    T.call_extern(
-                                        "handle",
-                                        "tl_mega_s4::aiv1_run_swiglu_quant",
-                                        e_sh,
-                                        e_stg,
-                                        e_vm,
-                                        activation_clamp,
-                                    )
-                                elif sglang_shared:
+                                if sglang_shared:
                                     tl_s4_swiglu_quant_inplace_ub(
                                         ub_accum, e_stg, ub_rw_f32, ub_sf_i16, e_vm, activation_clamp, False, soft_clamp, True
                                     )
@@ -1937,7 +1611,7 @@ def build_mega_moe_stage4(
                 activation_clamp: T.float32,
                 rms_eps: T.float32,
                 urma_channels_addr: T.int64,
-                urma_rows: T.Tensor((num_ai_cores,), "int32"),
+                urma_rows: T.Tensor((K_NUM_AI_CORES,), "int32"),
             ):
                 run_stage4_kernel(
                     ws_u8, peer_offsets, in_x, in_x_sf, r_l1_x, r_l1_sf, r_l2_x, r_l2_sf, r_out,
