@@ -3,9 +3,10 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-GLM_DIR="${REPO_ROOT}/mega_moe/glm-mega-moe"
+GLM_DIR="${GLM_DIR:-${REPO_ROOT}/mega_moe/glm-mega-moe}"
 
-# 1. Source Ascend CANN / Driver environment
+# 1. Source Ascend CANN / Driver environment (temporarily disable nounset for vendor set_env.sh)
+set +u
 if [[ -f /usr/local/Ascend/driver/bin/setenv.bash ]]; then
     # shellcheck disable=SC1091
     source /usr/local/Ascend/driver/bin/setenv.bash 2>/dev/null || true
@@ -19,6 +20,7 @@ if [[ -z "${ASCEND_HOME_PATH:-}" ]]; then
         fi
     done
 fi
+set -u
 
 # 2. Build PYTHONPATH (moe-test + glm-mega-moe + tilelang + DeepGEMM-Ascend)
 export PYTHONPATH="${SCRIPT_DIR}:${GLM_DIR}:${PYTHONPATH:-}"

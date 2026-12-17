@@ -1,8 +1,12 @@
-"""Fast 1-node (EP=8, E=72) / 2-node (EP=16, E=144) / 8-node (EP=64, E=576) TileLang Stage 4 bench + 32-core cycle waterfall tracer."""
+"""Fast 1-node (EP=8, E=72) / 2-node (EP=16, E=144) / 8-node (EP=64, E=576) TileLang Stage 4 bench
++ 32-core in-kernel cycle waterfall tracer + Ascend PyTorch Profiler (torch_npu.profiler.profile) timeline collector.
+"""
 
 import argparse
 import json
 import os
+import re
+import socket
 from datetime import timedelta
 from pathlib import Path
 
@@ -80,7 +84,7 @@ def fp32_reference(rank, ep, inputs, routed, shared, rms):
 
 
 def summarize_trace(trace_u64, prof_us):
-    # trace_u64: shape (32, 24) uint64
+    # trace_u64: shape (cores, 24) uint64
     t = trace_u64.cpu().numpy()
     nz_starts = [int(x) for col in (0, 12, 17) for x in t[:, col] if int(x) > 0]
     nz_ends = [int(x) for col in (8, 16, 23) for x in t[:, col] if int(x) > 0]
@@ -145,6 +149,130 @@ def summarize_trace(trace_u64, prof_us):
     }
 
 
+def _parse_prof_ranks(spec: str, ep: int) -> set[int]:
+    spec = (spec or "all").strip().lower()
+    if spec in ("all", "*"):
+        return set(range(ep))
+    ranks = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            ranks.update(range(int(lo), int(hi) + 1))
+        else:
+            ranks.add(int(part))
+    return ranks
+
+
+def run_torch_npu_profiler(args, rank, ep, launch_tl_fn, launch_ac_fn, bench_out, ac_out, stats):
+    """Collect Ascend PyTorch Profiler timeline (ref: CANN atlasprofiling_16_0033.html)."""
+    selected_ranks = _parse_prof_ranks(args.prof_ranks, ep)
+    do_prof = rank in selected_ranks
+    total_steps = (args.prof_wait + args.prof_warmup + args.prof_active) * args.prof_repeat
+    use_mstx = bool(args.prof_mstx) and hasattr(torch_npu.npu, "mstx")
+    use_barrier = bool(args.prof_barrier)
+
+    def _run_one_step(step_idx: int):
+        if use_barrier:
+            sync()
+        stream = torch.npu.current_stream()
+        if use_mstx and do_prof:
+            rid = torch_npu.npu.mstx.range_start(f"tl_mega_moe_step{step_idx}", stream)
+            launch_tl_fn()
+            torch_npu.npu.mstx.range_end(rid)
+        else:
+            launch_tl_fn()
+        if launch_ac_fn is not None:
+            if use_barrier:
+                sync()
+            if use_mstx and do_prof:
+                rid_ac = torch_npu.npu.mstx.range_start(f"ac_mega_moe_step{step_idx}", stream)
+                launch_ac_fn()
+                torch_npu.npu.mstx.range_end(rid_ac)
+            else:
+                launch_ac_fn()
+        torch.npu.synchronize()
+
+    if not do_prof:
+        sync()
+        for step_idx in range(total_steps):
+            _run_one_step(step_idx)
+        sync()
+        return
+
+    prof_dir = Path(args.torch_prof_dir)
+    prof_dir.mkdir(parents=True, exist_ok=True)
+
+    p = torch_npu.profiler
+    level_map = {
+        "Level_none": p.ProfilerLevel.Level_none,
+        "Level0": p.ProfilerLevel.Level0,
+        "Level1": p.ProfilerLevel.Level1,
+        "Level2": p.ProfilerLevel.Level2,
+    }
+    metrics_map = {
+        "AiCoreNone": p.AiCMetrics.AiCoreNone,
+        "PipeUtilization": p.AiCMetrics.PipeUtilization,
+        "ArithmeticUtilization": p.AiCMetrics.ArithmeticUtilization,
+        "Memory": p.AiCMetrics.Memory,
+        "MemoryL0": p.AiCMetrics.MemoryL0,
+        "MemoryUB": p.AiCMetrics.MemoryUB,
+        "ResourceConflictRatio": p.AiCMetrics.ResourceConflictRatio,
+        "L2Cache": p.AiCMetrics.L2Cache,
+    }
+    export_spec = args.prof_export_type.strip().lower()
+    if export_spec == "text":
+        export_types = [p.ExportType.Text]
+    elif export_spec == "db":
+        export_types = [p.ExportType.Db]
+    else:
+        export_types = [p.ExportType.Text, p.ExportType.Db]
+
+    experimental_config = p._ExperimentalConfig(
+        export_type=export_types,
+        profiler_level=level_map[args.prof_level],
+        aic_metrics=metrics_map[args.prof_aic_metrics],
+        mstx=use_mstx,
+        l2_cache=(args.prof_aic_metrics == "L2Cache"),
+        op_attr=False,
+        data_simplification=True,
+        record_op_args=False,
+        gc_detect_threshold=None,
+    )
+
+    safe_host = re.sub(r"[^A-Za-z0-9_-]", "_", socket.gethostname())
+    worker_name = f"rank{rank:02d}_{safe_host}"
+
+    sync()
+    with p.profile(
+        activities=[p.ProfilerActivity.CPU, p.ProfilerActivity.NPU],
+        schedule=p.schedule(
+            wait=args.prof_wait,
+            warmup=args.prof_warmup,
+            active=args.prof_active,
+            repeat=args.prof_repeat,
+            skip_first=0,
+        ),
+        on_trace_ready=p.tensorboard_trace_handler(
+            str(prof_dir),
+            worker_name=worker_name,
+            analyse_flag=bool(args.prof_analyse),
+        ),
+        record_shapes=False,
+        profile_memory=False,
+        with_stack=False,
+        with_modules=False,
+        with_flops=False,
+        experimental_config=experimental_config,
+    ) as prof:
+        for step_idx in range(total_steps):
+            _run_one_step(step_idx)
+            prof.step()
+    sync()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ep", type=int, default=8)
@@ -152,6 +280,21 @@ def main():
     ap.add_argument("--trace", type=int, default=1)
     ap.add_argument("--ascendc", type=int, default=1)
     ap.add_argument("--cores", type=int, default=32)
+    # Ascend PyTorch Profiler options (ref: atlasprofiling_16_0033.html)
+    ap.add_argument("--torch-prof-dir", type=str, default="")
+    ap.add_argument("--prof-level", type=str, default="Level1", choices=["Level_none", "Level0", "Level1", "Level2"])
+    ap.add_argument("--prof-aic-metrics", type=str, default="PipeUtilization",
+                    choices=["AiCoreNone", "PipeUtilization", "ArithmeticUtilization",
+                             "Memory", "MemoryL0", "MemoryUB", "ResourceConflictRatio", "L2Cache"])
+    ap.add_argument("--prof-export-type", type=str, default="both", choices=["text", "db", "both"])
+    ap.add_argument("--prof-wait", type=int, default=1)
+    ap.add_argument("--prof-warmup", type=int, default=2)
+    ap.add_argument("--prof-active", type=int, default=3)
+    ap.add_argument("--prof-repeat", type=int, default=1)
+    ap.add_argument("--prof-analyse", type=int, default=0)
+    ap.add_argument("--prof-ranks", type=str, default="all")
+    ap.add_argument("--prof-mstx", type=int, default=1)
+    ap.add_argument("--prof-barrier", type=int, default=1)
     args = ap.parse_args()
 
     ep = args.ep
@@ -168,7 +311,9 @@ def main():
     rank = dist.get_rank()
     assert dist.get_world_size() == ep
 
-    s4.TL_URMA_SO_PATH = Path(os.environ["TMPDIR"]) / "libtl_urma_channels.so"
+    tmp_dir = Path(os.environ.get("TMPDIR", "/tmp/tl_moe_test"))
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    s4.TL_URMA_SO_PATH = tmp_dir / "libtl_urma_channels.so"
 
     def build(trace_flag):
         return s4.build_mega_moe_stage4(
@@ -267,22 +412,38 @@ def main():
     peers = [None] * ep
     dist.all_gather_object(peers, local_p, group=cpu)
     durs = [p["dur_us"] for p in peers]
+    slowest_peer = max(peers, key=lambda p: p["dur_us"])
+    slowest_rank = int(slowest_peer["rank"])
     emit("tl_prof", {"min_us": min(durs), "mean_us": sum(durs) / ep, "max_us": max(durs),
                      "spread_us": max(durs) - min(durs), "rank0": peers[0],
-                     "slowest": max(peers, key=lambda p: p["dur_us"])})
+                     "slowest": slowest_peer})
 
     if args.trace and ker_tr is not None:
         sync()
         for _ in range(2):
             launch_tl(ker_tr, bench_out, stats)
             sync()
-        if rank == 0:
+        local_trace = None
+        if rank in (0, slowest_rank):
             off = layout.off_src_token_metadata + 1024 * 8
             tr_bytes = ws[off:off + args.cores * 24 * 8].clone()
             tr_u64 = tr_bytes.view(torch.int64).view(args.cores, 24)
-            emit("tl_trace_rank0", summarize_trace(tr_u64, peers[0]["dur_us"]))
+            local_trace = summarize_trace(tr_u64, peers[rank]["dur_us"])
+            local_trace["rank"] = rank
+            local_trace["routed_rows"] = int(expected.sum())
+        if ep == 1:
+            emit("tl_trace_rank0", local_trace)
+        else:
+            gathered_tr = [None] * ep
+            dist.all_gather_object(gathered_tr, local_trace, group=cpu)
+            if rank == 0:
+                emit("tl_trace_rank0", gathered_tr[0])
+                if slowest_rank != 0 and gathered_tr[slowest_rank] is not None:
+                    emit("tl_trace_slowest", gathered_tr[slowest_rank])
         sync()
 
+    ac_out = None
+    launch_ac_fn = None
     if args.ascendc:
         # Also profile AscendC deep_gemm on the exact same shape for reference
         sync()
@@ -319,8 +480,31 @@ def main():
             durs_ac = [p["dur_us"] for p in peers_ac]
             emit("ac_prof", {"min_us": min(durs_ac), "mean_us": sum(durs_ac) / ep,
                              "max_us": max(durs_ac), "rank0": peers_ac[0]})
+            launch_ac_fn = launch_ac
         except Exception as exc:
             emit("ac_prof_skip", {"err": str(exc)})
+
+    if args.torch_prof_dir:
+        run_torch_npu_profiler(
+            args, rank, ep,
+            lambda: launch_tl(ker, bench_out, stats),
+            launch_ac_fn,
+            bench_out, ac_out, stats,
+        )
+        emit("torch_prof", {
+            "dir": args.torch_prof_dir,
+            "level": args.prof_level,
+            "aic_metrics": args.prof_aic_metrics,
+            "export_type": args.prof_export_type,
+            "ranks": args.prof_ranks,
+            "analyse_inline": bool(args.prof_analyse),
+            "steps": {
+                "wait": args.prof_wait,
+                "warmup": args.prof_warmup,
+                "active": args.prof_active,
+                "repeat": args.prof_repeat,
+            },
+        })
 
     sync()
     if mgr is not None:
