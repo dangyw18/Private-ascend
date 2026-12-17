@@ -628,6 +628,9 @@ def build_mega_moe_stage4(
     shared_routed_post_scale: float | None = None,
     combine_urma: bool = False,
     use_sentinel_combine: bool | None = None,
+    opt_meta: bool = True,
+    opt_disp: bool = True,
+    opt_aiv0_prereduce: bool = True,
 ):
     """Compile the Stage 4 1:1 AscendC-Parity TileLang Mega-MoE kernel (1 launch / rank, Prefill & Decode).
 
@@ -705,6 +708,9 @@ def build_mega_moe_stage4(
         f"#define TL_S4_USE_SENTINEL {1 if use_sentinel else 0}\n"
         f"#define TL_S4_COMBINE_URMA {1 if combine_urma else 0}\n"
         f"#define TL_S4_SOFT_CLAMP {1 if soft_clamp else 0}\n"
+        f"#define TL_S4_OPT_META {1 if opt_meta else 0}\n"
+        f"#define TL_S4_OPT_DISP {1 if opt_disp else 0}\n"
+        f"#define TL_S4_OPT_AIV0_PREREDUCE {1 if opt_aiv0_prereduce else 0}\n"
         + STAGE4_COMM_SRC
     )
 
