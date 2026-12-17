@@ -628,14 +628,6 @@ def build_mega_moe_stage4(
     shared_routed_post_scale: float | None = None,
     combine_urma: bool = False,
     use_sentinel_combine: bool | None = None,
-    early_shared_l2: bool = False,
-    rms_sentinel_half_db: bool = True,
-    lpt_schedule: bool = False,
-    trace_offset_bytes: int = 0,
-    sim_meta_delay_cycles: int = 0,
-    sim_pull_delay_cycles: int = 0,
-    sim_push_delay_cycles: int = 0,
-    sim_tail_delay_cycles: int = 0,
 ):
     """Compile the Stage 4 1:1 AscendC-Parity TileLang Mega-MoE kernel (1 launch / rank, Prefill & Decode).
 
@@ -696,7 +688,7 @@ def build_mega_moe_stage4(
     RING_ROWS = ws_layout.num_ring_rows
     SH_M_BLKS = max(ws_layout.num_max_shared_m_blocks, 1)
     PADDED_SH_ROWS = max(ws_layout.num_padded_shared_rows, BLOCK_M)
-    WS_BYTES = max(ws_layout.num_aligned_bytes, int(trace_offset_bytes) + 4096) if trace_offset_bytes else ws_layout.num_aligned_bytes
+    WS_BYTES = ws_layout.num_aligned_bytes
 
     header_src = (
         f"#define TL_S4_NUM_RANKS {num_ranks}\n"
@@ -713,14 +705,6 @@ def build_mega_moe_stage4(
         f"#define TL_S4_USE_SENTINEL {1 if use_sentinel else 0}\n"
         f"#define TL_S4_COMBINE_URMA {1 if combine_urma else 0}\n"
         f"#define TL_S4_SOFT_CLAMP {1 if soft_clamp else 0}\n"
-        f"#define TL_S4_EARLY_SHARED_L2 {1 if early_shared_l2 else 0}\n"
-        f"#define TL_S4_RMS_SENTINEL_HALF_DB {1 if rms_sentinel_half_db else 0}\n"
-        f"#define TL_S4_LPT_SCHEDULE {1 if lpt_schedule else 0}\n"
-        f"#define TL_S4_TRACE_OFFSET {int(trace_offset_bytes)}ull\n"
-        f"#define TL_S4_SIM_META_DELAY_CYCLES {int(sim_meta_delay_cycles)}ull\n"
-        f"#define TL_S4_SIM_PULL_DELAY_CYCLES {int(sim_pull_delay_cycles)}ull\n"
-        f"#define TL_S4_SIM_PUSH_DELAY_CYCLES {int(sim_push_delay_cycles)}ull\n"
-        f"#define TL_S4_SIM_TAIL_DELAY_CYCLES {int(sim_tail_delay_cycles)}ull\n"
         + STAGE4_COMM_SRC
     )
 
