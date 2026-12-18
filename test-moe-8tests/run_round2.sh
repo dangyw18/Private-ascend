@@ -19,6 +19,34 @@ if [[ -z "${ASCEND_HOME_PATH:-}" ]] || [[ ! -x "${ASCEND_HOME_PATH}/bin/bisheng"
 fi
 
 export PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+
+# Auto-detect A5 DT Pod (141.61.141.{14,18,22,26,54,58,62,66}) if NIC/IP/Rank not explicitly set
+if [[ -z "${HCCL_IF_IP:-}" ]] && [[ -z "${NODE_RANK:-}" ]]; then
+  A5_DETECT="$(python3 - <<'PY'
+import fcntl, os, socket, struct
+a5_ips = ["141.61.141.14","141.61.141.18","141.61.141.22","141.61.141.26","141.61.141.54","141.61.141.58","141.61.141.62","141.61.141.66"]
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for nic in sorted(os.listdir("/sys/class/net")):
+    try:
+        ip = socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x8915, struct.pack("256s", nic[:15].encode()))[20:24])
+        if ip in a5_ips:
+            print(f"{a5_ips.index(ip)} {nic} {ip}")
+            break
+    except Exception:
+        pass
+PY
+)"
+  if [[ -n "${A5_DETECT}" ]]; then
+    read -r _A5_RANK _A5_NIC _A5_IP <<< "${A5_DETECT}"
+    export NODE_RANK="${_A5_RANK}"
+    export HCCL_SOCKET_IFNAME="${HCCL_SOCKET_IFNAME:-${_A5_NIC}}"
+    export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-${_A5_NIC}}"
+    export TP_SOCKET_IFNAME="${TP_SOCKET_IFNAME:-${_A5_NIC}}"
+    export HCCL_IF_IP="${_A5_IP}"
+    export MASTER_ADDR="${MASTER_ADDR:-141.61.141.14}"
+  fi
+fi
+
 export HCCL_SOCKET_IFNAME="${HCCL_SOCKET_IFNAME:-data0.172}"
 export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-data0.172}"
 export TP_SOCKET_IFNAME="${TP_SOCKET_IFNAME:-data0.172}"
@@ -68,12 +96,12 @@ OUT_DIR="${OUT_DIR:-${SCRIPT_DIR}/out}"
 mkdir -p "${OUT_DIR}"
 
 if [[ "${1:-}" == "--dry-run" ]]; then
-  echo "DRY_RUN: host=$(hostname) node_rank=${NODE_RANK}/${NNODES} ip=${HCCL_IF_IP:-<unset>} master=${MASTER_ADDR}:${MASTER_PORT}"
+  echo "DRY_RUN: host=$(hostname) node_rank=${NODE_RANK}/${NNODES} nic=${HCCL_SOCKET_IFNAME} ip=${HCCL_IF_IP:-<unset>} master=${MASTER_ADDR}:${MASTER_PORT}"
   exit 0
 fi
 
 LOG_FILE="${OUT_DIR}/node${NODE_RANK}.log"
-echo "=== [EP64 Round-2 8-WAY RUN] node_rank=${NODE_RANK}/${NNODES} ip=${HCCL_IF_IP:-auto} master=${MASTER_ADDR}:${MASTER_PORT} host=$(hostname) ==="
+echo "=== [EP64 Round-2 RUN] node_rank=${NODE_RANK}/${NNODES} nic=${HCCL_SOCKET_IFNAME} ip=${HCCL_IF_IP:-auto} master=${MASTER_ADDR}:${MASTER_PORT} host=$(hostname) ==="
 python3 -u "${SCRIPT_DIR}/bench_round2.py" \
   --node-rank "${NODE_RANK}" \
   --num-nodes "${NNODES}" \

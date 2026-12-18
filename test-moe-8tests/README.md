@@ -37,11 +37,11 @@ sed -i 's/\r$//' run_round2.sh && chmod +x run_round2.sh
 ```
 
 ### 2. 8 机同时运行（在 8 台机器各自的容器内执行）
-- **若为 B09 类似环境**（网卡 `data0.172`，IP 尾号 `101..108` 对应 `NODE_RANK 0..7`）：
+- **A5 DT Pod 8 机环境**（`141.61.141.{14,18,22,26,54,58,62,66}`）与 **B09 8 机环境**（`172.27.9.101..108`）：`run_round2.sh` 已内置自动识别本机 IP、网卡与 `NODE_RANK`，直接一行运行即可：
   ```bash
   cd /path/to/test-moe-8tests && bash ./run_round2.sh --warmups 3 --tests 8
   ```
-- **若为其他 8 机环境**，请显式指定各节点的 `NODE_RANK`（0~7）、`MASTER_ADDR`、`HCCL_SOCKET_IFNAME` 与 `HCCL_IF_IP`：
+- **若为其他 8 机环境**（或管理网与 HCCL 业务网不同），请显式指定各节点的 `NODE_RANK`（0~7）、`MASTER_ADDR`、`HCCL_SOCKET_IFNAME` 与 `HCCL_IF_IP`：
   ```bash
   NODE_RANK=<0..7> MASTER_ADDR=<node0_ip> MASTER_PORT=29885 \
   HCCL_SOCKET_IFNAME=<nic_name> HCCL_IF_IP=<local_ip> \
