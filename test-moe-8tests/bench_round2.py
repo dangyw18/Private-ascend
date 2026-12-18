@@ -42,6 +42,27 @@ ALL_VARIANTS = [
     ("C1_UrmaEagerFlush", dict(r2_urma_eager=True)),
     ("F1_Aiv1EarlyPreRed", dict(r2_aiv1_prered=True)),
     ("S1_Lookahead1_OnV4", dict(r2_lookahead=1)),
+    (
+        "K1_Combo_SafeAll",
+        dict(
+            r2_meta_send_opt=True,
+            r2_meta_early_pull=True,
+            r2_disp_ooo=True,
+            r2_urma_eager=True,
+            r2_aiv1_prered=True,
+        ),
+    ),
+    (
+        "K2_Combo_FullUrmaLA1",
+        dict(
+            r2_meta_send_opt=True,
+            r2_meta_early_pull=True,
+            r2_hybrid_urma_disp=True,
+            r2_urma_eager=True,
+            r2_aiv1_prered=True,
+            r2_lookahead=1,
+        ),
+    ),
 ]
 
 
@@ -295,7 +316,7 @@ def worker(local_rank: int, args):
 
     if rank == 0:
         lines = [
-            f"=== [ROUND-2 8-WAY A/B ON 5eb3277] EP64 T=96 ({args.mode}, warmups={args.warmups}, tests={args.tests}) ===",
+            f"=== [ROUND-2 {len(variants)}-WAY A/B ON 5eb3277] EP64 T=96 ({args.mode}, warmups={args.warmups}, tests={args.tests}) ===",
             f"  Variant                | Max(us) | dMax    | Mean(us)| dMean   | Min(us) | Spread | R0 MAD | R0 VEC | Det / Neq",
             f"  -----------------------+---------+---------+---------+---------+---------+--------+--------+--------+-----------------",
         ]

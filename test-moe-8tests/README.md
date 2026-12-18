@@ -1,6 +1,6 @@
-# TileLang Stage 4 Mega-MoE — 8 路单因素优化对比测试套件 (`EP64, T=96`)
+# TileLang Stage 4 Mega-MoE — Round-2 优化对比测试套件 (`EP64, T=96`)
 
-本目录为独立自包含的 EP64 Decode（`T=96, E=576, K=8, H=7168, I=3072, SH=1`）8 路 A/B 测试套件，基于 `5eb3277`（`206.87 µs`）基线叠加测试 **7 种单因素优化策略**。
+本目录为独立自包含的 EP64 Decode（`T=96, E=576, K=8, H=7168, I=3072, SH=1`）10 路 A/B 测试套件，基于 `5eb3277`（`206.87 µs`）基线叠加测试 **7 种单因素优化策略** 与 **2 个协同集成版本**。
 
 ## 目录内容
 
@@ -13,7 +13,7 @@
 | `run_round2.sh` | 8 机启动脚本（支持环境变量配置网卡、Master IP 与 `NODE_RANK`） |
 | `bench_ep64_stage4.py` / `stage4_ep64_proxy_bench.py` / `test_stage4_glm_sglang_parity.py` | 分布式初始化、造数、`msprof` 计时与 FP32 精度校验依赖 |
 
-## 8 路测试版本说明
+## 10 路测试版本说明
 
 | 版本名 | 瞄准阶段 | 优化内容 |
 |---|---|---|
@@ -25,6 +25,8 @@
 | `C1_UrmaEagerFlush` | Combine Push (URMA) | 单次排空整块（`kPushRowsPerCall=8`）并在块末立即 `jetty.submit(false)` 提前敲门铃 |
 | `F1_Aiv1EarlyPreRed` | Final Reduce | `epilogue_done` 后将无锁静态 Pre-Reduce 扩展到 `AIV1` |
 | `S1_Lookahead1_OnV4` | Scheduler | 在 `V4` 上验证 `G1 lookahead 2 -> 1` |
+| **`K1_Combo_SafeAll`** | **协同集成（稳健全集）** | `M1 + M2 + D2_DispOoo + C1_UrmaEager + F1_Aiv1PreRed`（零额外显存） |
+| **`K2_Combo_FullUrmaLA1`** | **协同集成（激进重叠）** | `M1 + M2 + D1_HybridUrmaDisp + C1_UrmaEager + F1_Aiv1PreRed + S1_Lookahead1` |
 
 ## 在新机器上的运行方法
 
