@@ -137,15 +137,11 @@ def worker(local_rank: int, args):
         return built
 
     t_c0 = time.time()
-    if local_rank == 0:
-        kernels = compile_all()
-    dist.barrier(group)
-    if local_rank != 0:
-        kernels = compile_all()
+    kernels = compile_all()
     dist.barrier(group)
     if rank == 0:
         print(
-            f"[EP64-Round2] Compiled/loaded {len(variants)} variants across 8 nodes in {time.time()-t_c0:.2f}s",
+            f"[EP64-Round2] Loaded {len(variants)} cached variants across {args.num_nodes} nodes in {time.time()-t_c0:.2f}s",
             flush=True,
         )
 
@@ -245,13 +241,32 @@ def worker(local_rank: int, args):
             sum_all(float((torch.isnan(y0[:T].float()).sum() + torch.isinf(y0[:T].float()).sum()).item()), group)
         )
 
-        p = bench_kernel_timing(
-            lambda: launch(y0),
-            kernel_names="kernel",
-            num_warmups=args.warmups,
-            num_tests=args.tests,
-            group=group,
-        )
+        if args.timing_backend == "event":
+            from types import SimpleNamespace
+            for _ in range(max(args.warmups, 1)):
+                launch(y0)
+            torch.npu.synchronize()
+            dist.barrier(group)
+            samples_us = []
+            for _ in range(max(args.tests, 1)):
+                s_ev = torch.npu.Event(enable_timing=True)
+                e_ev = torch.npu.Event(enable_timing=True)
+                dist.barrier(group)
+                s_ev.record()
+                launch(y0)
+                e_ev.record()
+                torch.npu.synchronize()
+                samples_us.append(float(s_ev.elapsed_time(e_ev)) * 1000.0)
+            samples_us.sort()
+            p = SimpleNamespace(dur_us=samples_us[len(samples_us) // 2], aic_mad=0.0, aiv_vec=0.0)
+        else:
+            p = bench_kernel_timing(
+                lambda: launch(y0),
+                kernel_names="kernel",
+                num_warmups=args.warmups,
+                num_tests=args.tests,
+                group=group,
+            )
         p_max, p_mean, p_min = gather_stats(p.dur_us, group, num_ranks)
         prof = {
             "max_us": round(p_max, 2),
@@ -362,9 +377,39 @@ def main():
     p.add_argument("--warmups", type=int, default=3)
     p.add_argument("--tests", type=int, default=8)
     p.add_argument("--variants", type=str, default="")
+    p.add_argument("--timing-backend", type=str, default="msprof", choices=["msprof", "event"])
     p.add_argument("--out-dir", type=str, default=str(_THIS_DIR / "out"))
     args = p.parse_args()
     Path(args.out_dir).mkdir(parents=True, exist_ok=True)
+
+    # Pre-compile all variants BEFORE mp.spawn / HCCL init so no NPU barrier sits idle during ~100s CPU compile
+    num_ranks = args.num_nodes * args.local_world_size
+    sel_names = set(args.variants.split(",")) if args.variants else None
+    variants = [v for v in ALL_VARIANTS if sel_names is None or v[0] in sel_names]
+    t_pre = time.time()
+    opt_mod.ensure_urma_lib()
+    for name, vkw in variants:
+        opt_mod.build_mega_moe_stage4(
+            num_ranks=num_ranks,
+            num_experts=576,
+            num_shared_experts=1,
+            num_max_tokens_per_rank=96,
+            num_topk=8,
+            hidden=7168,
+            intermediate_hidden=3072,
+            has_rms_norm=True,
+            low_latency=True,
+            combine_urma=True,
+            use_sentinel_combine=True,
+            opt_meta=True,
+            opt_disp=True,
+            opt_aiv0_prereduce=True,
+            **vkw,
+        )
+    print(
+        f"[EP64-Round2] Node {args.node_rank}: pre-compiled {len(variants)} variants in {time.time()-t_pre:.2f}s (before HCCL init)",
+        flush=True,
+    )
     mp.spawn(worker, args=(args,), nprocs=args.local_world_size, join=True)
 
 
