@@ -1,0 +1,155 @@
+# TileLang Stage 4 Mega-MoE（EP64 完整代码与绿区 64 卡运行指南）
+
+本目录同步自最新 `voidLitchi/tilelang`（`feat/mega-moe` @ `9740b97c`，最优 **`E2` 208.47 us** 稳定版），已包含完整运行期算子、单机/64 卡验证脚本、指令级流水采集工具，以及新增的 **10-Shape × 2-Backend（共 20 组结果）EP64 性能矩阵测试套件**。
+
+---
+
+## 一、目录结构与核心文件
+
+| 文件 / 目录 | 说明 |
+| :--- | :--- |
+| `tilelang_mega_moe_stage4.py` | Stage 4 Mega-MoE 主算子（`E2`：URMA Combine + Sentinel + 选择性 Dispatch URMA） |
+| `standalone_ops/mega_moe_stage4_comm.hpp` | Stage 4 C++ 通信/反量化/归约核心实现 |
+| `standalone_ops/mega_moe_stage4_prof.hpp` | v4 指令级流水采集头 |
+| `standalone_ops/tl_urma_channels.cpp` | HCOMM URMA 通道管理 C++ 库（自动编译缓存到节点本地目录） |
+| **`bench_ep64_matrix.py`** | **新增：10-Shape × 2-Backend（20 组数据）EP64 性能矩阵脚本** |
+| **`run_ep64_matrix.sh`** | **新增：10-Shape 性能矩阵一键运行入口（支持 `--check` / `--precompile`）** |
+| `run_ep64_node.sh` / `bench_ep64_stage4.py` | **保留：原 `T=96` 完整 21 变体 + 5 阶段硬件拆解单例测试** |
+| `run_inst_prof.sh` / `bench_ep64_inst_prof.py` / `analyze_mega_moe_inst_profile.py` | v4 指令级 Perfetto/CSV 流水采集与离线分析 |
+| `stage4_8card_smoke_and_bench.py` / `test_stage4_glm_sglang_parity.py` | 单机 8 卡精度回归与泛化冒煙 |
+| `docs/QUICK_HANDOFF_GUIDE.md` / `EP64_RUN_GUIDE.md` / `TESTING_AND_PROFILING_GUIDE.md` | 完整交接文档与详细测试/流水手册 |
+
+---
+
+## 二、绿区 8 机 64 卡（EP64）完整操作流程
+
+以下指令适用于绿区 8 机容器环境（容器名 `glmx-cann93`，Node 0 IP `141.61.141.14`，通过 `parallel.sh` 自动导出 `RUN_NODE_ID` 等通信环境变量）。
+
+### 第 1 步：8 台机器同时进入容器并加载环境
+
+在 **8 台机器的终端（可 MobaXterm 多窗口同步输入）** 依次执行：
+
+```bash
+# 1. 进入容器
+docker exec -it glmx-cann93 bash
+
+# 2. 加载绿区 8 机并行通信环境变量（含 RUN_NODE_ID、HCCL 网口配置等）
+source /home/z00957040/setenv/parallel.sh
+
+# 3. 设置节点本地大空间缓存与临时目录（防止共享 NFS SIGBUS 及 /tmp 空间不足导致 msprof 失败）
+export TILELANG_CACHE_DIR=/home/${USER:-root}/tl_local_cache
+export TMPDIR=/home/${USER:-root}/tl_local_tmp
+mkdir -p "$TILELANG_CACHE_DIR" "$TMPDIR"
+
+# 4. 进入本代码目录（按你的实际拉取路径修改，例如）：
+cd /home/z00957040/code/Private-ascend/mega_moe/glm-mega-moe-zyz
+# （如果直接拷进了 tilelang 仓库，则是 cd /home/z00957040/code/tilelang/examples/ascend/mega_moe）
+```
+
+> **说明**：`run_ep64_matrix.sh` 与 `run_ep64_node.sh` 会自动探测 `/home/z00957040/code/tilelang/build/lib` 作为 `PYTHONPATH` 后备；如果你的 `tilelang` 编译目录在其他路径，执行前额外导出 `export TILELANG_PATH=/你的/tilelang/路径` 即可。如果环境另有 URMA 版 `DeepGEMM-Ascend`，可额外导出 `export DEEP_GEMM_PATH=/path/to/DeepGEMM-Ascend-urma`。
+
+---
+
+### 第 2 步：环境自检（推荐先在 Node 0 跑一次，10 秒，不占 NPU）
+
+```bash
+bash run_ep64_matrix.sh --check
+```
+
+确认输出以下关键信息：
+- `[OK] import deep_gemm` 且 `AscendC_URMA=True`（如显示 `False`，则容器内默认 `deep_gemm` 为 MTE 版，需设置 `DEEP_GEMM_PATH` 指向 URMA 版）
+- `[OK] import tilelang`
+- `[OK] URMA helper compiled/loaded`
+- `=== PREFLIGHT PASSED: Ready for EP64 10-shape x 2-backend matrix! ===`
+
+---
+
+### 第 3 步（可选）：8 台机器离线预编译（不占 NPU，减少正式跑卡等待）
+
+```bash
+bash run_ep64_matrix.sh --precompile
+```
+
+仅编译 2 个 `cap` 桶（`cap=96` 覆盖 `T <= 96`，`cap=128` 覆盖 `T = 128`），约 15 秒完成。
+
+---
+
+### 第 4 步：运行 10-Shape × 2-Backend 完整性能矩阵（共 20 组数据）
+
+覆盖 `batch = 1, 2, 4, 8, 16`、`seq_len = 4, 6, 8` 对应的全部 10 个 `T` 值：
+`T ∈ [4, 8, 12, 16, 24, 32, 48, 64, 96, 128]`，每个 `T` 依次测试：
+1. **TileLang E2 最优版**（默认 `MODE=sglang`，对应 `208.47 us` 配置：`low_latency=True, combine_urma=True, use_sentinel_combine=True, dispatch_urma=True, dispatch_urma_experts=2, has_rms_norm=False, soft_clamp=True, post_scale=2.5`）
+2. **AscendC URMA（DeepGEMM-Ascend）**
+
+在 **8 台容器内同时执行**（`RUN_NODE_ID` 由 `parallel.sh` 自动提供）：
+
+```bash
+NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_matrix.sh
+```
+
+#### 常用可选参数
+
+```bash
+# 切换为 RMSNorm 模式（210.28 us 配置，与 AscendC RMSNorm bit-exact 对拍）：
+MODE=rmsnorm NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_matrix.sh
+
+# 测试负载不均路由（Zipf skew）：
+ROUTING=skew NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_matrix.sh
+
+# 自定义 warmup / repeat 次数（默认 WARMUPS=3 TESTS=8）：
+WARMUPS=2 TESTS=5 NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_matrix.sh
+
+# 每个 T 单独按 cap=T 编译（默认用 cap=96/128 两档，与 208.47 us 基线严格一致）：
+EXTRA_ARGS="--per-shape-cap" NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_matrix.sh
+
+# 指定 URMA 版 DeepGEMM 路径：
+DEEP_GEMM_PATH=/path/to/DeepGEMM-Ascend-urma NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_matrix.sh
+```
+
+#### 查看 20 组矩阵结果（在 Node 0 执行）
+
+```bash
+# 查看格式化 Markdown 对比表（10 行并排对比 TileLang E2 vs AscendC）
+cat ep64_matrix_out/ep64_matrix_summary.md
+
+# 查看 20 行扁平 CSV（可直接导入 Excel / 画图）
+cat ep64_matrix_out/ep64_matrix_results.csv
+
+# 完整 JSON 与 Node 0 运行日志
+ls -lh ep64_matrix_out/
+```
+
+---
+
+### 第 5 步：运行保留的原版 `T=96` 完整单例测试（`run_ep64_node.sh`）
+
+如需复测原版 `T=96` 全套 21 变体（含 `E0/E2`、GLM/SGLang、Skew、5 阶段硬件 cycle 拆解）：
+
+```bash
+NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_node.sh
+```
+
+结果位于 Node 0：
+
+```bash
+cat ep64_out/ep64_summary.md
+```
+
+---
+
+## 三、异常退出清理（8 台容器各执行一次）
+
+如果某次测试中途 `Ctrl+C` 或异常退出，建议在 8 台容器内清理残留进程并检查 NPU 状态后再重跑：
+
+```bash
+pkill -9 -f "bench_ep64_matrix\.py|bench_ep64_stage4\.py|bench_ep64_inst_prof\.py|run_ep64_matrix\.sh|run_ep64_node\.sh|run_inst_prof\.sh|msprof" || true
+npu-smi info
+```
+
+---
+
+## 四、当前基线参考（8×8 64 卡实测）
+
+- **`T=96`（SGLang+GLM，`E2`）**：**`208.47 us` max / `204.02 us` mean**（`det=0, nan=0, neq=0`）
+- **`T=96`（RMSNorm，`E2`）**：**`210.28 us` max / `205.98 us` mean**（`aic_mad = 73.4%`）
+- **对比 B09 AscendC URMA（`220.83 us` max / `212.07 us` mean）**：领先 **`10.5 ~ 12.4 us`**

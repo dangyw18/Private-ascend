@@ -49,9 +49,13 @@ fi
 # 2. Configure PYTHONPATH: prefer local repo build if present, else reuse container's tilelang
 #    Optional: set DEEP_GEMM_PATH=/path/to/DeepGEMM-Ascend-urma to benchmark against a URMA-enabled DeepGEMM build.
 _EXTRA_PY="${DEEP_GEMM_PATH:+${DEEP_GEMM_PATH}:}"
-if [[ -d "${REPO_ROOT}/build/lib" ]]; then
+if [[ -n "${TILELANG_PATH:-}" ]]; then
+  export PYTHONPATH="${_EXTRA_PY}${TILELANG_PATH}:${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+elif [[ -d "${REPO_ROOT}/build/lib" ]]; then
   mkdir -p "${REPO_ROOT}/build/tvm"
   export PYTHONPATH="${_EXTRA_PY}${REPO_ROOT}:${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+elif [[ -d "/home/z00957040/code/tilelang/build/lib" ]]; then
+  export PYTHONPATH="${_EXTRA_PY}/home/z00957040/code/tilelang:${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 else
   export PYTHONPATH="${_EXTRA_PY}${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 fi
@@ -139,7 +143,7 @@ fi
 
 NNODES="${NNODES:-8}"
 LOCAL_WORLD_SIZE="${LOCAL_WORLD_SIZE:-8}"
-NODE_RANK="${NODE_RANK:-${RANK:-0}}"
+NODE_RANK="${NODE_RANK:-${RUN_NODE_ID:-${RANK:-0}}}"
 MASTER_ADDR="${MASTER_ADDR:-}"
 MASTER_PORT="${MASTER_PORT:-29861}"
 OUT_DIR="${OUT_DIR:-${SCRIPT_DIR}/ep64_out}"
