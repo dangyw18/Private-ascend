@@ -719,6 +719,7 @@ def build_mega_moe_stage4(
     opt_aiv0_prereduce: bool = True,
     opt_tail_comb: bool = False,
     opt_reduce_steal: bool = False,
+    opt_hybrid_sharded_reduce: bool = False,
     early_shared_l2: bool = False,
     rms_sentinel_half_db: bool = True,
     trace_offset_bytes: int = 0,
@@ -838,6 +839,7 @@ def build_mega_moe_stage4(
         f"#define TL_S4_OPT_AIV0_PREREDUCE {1 if opt_aiv0_prereduce else 0}\n"
         f"#define TL_S4_OPT_TAIL_COMB {1 if opt_tail_comb else 0}\n"
         f"#define TL_S4_OPT_REDUCE_STEAL {1 if opt_reduce_steal else 0}\n"
+        f"#define TL_S4_OPT_HYBRID_SHARDED_REDUCE {1 if opt_hybrid_sharded_reduce else 0}\n"
         f"#define TL_S4_EARLY_SHARED_L2 {1 if early_shared_l2 else 0}\n"
         f"#define TL_S4_RMS_SENTINEL_HALF_DB {1 if rms_sentinel_half_db else 0}\n"
         f"#define TL_S4_TRACE_OFFSET {int(trace_offset_bytes)}ull\n"

@@ -90,6 +90,9 @@
 #ifndef TL_S4_OPT_REDUCE_STEAL
 #define TL_S4_OPT_REDUCE_STEAL 0
 #endif
+#ifndef TL_S4_OPT_HYBRID_SHARDED_REDUCE
+#define TL_S4_OPT_HYBRID_SHARDED_REDUCE 0
+#endif
 #ifndef TL_S4_EARLY_SHARED_L2
 #define TL_S4_EARLY_SHARED_L2 0
 #endif
@@ -200,6 +203,7 @@ inline constexpr bool kEarlySharedL2 = (TL_S4_EARLY_SHARED_L2 != 0) && kLowLaten
 inline constexpr bool kRmsSentinelHalfDb = (TL_S4_RMS_SENTINEL_HALF_DB != 0);
 inline constexpr bool kOptTailComb = (TL_S4_OPT_TAIL_COMB != 0);
 inline constexpr bool kOptReduceSteal = (TL_S4_OPT_REDUCE_STEAL != 0);
+inline constexpr bool kOptHybridShardedReduce = (TL_S4_OPT_HYBRID_SHARDED_REDUCE != 0);
 inline constexpr uint64_t kTraceOffset = static_cast<uint64_t>(TL_S4_TRACE_OFFSET);
 inline constexpr uint64_t kSimMetaDelayCycles = static_cast<uint64_t>(TL_S4_SIM_META_DELAY_CYCLES);
 inline constexpr uint64_t kSimPullDelayCycles = static_cast<uint64_t>(TL_S4_SIM_PULL_DELAY_CYCLES);
@@ -3993,6 +3997,18 @@ __aicore__ inline void combine_reduce_final(
             const uint32_t tail_rem_64 = num_tokens % kNumAIVs;
             const bool use_steal = kOptReduceSteal && (num_tokens > kNumAIVs) && (num_tokens <= kNumAIVs + kNumAICores) &&
                                    (tail_rem_64 > 0u) && (tail_rem_64 <= kNumAICores);
+            const bool use_hybrid_sharded = kOptHybridShardedReduce && !use_steal && (num_tokens > kNumAIVs);
+            constexpr uint32_t kNumHybridShards = 8u;
+            const uint32_t hybrid_my_shard = aiv_idx & (kNumHybridShards - 1u);
+            const uint32_t hybrid_num_tail = (num_tokens > kNumAIVs) ? (num_tokens - kNumAIVs) : 0u;
+            uint32_t hybrid_shard_off = 0u;
+            uint32_t hybrid_active_tok = ~uint32_t{0};
+            const auto hybrid_shard_limit = [&](uint32_t sh) __aicore__ -> uint32_t {
+                return (hybrid_num_tail > sh) ? ((hybrid_num_tail - 1u - sh) / kNumHybridShards + 1u) : 0u;
+            };
+            const auto hybrid_shard_ctr = [&](uint32_t sh) __aicore__ -> __gm__ uint32_t* {
+                return kWs.combine_ready_prefix.get_ptr<uint32_t>(buffer, sh);
+            };
             const bool has_shared_tail = use_steal && (core_idx + kNumAIVs < num_tokens);
             const uint32_t shared_tail_tok = core_idx + kNumAIVs;
             auto* core_steal_ctr = kWs.combine_ready_prefix.get_ptr<uint32_t>(buffer, core_idx);
@@ -4122,7 +4138,11 @@ __aicore__ inline void combine_reduce_final(
             };
 
             if (is_aiv0_static) {
-                for (uint32_t s = 0; s < 2u; ++s) {
+                if (use_hybrid_sharded) {
+                    pre_tok[1] = ~uint32_t{0};
+                }
+                const uint32_t n_pre_slots = use_hybrid_sharded ? 1u : 2u;
+                for (uint32_t s = 0; s < n_pre_slots; ++s) {
                     if (pre_tok[s] < num_tokens) {
                         pre_target_mask |= (1u << s);
                         uint64_t vr = 0ull;
@@ -4145,7 +4165,7 @@ __aicore__ inline void combine_reduce_final(
             uint32_t idle_backoff = 16u;
             wait_until([&]() __aicore__ {
                 const bool epilogue_done = poll_epilogue();
-                if (!use_steal && reduce.num_remaining_tokens == 0) {
+                if (!use_steal && !use_hybrid_sharded && reduce.num_remaining_tokens == 0) {
                     if (epilogue_done) {
                         TL_S4_PROF_WAIT_CLR(buffer, prof_raw);
                         return true;
@@ -4159,6 +4179,31 @@ __aicore__ inline void combine_reduce_final(
                     reduce.shared_output_ready = is_block_ready(buffer, kLinear2Ready, 0, num_shared_ready_cores) ? 1u : 0u;
                     if (!reduce.shared_output_ready) {
                         if (is_aiv0_static) {
+                            if (use_hybrid_sharded && (pre_done_mask == 1u) && (pre_tok[1] == ~uint32_t{0})) {
+                                const uint32_t lim = hybrid_shard_limit(hybrid_my_shard);
+                                auto* ctr = hybrid_shard_ctr(hybrid_my_shard);
+                                if (asc_load_dev(ctr) < lim) {
+                                    const uint32_t idx = asc_atomic_add(ctr, 1u);
+                                    if (idx < lim) {
+                                        const uint32_t tok1 = kNumAIVs + hybrid_my_shard + idx * kNumHybridShards;
+                                        pre_tok[1] = tok1;
+                                        uint64_t vr1 = 0ull;
+                                        uint64_t meta64 = 0ull;
+                                        for (uint32_t k = 0; k < kConfig.num_topk; ++k) {
+                                            const uint32_t tk = tok1 * kConfig.num_topk + k;
+                                            if (k == 0 || (tk & 1u) == 0) {
+                                                meta64 = asc_load_dev(kWs.token_dst_metadata.get_ptr<uint64_t>(buffer, tk & ~1u));
+                                            }
+                                            if (static_cast<uint32_t>(meta64 >> (32u * (tk & 1u))) != ~uint32_t{0}) {
+                                                vr1 |= 1ull << k;
+                                            }
+                                        }
+                                        pre_valid_routed[1] = vr1;
+                                        pre_target_mask |= 2u;
+                                        pre_claimed_mask |= 2u;
+                                    }
+                                }
+                            }
                             const uint32_t rem_pre = pre_target_mask & ~(pre_done_mask | pre_skip_mask);
                             if (rem_pre != 0u) {
                                 uint32_t s = probe_slot;
@@ -4357,9 +4402,75 @@ __aicore__ inline void combine_reduce_final(
                     pre_claimed_mask &= ~pre_done_mask;
                     pre_done_mask = 0u;
                     idle_backoff = 16u;
-                    if (!use_steal && reduce.num_remaining_tokens == 0) {
+                    if (!use_steal && !use_hybrid_sharded && reduce.num_remaining_tokens == 0) {
                         return epilogue_done;
                     }
+                    return false;
+                }
+
+                if (use_hybrid_sharded) {
+                    if (is_aiv0_static && (pre_claimed_mask & 2u)) {
+                        hybrid_active_tok = pre_tok[1];
+                        pre_claimed_mask &= ~2u;
+                    }
+                    bool made_progress = false;
+                    if (!own_done) {
+                        const uint32_t my_tok = aiv_idx;
+                        const bool is_pre = (!is_aiv0_static && reduce.routed_preloaded != 0u);
+                        if (is_pre) {
+                            reduce.routed_preloaded = 0u;
+                        }
+                        if (probe_and_reduce_one(my_tok, is_pre, reduce.active_routed_mask)) {
+                            own_done = 1u;
+                            made_progress = true;
+                        }
+                    }
+                    if (own_done) {
+                        if (hybrid_active_tok != ~uint32_t{0}) {
+                            if (probe_and_reduce_one(hybrid_active_tok, false, 0ull)) {
+                                hybrid_active_tok = ~uint32_t{0};
+                                made_progress = true;
+                            }
+                        }
+                        while (hybrid_active_tok == ~uint32_t{0} && hybrid_shard_off < kNumHybridShards) {
+                            const uint32_t sh = (hybrid_my_shard + hybrid_shard_off) & (kNumHybridShards - 1u);
+                            const uint32_t lim = hybrid_shard_limit(sh);
+                            auto* ctr = hybrid_shard_ctr(sh);
+                            if (asc_load_dev(ctr) >= lim) {
+                                ++hybrid_shard_off;
+                                continue;
+                            }
+                            const uint32_t idx = asc_atomic_add(ctr, 1u);
+                            if (idx >= lim) {
+                                ++hybrid_shard_off;
+                                continue;
+                            }
+                            const uint32_t tok = kNumAIVs + sh + idx * kNumHybridShards;
+                            if (probe_and_reduce_one(tok, false, 0ull)) {
+                                made_progress = true;
+                            } else {
+                                hybrid_active_tok = tok;
+                            }
+                        }
+                    }
+                    if (own_done && hybrid_active_tok == ~uint32_t{0} && hybrid_shard_off >= kNumHybridShards) {
+                        if (epilogue_done) {
+                            TL_S4_PROF_WAIT_CLR(buffer, prof_raw);
+                            return true;
+                        }
+                        TL_S4_PROF_WAIT_SET(buffer, prof_raw, tl_mega_s4_prof::kEvRedWaitDrainBegin, 1u, aiv_idx, 0u);
+                        backoff(idle_backoff);
+                        idle_backoff = s4_min(idle_backoff * 2u, 64u);
+                        return false;
+                    }
+                    if (made_progress) {
+                        idle_backoff = 16u;
+                        return false;
+                    }
+                    TL_S4_PROF_WAIT_SET(buffer, prof_raw, tl_mega_s4_prof::kEvRedWaitRoutedBegin, 1u, aiv_idx,
+                                        (own_done ? 0u : 1u) + ((hybrid_active_tok != ~uint32_t{0}) ? 1u : 0u));
+                    backoff(idle_backoff);
+                    idle_backoff = s4_min(idle_backoff * 2u, 32u);
                     return false;
                 }
 
@@ -5077,7 +5188,8 @@ __aicore__ inline void aic_cleanup(
     }
     asc_store_dev(kWs.progress.num_issued_gemms.get_ptr(buffer, core_idx), uint32_t{0});
     asc_store_dev(kWs.progress.metadata_ready.get_ptr(buffer, core_idx), uint8_t{0});
-    const uint32_t num_steal_clear = (kSentinel && kOptReduceSteal) ? kNumAICores : 0u;
+    const uint32_t num_steal_clear =
+        (kSentinel && kOptReduceSteal) ? kNumAICores : ((kSentinel && kOptHybridShardedReduce) ? 8u : 0u);
     const uint32_t num_prefix_clear = (num_steal_clear > kConfig.num_ranks) ? num_steal_clear : kConfig.num_ranks;
     for (uint32_t peer_idx = core_idx; peer_idx < num_prefix_clear; peer_idx += kNumAICores) {
         asc_store_dev(kWs.combine_ready_prefix.get_ptr(buffer, peer_idx), uint64_t{0});

@@ -180,6 +180,16 @@ def write_summary_artifacts(results: dict, out_dir: Path):
             f"| {ac_max_s} | {ac_mean_s} | {ac_sp_s} | {ac_mad_s} "
             f"| {delta_s} | {spd_s} | det={tl['det_neq']} nan={tl['nan']} |"
         )
+        if "tilelang_hybrid_sharded" in item:
+            hy = item["tilelang_hybrid_sharded"]
+            d_hb = f"{hy['max_us'] - tl['max_us']:+.2f} us (vsBase)"
+            hy_ac = f"{ac['max_us'] / hy['max_us']:.4f}x" if (not ac.get("skipped") and ac["max_us"] > 0) else "N/A"
+            lines.append(
+                f"| {item['T']} (+Hybrid) | {item['batch_seq']} | {item['cap']} "
+                f"| **{hy['max_us']:.2f}** | {hy['mean_us']:.2f} | {hy['spread_us']:.2f} | {hy['r0_aic_mad']:.1f}% "
+                f"| {ac_max_s} | {ac_mean_s} | {ac_sp_s} | {ac_mad_s} "
+                f"| {d_hb} | {hy_ac} | det={hy['det_neq']} nan={hy['nan']} neq_base={hy.get('neq_vs_base', -1)} |"
+            )
     lines.append("")
     md_path.write_text("\n".join(lines), encoding="utf-8")
     return json_path, csv_path, md_path
@@ -272,6 +282,7 @@ def worker(local_rank: int, args):
 
     # Compile TileLang E2 kernels for each capacity bucket (local_rank 0 first to populate node cache)
     tl_kernels = {}
+    tl_hybrid_kernels = {}
     t_c0 = time.time()
     build_kw = dict(
         has_rms_norm=mode_cfg["has_rms_norm"],
@@ -282,6 +293,7 @@ def worker(local_rank: int, args):
         use_sentinel_combine=mode_cfg["use_sentinel_combine"],
         soft_clamp=mode_cfg["soft_clamp"],
         shared_routed_post_scale=mode_cfg["shared_routed_post_scale"],
+        opt_hybrid_sharded_reduce=bool(args.hybrid_sharded and not args.compare_hybrid),
         early_shared_l2=False,
         trace_offset_bytes=0,
     )
@@ -292,6 +304,12 @@ def worker(local_rank: int, args):
                 num_max_tokens_per_rank=cap_v, num_topk=K, hidden=H, intermediate_hidden=I,
                 **build_kw,
             )
+            if args.compare_hybrid:
+                tl_hybrid_kernels[cap_v] = build_mega_moe_stage4(
+                    num_ranks=num_ranks, num_experts=E, num_shared_experts=SH,
+                    num_max_tokens_per_rank=cap_v, num_topk=K, hidden=H, intermediate_hidden=I,
+                    **{**build_kw, "opt_hybrid_sharded_reduce": True},
+                )
     dist.barrier(group)
     if local_rank != 0:
         for cap_v in unique_caps:
@@ -300,9 +318,20 @@ def worker(local_rank: int, args):
                 num_max_tokens_per_rank=cap_v, num_topk=K, hidden=H, intermediate_hidden=I,
                 **build_kw,
             )
+            if args.compare_hybrid:
+                tl_hybrid_kernels[cap_v] = build_mega_moe_stage4(
+                    num_ranks=num_ranks, num_experts=E, num_shared_experts=SH,
+                    num_max_tokens_per_rank=cap_v, num_topk=K, hidden=H, intermediate_hidden=I,
+                    **{**build_kw, "opt_hybrid_sharded_reduce": True},
+                )
     dist.barrier(group)
     if rank == 0:
-        print(f"[EP64-MATRIX] Compiled/loaded {len(unique_caps)} TileLang E2 kernels (caps={unique_caps}) in {time.time() - t_c0:.2f}s", flush=True)
+        n_comp = len(unique_caps) * (2 if args.compare_hybrid else 1)
+        print(
+            f"[EP64-MATRIX] Compiled/loaded {n_comp} TileLang E2 kernels (caps={unique_caps}, "
+            f"hybrid_sharded={args.hybrid_sharded}, compare_hybrid={args.compare_hybrid}) in {time.time() - t_c0:.2f}s",
+            flush=True,
+        )
 
     # Detect AscendC URMA, host-ID, & optional SGLang/GLM kwargs (prevent silent fallback to MTE!)
     ac_urma_kwargs: dict = {}
@@ -476,8 +505,8 @@ def worker(local_rank: int, args):
             flush=True,
         )
 
-    def run_tl_one(cap_v: int, T: int, x_fp8, x_sf, t_idx, t_w):
-        kern, layout = tl_kernels[cap_v]
+    def run_tl_one(cap_v: int, T: int, x_fp8, x_sf, t_idx, t_w, kern_dict=None):
+        kern, layout = (tl_kernels if kern_dict is None else kern_dict)[cap_v]
         ws_slice = buf_u8[: layout.num_aligned_bytes]
         torch.npu.synchronize()
         dist.barrier(group)
@@ -670,6 +699,12 @@ def worker(local_rank: int, args):
         t_idx, t_w = make_ep64_topk(T, K, E, rank, args.routing, seed_offset=T)
 
         y_tl, tl_info = run_tl_one(cap_v, T, x_fp8, x_sf, t_idx, t_w)
+        y_hyb = hyb_info = None
+        neq_hyb_base = -1
+        if args.compare_hybrid:
+            y_hyb, hyb_info = run_tl_one(cap_v, T, x_fp8, x_sf, t_idx, t_w, kern_dict=tl_hybrid_kernels)
+            neq_hyb_base = int(sum_all(float((y_tl.view(torch.int16) != y_hyb.view(torch.int16)).sum().item()), group))
+            hyb_info["neq_vs_base"] = neq_hyb_base
         y_ac, ac_info = run_ac_one(cap_v, T, x_fp8, x_sf, t_idx, t_w)
 
         neq_vs_ac = -1
@@ -694,13 +729,16 @@ def worker(local_rank: int, args):
         tl_info["neq_vs_ac"] = neq_vs_ac
         ac_info["neq_vs_tl"] = neq_vs_ac
 
-        results["matrix"].append({
+        item_entry = {
             "T": T,
             "batch_seq": bs_lbl,
             "cap": cap_v,
             "tilelang": tl_info,
             "ascendc": ac_info,
-        })
+        }
+        if hyb_info is not None:
+            item_entry["tilelang_hybrid_sharded"] = hyb_info
+        results["matrix"].append(item_entry)
         results["rows"].append({
             "T": T,
             "batch_seq": bs_lbl,
@@ -723,6 +761,29 @@ def worker(local_rank: int, args):
             "cos_fp32": "" if cos_fp32 is None else cos_fp32,
             "rel_l2_fp32": "" if rel_l2_fp32 is None else f"{rel_l2_fp32:.4e}",
         })
+        if hyb_info is not None:
+            results["rows"].append({
+                "T": T,
+                "batch_seq": bs_lbl,
+                "cap": cap_v,
+                "routing": args.routing,
+                "backend": f"{mode_cfg['label']}_HybridSharded",
+                "mode": args.mode,
+                "max_us": hyb_info["max_us"],
+                "mean_us": hyb_info["mean_us"],
+                "min_us": hyb_info["min_us"],
+                "spread_us": hyb_info["spread_us"],
+                "r0_us": hyb_info["r0_us"],
+                "r0_aic_mad_pct": hyb_info["r0_aic_mad"],
+                "r0_aiv_vec_pct": hyb_info["r0_aiv_vec"],
+                "r0_aiv_mte3_pct": hyb_info["r0_aiv_mte3"],
+                "det_neq": hyb_info["det_neq"],
+                "nan": hyb_info["nan"],
+                "urma_rows": hyb_info["urma_rows"],
+                "neq_vs_other": neq_hyb_base,
+                "cos_fp32": "",
+                "rel_l2_fp32": "",
+            })
         results["rows"].append({
             "T": T,
             "batch_seq": bs_lbl,
@@ -765,6 +826,16 @@ def worker(local_rank: int, args):
                 f"det={tl_info['det_neq']} nan={tl_info['nan']}{extra_st}",
                 flush=True,
             )
+            if hyb_info is not None:
+                d_hb = hyb_info["max_us"] - tl_info["max_us"]
+                d_hb_m = hyb_info["mean_us"] - tl_info["mean_us"]
+                print(
+                    f"  {'  +H':>4s} | {'HybridShard':<12s} | {cap_v:3d} | {hyb_info['max_us']:7.2f}u | {hyb_info['mean_us']:7.2f}u | "
+                    f"{hyb_info['spread_us']:5.2f}u | {hyb_info['r0_aic_mad']:5.1f}% | "
+                    f"{'vsBase:':>8s} | {d_hb_m:+7.2f}u | {d_hb:+7.2f}u | {'':>7s} | "
+                    f"det={hyb_info['det_neq']} nan={hyb_info['nan']} neq_base={neq_hyb_base}",
+                    flush=True,
+                )
 
     if rank == 0:
         out_dir = Path(args.out_dir)
@@ -801,6 +872,10 @@ def main():
     p.add_argument("--det-runs", type=int, default=2)
     p.add_argument("--verify-fp32", action="store_true", default=False,
                    help="Also run cross-rank FP32 reference check per shape (slower).")
+    p.add_argument("--hybrid-sharded", action="store_true", default=False,
+                   help="Enable 8-shard hybrid dynamic tail reduce (opt_hybrid_sharded_reduce=True, applies to RMSNorm T>64).")
+    p.add_argument("--compare-hybrid", action="store_true", default=False,
+                   help="Run back-to-back A/B comparing TileLang E2 Base vs E2 + HybridSharded on each shape.")
     p.add_argument("--skip-ascendc", action="store_true", default=False,
                    help="Only run TileLang E2 and skip AscendC DeepGEMM.")
     p.add_argument("--require-ascendc-urma", action="store_true", default=False,
@@ -832,9 +907,26 @@ def main():
                     use_sentinel_combine=mode_cfg["use_sentinel_combine"],
                     soft_clamp=mode_cfg["soft_clamp"],
                     shared_routed_post_scale=mode_cfg["shared_routed_post_scale"],
+                    opt_hybrid_sharded_reduce=bool(args.hybrid_sharded and not args.compare_hybrid),
                     early_shared_l2=False,
                     trace_offset_bytes=0,
                 )
+                if args.compare_hybrid:
+                    build_mega_moe_stage4(
+                        num_ranks=num_ranks, num_experts=E, num_shared_experts=SH,
+                        num_max_tokens_per_rank=cap_v, num_topk=K, hidden=H, intermediate_hidden=I,
+                        has_rms_norm=mode_cfg["has_rms_norm"],
+                        low_latency=mode_cfg["low_latency"],
+                        combine_urma=mode_cfg["combine_urma"],
+                        dispatch_urma=mode_cfg["dispatch_urma"],
+                        dispatch_urma_experts=mode_cfg["dispatch_urma_experts"],
+                        use_sentinel_combine=mode_cfg["use_sentinel_combine"],
+                        soft_clamp=mode_cfg["soft_clamp"],
+                        shared_routed_post_scale=mode_cfg["shared_routed_post_scale"],
+                        opt_hybrid_sharded_reduce=True,
+                        early_shared_l2=False,
+                        trace_offset_bytes=0,
+                    )
                 print(
                     f"[PRECOMPILE] {mode_cfg['label']} cap={cap_v:<3d} OK in {time.time()-ts:5.2f}s (ws={lay.num_aligned_bytes:,} B)",
                     flush=True,

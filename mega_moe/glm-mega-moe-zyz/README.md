@@ -81,13 +81,32 @@ bash run_ep64_matrix.sh --precompile
 1. **TileLang E2 最优版**（默认 `MODE=sglang`，对应 `208.47 us` 配置：`low_latency=True, combine_urma=True, use_sentinel_combine=True, dispatch_urma=True, dispatch_urma_experts=2, has_rms_norm=False, soft_clamp=True, post_scale=2.5`）
 2. **AscendC URMA（DeepGEMM-Ascend）**
 
-在 **8 台容器内同时执行**（`RUN_NODE_ID` 由 `parallel.sh` 自动提供）：
+在 **8 台容器内同时执行**（`RUN_NODE_ID` 由 `parallel.sh` 自动提供；加 `--require-ascendc-urma` 防止 AscendC 静默回退 MTE）：
 
 ```bash
-NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_matrix.sh
+# 完整 10-Shape x 2-Backend = 20 组数据（默认 SGLang+GLM 208.47 us 配置 vs AscendC URMA）
+EXTRA_ARGS="--require-ascendc-urma" NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_matrix.sh
 ```
 
-#### 常用可选参数
+#### 只跑 `T=96` 快速验证指令（直接复用 `run_ep64_matrix.sh`）
+
+```bash
+# (A) 只跑 T=96：SGLang+GLM (E2, 208.47 us) vs AscendC URMA
+EXTRA_ARGS="--shapes 96 --require-ascendc-urma" \
+  NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_matrix.sh
+
+# (B) 只跑 T=96（RMSNorm）：同盘 A/B 对比 E2 Base vs E2 + HybridSharded（8 分片动态尾段）vs AscendC URMA
+MODE=rmsnorm EXTRA_ARGS="--shapes 96 --compare-hybrid --require-ascendc-urma" \
+  NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_matrix.sh
+
+# (C) 只跑 T=96（RMSNorm Skew 负载不均）：验证 HybridSharded 在长尾场景下的收益
+MODE=rmsnorm ROUTING=skew EXTRA_ARGS="--shapes 96 --compare-hybrid --require-ascendc-urma" \
+  NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_matrix.sh
+```
+
+> **说明**：`SGLang+GLM`（`has_rms_norm=False`）在 `T=96` 下内核已内置零原子的 `kCanHalfTailSentinelNoRMS`（将尾部 32 个 token 沿 `H/2` 切为 64 个半行，64 核严格 1.5 token/核静态均衡）；而 `RMSNorm`（`has_rms_norm=True`）因需整行平方和无法拆半，故新增的 `HybridSharded`（`opt_hybrid_sharded_reduce=True`）专门针对 **`RMSNorm` `T > 64`** 场景（前 64 个 token 零原子静态直取 + `AIV0` 2-slot PreReduce + 尾部 `64..T-1` 经 8 个 128B 对齐独立分片动态领取）。
+
+#### 其他常用可选参数
 
 ```bash
 # 切换为 RMSNorm 模式（210.28 us 配置，与 AscendC RMSNorm bit-exact 对拍）：
