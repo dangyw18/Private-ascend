@@ -14,6 +14,8 @@
 | `standalone_ops/tl_urma_channels.cpp` | HCOMM URMA 通道管理 C++ 库（自动编译缓存到节点本地目录） |
 | **`bench_ep64_matrix.py`** | **新增：10-Shape × 2-Backend（20 组数据）EP64 性能矩阵脚本** |
 | **`run_ep64_matrix.sh`** | **新增：10-Shape 性能矩阵一键运行入口（支持 `--check` / `--precompile`）** |
+| **`bench_ep64_head_opt.py`** | **新增：64 卡 `B0 (E2 Base)` vs `B2 (Coop64 首波协同)` vs `B3 (Coop48 16:48 首波协同)` 同盘 A/B 脚本** |
+| **`run_ep64_head_opt.sh`** | **新增：64 卡 `B0/B2/B3` 头部优化 A/B 一键运行入口（支持 `--check` / `--precompile`）** |
 | `run_ep64_node.sh` / `bench_ep64_stage4.py` | **保留：原 `T=96` 完整 21 变体 + 5 阶段硬件拆解单例测试** |
 | `run_inst_prof.sh` / `bench_ep64_inst_prof.py` / `analyze_mega_moe_inst_profile.py` | v4 指令级 Perfetto/CSV 流水采集与离线分析 |
 | `stage4_8card_smoke_and_bench.py` / `test_stage4_glm_sglang_parity.py` | 单机 8 卡精度回归与泛化冒煙 |
@@ -140,7 +142,24 @@ ls -lh ep64_matrix_out/
 
 ---
 
-### 第 5 步：运行保留的原版 `T=96` 完整单例测试（`run_ep64_node.sh`）
+### 第 5 步：运行 64 卡 `B0 / B2 / B3` 头部协同 Dispatch 优化 A/B 验证（`run_ep64_head_opt.sh`）
+
+验证 **B2（64 AIV 临时协同首波 `E0/E1` Dispatch 后切回 32:32）** 与 **B3（16 AIV0 + 32 AIV1 = 48 AIV 协同首波后切回 32:32）** 在真实 64 卡 `E2`（含 `Dispatch URMA E<2`）上的收益，默认同时测 `SGLang_GLM (208.47 us)` 与 `RMSNorm (210.28 us)` 并附带 5 阶段硬件 cycle 拆解（`meta / fw_wait / cmp / reduce`）：
+
+```bash
+# （可选）各节点离线预编译（不占 NPU）
+bash run_ep64_head_opt.sh --precompile
+
+# 8 台容器同时执行同盘 A/B 对比（默认 MODE=both，只测 SGLang 可加 MODE=sglang）
+NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_head_opt.sh
+
+# Node 0 查看对比汇总表
+cat ep64_head_opt_out/ep64_head_opt_summary.md
+```
+
+---
+
+### 第 6 步：运行保留的原版 `T=96` 完整单例测试（`run_ep64_node.sh`）
 
 如需复测原版 `T=96` 全套 21 变体（含 `E0/E2`、GLM/SGLang、Skew、5 阶段硬件 cycle 拆解）：
 

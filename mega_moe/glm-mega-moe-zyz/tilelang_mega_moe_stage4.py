@@ -26,7 +26,8 @@ import struct
 import subprocess
 import sys
 import torch
-import torch_npu
+if os.environ.get("TL_S4_OFFLINE_PRECOMPILE") != "1":
+    import torch_npu
 
 _THIS_DIR = Path(__file__).resolve().parent
 if len(_THIS_DIR.parents) >= 3:
@@ -720,6 +721,8 @@ def build_mega_moe_stage4(
     opt_tail_comb: bool = False,
     opt_reduce_steal: bool = False,
     opt_hybrid_sharded_reduce: bool = False,
+    opt_scalar_disp_pub: bool = False,
+    opt_coop_disp_aiv0: int = 0,
     early_shared_l2: bool = False,
     rms_sentinel_half_db: bool = True,
     trace_offset_bytes: int = 0,
@@ -840,6 +843,8 @@ def build_mega_moe_stage4(
         f"#define TL_S4_OPT_TAIL_COMB {1 if opt_tail_comb else 0}\n"
         f"#define TL_S4_OPT_REDUCE_STEAL {1 if opt_reduce_steal else 0}\n"
         f"#define TL_S4_OPT_HYBRID_SHARDED_REDUCE {1 if opt_hybrid_sharded_reduce else 0}\n"
+        f"#define TL_S4_OPT_SCALAR_DISP_PUB {1 if opt_scalar_disp_pub else 0}\n"
+        f"#define TL_S4_OPT_COOP_DISP_AIV0 {int(opt_coop_disp_aiv0)}\n"
         f"#define TL_S4_EARLY_SHARED_L2 {1 if early_shared_l2 else 0}\n"
         f"#define TL_S4_RMS_SENTINEL_HALF_DB {1 if rms_sentinel_half_db else 0}\n"
         f"#define TL_S4_TRACE_OFFSET {int(trace_offset_bytes)}ull\n"
@@ -1549,17 +1554,31 @@ def build_mega_moe_stage4(
                             T.call_extern("handle", "tl_mega_s4_prof::init", T.address_of(ws_u8[0]), T.address_of(aiv0_prof[0]), 1, block_idx)
                         prof_ev(ws_u8, aiv0_prof, 50, block_idx, num_tokens, 0)
 
-                        num_routed_m_blks = T.call_extern(
-                            "int32",
-                            "tl_mega_s4::aiv0_init_and_metadata",
-                            T.address_of(ws_u8[0]),
-                            T.address_of(peer_offsets[0]),
-                            T.address_of(cum_stats[0]),
-                            T.address_of(aiv0_st[0]),
-                            num_tokens,
-                            rank_idx,
-                            block_idx,
-                        )
+                        if combine_urma and dispatch_urma:
+                            num_routed_m_blks = T.call_extern(
+                                "int32",
+                                "tl_mega_s4::aiv0_init_and_metadata",
+                                T.address_of(ws_u8[0]),
+                                T.address_of(peer_offsets[0]),
+                                T.address_of(cum_stats[0]),
+                                T.address_of(aiv0_st[0]),
+                                num_tokens,
+                                rank_idx,
+                                block_idx,
+                                urma_channels_addr,
+                            )
+                        else:
+                            num_routed_m_blks = T.call_extern(
+                                "int32",
+                                "tl_mega_s4::aiv0_init_and_metadata",
+                                T.address_of(ws_u8[0]),
+                                T.address_of(peer_offsets[0]),
+                                T.address_of(cum_stats[0]),
+                                T.address_of(aiv0_st[0]),
+                                num_tokens,
+                                rank_idx,
+                                block_idx,
+                            )
                         prof_ev(ws_u8, aiv0_prof, 51, rank_idx, num_routed_m_blks, 0)
 
                         # Initialize UB reuse credits (4x FP4 stages for both Prefill & Decode; 2x NZ stages for Decode)
