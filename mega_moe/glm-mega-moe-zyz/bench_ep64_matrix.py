@@ -304,15 +304,19 @@ def worker(local_rank: int, args):
     if rank == 0:
         print(f"[EP64-MATRIX] Compiled/loaded {len(unique_caps)} TileLang E2 kernels (caps={unique_caps}) in {time.time() - t_c0:.2f}s", flush=True)
 
-    # Detect AscendC URMA & optional SGLang/GLM kwargs
+    # Detect AscendC URMA, host-ID, & optional SGLang/GLM kwargs (prevent silent fallback to MTE!)
     ac_urma_kwargs: dict = {}
     ac_extra_kwargs: dict = {}
     ac_urma_supported = False
     ac_sb_urma_kwargs: dict = {}
+    rank_hosts = [r // args.local_world_size for r in range(num_ranks)]
+    ac_sig_info: dict = {}
     if run_ascendc:
         try:
-            sig_params = inspect.signature(deep_gemm.fp8_fp4_mega_moe).parameters
-            for k_u in ("combine_urma", "use_urma", "enable_urma", "urma"):
+            sig_mm = inspect.signature(deep_gemm.fp8_fp4_mega_moe)
+            sig_params = sig_mm.parameters
+            ac_sig_info["fp8_fp4_mega_moe"] = str(sig_mm)
+            for k_u in ("combine_urma", "urma_combine", "use_urma", "enable_urma", "urma"):
                 if k_u in sig_params:
                     ac_urma_kwargs[k_u] = True
                     ac_urma_supported = True
@@ -320,23 +324,33 @@ def worker(local_rank: int, args):
             if not ac_urma_supported and "combine_mode" in sig_params:
                 ac_urma_kwargs["combine_mode"] = "urma"
                 ac_urma_supported = True
+            for k_h in ("rank_hosts", "host_ids", "hosts"):
+                if k_h in sig_params:
+                    ac_urma_kwargs[k_h] = rank_hosts
             if mode_cfg["soft_clamp"] and "soft_clamp" in sig_params:
                 ac_extra_kwargs["soft_clamp"] = True
             if mode_cfg["shared_routed_post_scale"] is not None and "shared_routed_post_scale" in sig_params:
                 ac_extra_kwargs["shared_routed_post_scale"] = mode_cfg["shared_routed_post_scale"]
-        except Exception:
-            pass
+        except Exception as e:
+            ac_sig_info["fp8_fp4_mega_moe_err"] = str(e)
         try:
-            sb_params = inspect.signature(deep_gemm.SymmBuffer.__init__).parameters
-            for k_u in ("combine_urma", "use_urma", "enable_urma", "urma"):
+            sig_sb = inspect.signature(deep_gemm.SymmBuffer.__init__)
+            sb_params = sig_sb.parameters
+            ac_sig_info["SymmBuffer.__init__"] = str(sig_sb)
+            for k_u in ("combine_urma", "urma_combine", "use_urma", "enable_urma", "urma"):
                 if k_u in sb_params:
                     ac_sb_urma_kwargs[k_u] = True
                     ac_urma_supported = True
                     break
-        except Exception:
-            pass
-
-    ascendc_combine_mode = "URMA" if ac_urma_supported else ("SKIPPED" if not run_ascendc else "MTE")
+            for k_h in ("rank_hosts", "host_ids", "hosts"):
+                if k_h in sb_params:
+                    ac_sb_urma_kwargs[k_h] = rank_hosts
+            if "ranks_per_host" in sb_params:
+                ac_sb_urma_kwargs["ranks_per_host"] = args.local_world_size
+            if "local_world_size" in sb_params:
+                ac_sb_urma_kwargs["local_world_size"] = args.local_world_size
+        except Exception as e:
+            ac_sig_info["SymmBuffer_err"] = str(e)
 
     # Allocate ONE shared SymmBuffer base large enough for max_cap (both TileLang E2 and AscendC)
     tl_max_layout = tl_kernels[max_cap][1]
@@ -346,12 +360,35 @@ def worker(local_rank: int, args):
     req_bytes = max(ac_bytes_max, tl_max_layout.num_aligned_bytes + 4096)
 
     comm_name = group._get_backend(torch.device("npu")).get_hccl_comm_name(rank)
-    raw_handle = deep_gemm._C.SymmBuffer(rank, num_ranks, comm_name, req_bytes)
-    if ac_urma_supported and hasattr(raw_handle, "init_urma"):
+    # Try passing rank_hosts to _C.SymmBuffer if its binding accepts it (prevents host-mismatch MTE fallback!)
+    raw_handle = None
+    _raw_host_passed = False
+    try:
+        raw_handle = deep_gemm._C.SymmBuffer(rank, num_ranks, comm_name, req_bytes, rank_hosts)
+        _raw_host_passed = True
+        ac_urma_supported = True
+    except TypeError:
+        raw_handle = deep_gemm._C.SymmBuffer(rank, num_ranks, comm_name, req_bytes)
+
+    _ac_urma_init_ok = False
+    _ac_urma_init_msg = "no init_urma method on _C.SymmBuffer"
+    if hasattr(raw_handle, "init_urma"):
+        ac_urma_supported = True
         try:
-            raw_handle.init_urma(32)
-        except Exception:
-            pass
+            raw_handle.init_urma(32, rank_hosts)
+            _ac_urma_init_ok = True
+            _ac_urma_init_msg = "init_urma(32, rank_hosts) OK"
+        except TypeError:
+            try:
+                raw_handle.init_urma(32)
+                _ac_urma_init_ok = True
+                _ac_urma_init_msg = "init_urma(32) OK"
+            except Exception as e2:
+                _ac_urma_init_msg = f"init_urma(32) FAILED: {e2}"
+        except Exception as e1:
+            _ac_urma_init_msg = f"init_urma(32, rank_hosts) FAILED: {e1}"
+
+    ascendc_combine_mode = "URMA" if (ac_urma_supported and (_ac_urma_init_ok or not hasattr(raw_handle, "init_urma"))) else ("SKIPPED" if not run_ascendc else "MTE")
     torch.npu.synchronize()
     dist.barrier(group)
 
@@ -367,7 +404,6 @@ def worker(local_rank: int, args):
     peer_offsets = torch.tensor(
         [p - raw_handle.buffer_ptrs[rank] for p in raw_handle.buffer_ptrs], dtype=torch.int64, device="npu"
     )
-    rank_hosts = [r // args.local_world_size for r in range(num_ranks)]
     urma_mgr = UrmaChannelManager(
         hccl_group_name=comm_name,
         buf_u8=buf_u8,
@@ -378,6 +414,26 @@ def worker(local_rank: int, args):
     )
     torch.npu.synchronize()
     dist.barrier(group)
+
+    if rank == 0:
+        print(
+            f"[EP64-MATRIX] AscendC URMA Diagnostics:\n"
+            f"  _C.SymmBuffer host_passed={_raw_host_passed} | init_urma={_ac_urma_init_msg}\n"
+            f"  SymmBuffer.__init__ sig  = {ac_sig_info.get('SymmBuffer.__init__', 'N/A')}\n"
+            f"  fp8_fp4_mega_moe sig     = {ac_sig_info.get('fp8_fp4_mega_moe', 'N/A')}\n"
+            f"  passed ac_sb_urma_kwargs = {list(ac_sb_urma_kwargs.keys())} | ac_urma_kwargs = {list(ac_urma_kwargs.keys())}",
+            flush=True,
+        )
+        if run_ascendc and ascendc_combine_mode != "URMA":
+            print(
+                "[EP64-MATRIX] WARNING: AscendC deep_gemm is NOT confirmed in URMA mode (detected mode="
+                f"{ascendc_combine_mode})! Check DEEP_GEMM_PATH or SymmBuffer host_ids/rank_hosts binding.",
+                flush=True,
+            )
+    if args.require_ascendc_urma and run_ascendc and ascendc_combine_mode != "URMA":
+        raise RuntimeError(
+            f"--require-ascendc-urma set, but AscendC URMA was not activated (mode={ascendc_combine_mode}, init={_ac_urma_init_msg})"
+        )
 
     # Decide AscendC rms_weight argument: match has_rms_norm if supported, else fallback to rms_w
     ac_use_rms_w = rms_w if mode_cfg["has_rms_norm"] else None
@@ -747,6 +803,8 @@ def main():
                    help="Also run cross-rank FP32 reference check per shape (slower).")
     p.add_argument("--skip-ascendc", action="store_true", default=False,
                    help="Only run TileLang E2 and skip AscendC DeepGEMM.")
+    p.add_argument("--require-ascendc-urma", action="store_true", default=False,
+                   help="Abort immediately if AscendC deep_gemm does not activate URMA (prevents silent MTE fallback).")
     p.add_argument("--precompile-only", action="store_true", default=False,
                    help="Offline compile TileLang E2 kernels without touching NPUs.")
     p.add_argument("--out-dir", type=str, default=str(_THIS_DIR / "ep64_matrix_out"))

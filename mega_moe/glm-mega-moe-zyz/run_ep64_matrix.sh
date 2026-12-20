@@ -130,11 +130,24 @@ if dg is not None:
     has_urma = False
     if has_mm:
         try:
-            ps = inspect.signature(dg.fp8_fp4_mega_moe).parameters
-            has_urma = any(k in ps for k in ("combine_urma", "use_urma", "enable_urma", "urma", "combine_mode"))
+            sig_mm = inspect.signature(dg.fp8_fp4_mega_moe)
+            print(f"         fp8_fp4_mega_moe sig: {sig_mm}")
+            has_urma = any(k in sig_mm.parameters for k in ("combine_urma", "urma_combine", "use_urma", "enable_urma", "urma", "combine_mode"))
         except Exception:
             pass
-    print(f"         deep_gemm SymmBuffer={has_symm} fp8_fp4_mega_moe={has_mm} AscendC_URMA={has_urma}")
+    if has_symm:
+        try:
+            sig_sb = inspect.signature(dg.SymmBuffer.__init__)
+            print(f"         SymmBuffer.__init__ : {sig_sb}")
+            if any(k in sig_sb.parameters for k in ("combine_urma", "urma_combine", "use_urma", "enable_urma", "urma", "rank_hosts", "host_ids", "hosts")):
+                has_urma = True
+        except Exception:
+            pass
+        c_sb_attrs = [a for a in dir(dg._C.SymmBuffer) if not a.startswith("__")]
+        print(f"         _C.SymmBuffer attrs : {c_sb_attrs}")
+        if "init_urma" in c_sb_attrs:
+            has_urma = True
+    print(f"         deep_gemm SymmBuffer={has_symm} fp8_fp4_mega_moe={has_mm} AscendC_URMA_detected={has_urma}")
 tl = check("tilelang")
 if tl is None:
     print("\n[ACTION NEEDED] `tilelang` not found. Set TILELANG_PATH=/path/to/tilelang (with build/lib).")
