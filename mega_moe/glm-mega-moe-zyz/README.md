@@ -14,10 +14,11 @@
 | `standalone_ops/tl_urma_channels.cpp` | HCOMM URMA 通道管理 C++ 库（自动编译缓存到节点本地目录） |
 | **`bench_ep64_matrix.py`** | **新增：10-Shape × 2-Backend（20 组数据）EP64 性能矩阵脚本** |
 | **`run_ep64_matrix.sh`** | **新增：10-Shape 性能矩阵一键运行入口（支持 `--check` / `--precompile`）** |
-| **`bench_ep64_head_opt.py`** | **新增：64 卡 `B0 (E2 Base)` vs `B2 (Coop64 首波协同)` vs `B3 (Coop48 16:48 首波协同)` 同盘 A/B 脚本** |
-| **`run_ep64_head_opt.sh`** | **新增：64 卡 `B0/B2/B3` 头部优化 A/B 一键运行入口（支持 `--check` / `--precompile`）** |
+| **`bench_ep64_head_opt.py`** | **64 卡 `B0 (Base)` / `B1 (ScalarDispPub)` / `B3 (Coop48 Blk0..1)` / `B3b (Coop48 Blk0)` 同盘 A/B 脚本** |
+| **`run_ep64_head_opt.sh`** | **64 卡 `B0/B1/B3/B3b` 头部优化 A/B 一键运行入口（支持 `--check` / `--precompile`）** |
+| **`run_inst_prof_rmsnorm.sh`** | **新增：RMSNorm 分支（`E2`）64 卡指令级流水采集一键入口（支持 `VARIANT=b3\|b0\|b1\|b3b`、`SYNC_MODE=0\|1`）** |
 | `run_ep64_node.sh` / `bench_ep64_stage4.py` | **保留：原 `T=96` 完整 21 变体 + 5 阶段硬件拆解单例测试** |
-| `run_inst_prof.sh` / `bench_ep64_inst_prof.py` / `analyze_mega_moe_inst_profile.py` | v4 指令级 Perfetto/CSV 流水采集与离线分析 |
+| `run_inst_prof.sh` / `bench_ep64_inst_prof.py` / `analyze_mega_moe_inst_profile.py` | v4 指令级 Perfetto/CSV 流水采集与离线分析（已支持 `AIV0` 协同 dispatch 打点） |
 | `stage4_8card_smoke_and_bench.py` / `test_stage4_glm_sglang_parity.py` | 单机 8 卡精度回归与泛化冒煙 |
 | `docs/QUICK_HANDOFF_GUIDE.md` / `EP64_RUN_GUIDE.md` / `TESTING_AND_PROFILING_GUIDE.md` | 完整交接文档与详细测试/流水手册 |
 
@@ -159,7 +160,45 @@ cat ep64_head_opt_out/ep64_head_opt_summary.md
 
 ---
 
-### 第 6 步：运行保留的原版 `T=96` 完整单例测试（`run_ep64_node.sh`）
+### 第 6 步：采集 RMSNorm 分支 64 卡指令级流水并生成 Perfetto Trace（`run_inst_prof_rmsnorm.sh`）
+
+基于 `ascend-kernel-timeline-prof`（16 B 双 store 紧凑事件、外层全量 + 内层 K-loop 采样 `<3%` 开销、3 连发硬件对齐、P2P 自动回传 Node 0），专门采集 **RMSNorm 分支（`has_rms_norm=True`, `E2 Dispatch URMA E<2`, `Combine URMA Sentinel`, `T=96`, `EP64`）** 的全核时间线，支持按 `VARIANT=b3|b0|b1|b3b` 切换变体（含 `AIV0` 协同 dispatch 细粒度打点），并自动输出 `unit_breakdown.csv`、`bubbles_by_role.csv` 和可直接在 [ui.perfetto.dev](https://ui.perfetto.dev) 打开的 `chrome_trace_r0_slowest.json`：
+
+```bash
+# （可选）1. 10 秒 CPU-only 环境自检（不占 NPU）
+bash run_inst_prof_rmsnorm.sh --check
+
+# （可选）2. 各节点离线预编译（不占 NPU，同时缓存 unprof + prof 双内核）
+VARIANT=b3 bash run_inst_prof_rmsnorm.sh --precompile
+
+# 3. 8 台容器同时执行 64 卡 RMSNorm 流水采集（默认 VARIANT=b3, SYNC_MODE=0 overlap 模式）
+#    如需采基线对比可切 VARIANT=b0；如需采隔离硬件管线耗时可切 SYNC_MODE=1
+NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_inst_prof_rmsnorm.sh
+# 示例：采集 B0 基线 overlap 流水
+# VARIANT=b0 NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_inst_prof_rmsnorm.sh
+# 示例：采集 B3 pipe_sync 流水（隔离 MTE2/MTE1/M/FIX/V/MTE3 纯硬件周期）
+# VARIANT=b3 SYNC_MODE=1 NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_inst_prof_rmsnorm.sh
+```
+
+采集完成后在 **Node 0** 查看分析产物（默认输出目录 `inst_prof_rmsnorm_<variant>_<overlap|pipesync>_du2/analysis/`）：
+
+```bash
+# 查看 64 卡汇总、开销校验（overflow==0 / overhead<=5%）与跨卡通信延迟分位
+cat inst_prof_rmsnorm_b3_overlap_du2/analysis/summary.json | head -n 80
+
+# 查看 AIC / AIV0 / AIV1 各指令单元耗时占比
+cat inst_prof_rmsnorm_b3_overlap_du2/analysis/unit_breakdown.csv
+
+# 查看 Top 残余气泡（按 prev_unit -> next_unit 归因）
+head -n 30 inst_prof_rmsnorm_b3_overlap_du2/analysis/bubbles_by_role.csv
+
+# Perfetto 时间线文件（下载到本地拖入 https://ui.perfetto.dev 即可查看）
+ls -lh inst_prof_rmsnorm_b3_overlap_du2/analysis/chrome_trace_r0_slowest.json
+```
+
+---
+
+### 第 7 步：运行保留的原版 `T=96` 完整单例测试（`run_ep64_node.sh`）
 
 如需复测原版 `T=96` 全套 21 变体（含 `E0/E2`、GLM/SGLang、Skew、5 阶段硬件 cycle 拆解）：
 
@@ -180,7 +219,7 @@ cat ep64_out/ep64_summary.md
 如果某次测试中途 `Ctrl+C` 或异常退出，建议在 8 台容器内清理残留进程并检查 NPU 状态后再重跑：
 
 ```bash
-pkill -9 -f "bench_ep64_matrix\.py|bench_ep64_head_opt\.py|bench_ep64_stage4\.py|bench_ep64_inst_prof\.py|run_ep64_matrix\.sh|run_ep64_head_opt\.sh|run_ep64_node\.sh|run_inst_prof\.sh|msprof" || true
+pkill -9 -f "bench_ep64_matrix\.py|bench_ep64_head_opt\.py|bench_ep64_stage4\.py|bench_ep64_inst_prof\.py|run_ep64_matrix\.sh|run_ep64_head_opt\.sh|run_ep64_node\.sh|run_inst_prof.*\.sh|msprof" || true
 npu-smi info
 ```
 

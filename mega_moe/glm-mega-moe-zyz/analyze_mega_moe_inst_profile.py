@@ -153,6 +153,23 @@ TAG_NAMES: dict[int, str] = {
     141: "RED_WAIT_DRAIN_END",
     142: "RED_PRELOAD_ROUTED_BEGIN",
     143: "RED_PRELOAD_ROUTED_END",
+    # AIV0 Coop First-Wave Dispatch (B3 / B3b)
+    144: "AIV0_COOP_DISP_WAIT_PREFIX_BEGIN",
+    145: "AIV0_COOP_DISP_WAIT_PREFIX_END",
+    146: "AIV0_COOP_DISP_WAIT_META_BEGIN",
+    147: "AIV0_COOP_DISP_WAIT_META_END",
+    148: "AIV0_COOP_DISP_URMA_READ_BEGIN",
+    149: "AIV0_COOP_DISP_URMA_READ_END",
+    150: "AIV0_COOP_DISP_URMA_WAIT_SENT_BEGIN",
+    151: "AIV0_COOP_DISP_URMA_WAIT_SENT_END",
+    152: "AIV0_COOP_DISP_GM2UB_BEGIN",
+    153: "AIV0_COOP_DISP_GM2UB_END",
+    154: "AIV0_COOP_DISP_UB2GM_BEGIN",
+    155: "AIV0_COOP_DISP_UB2GM_END",
+    156: "AIV0_COOP_DISP_PUBLISH_BLK_BEGIN",
+    157: "AIV0_COOP_DISP_PUBLISH_BLK_END",
+    158: "AIV0_COOP_DISP_WAIT_ALL_META_BEGIN",
+    159: "AIV0_COOP_DISP_WAIT_ALL_META_END",
 }
 
 # Paired instruction units: (begin_tag, end_tag, unit_name, category, is_wrapper)
@@ -216,6 +233,15 @@ UNIT_SPECS: list[tuple[int, int, str, str, bool]] = [
     (138, 139, "red_wait_routed", "comm_wait", False),
     (140, 141, "red_wait_drain", "tail_sync", False),
     (142, 143, "red_preload_routed", "reduce_dma", False),
+    # AIV0 Coop First-Wave Dispatch leaf units
+    (144, 145, "aiv0_coop_disp_wait_prefix", "comm_wait", False),
+    (146, 147, "aiv0_coop_disp_wait_meta", "comm_wait", False),
+    (148, 149, "aiv0_coop_disp_urma_read", "comm_dma", False),
+    (150, 151, "aiv0_coop_disp_urma_wait_sent", "comm_wait", False),
+    (152, 153, "aiv0_coop_disp_gm2ub", "comm_dma", False),
+    (154, 155, "aiv0_coop_disp_ub2gm", "comm_dma", False),
+    (156, 157, "aiv0_coop_disp_publish_blk", "comm_dma", False),
+    (158, 159, "aiv0_coop_disp_wait_all_meta", "comm_wait", False),
 ]
 
 BEGIN_TO_SPEC = {b: (e, name, cat, is_wrap) for (b, e, name, cat, is_wrap) in UNIT_SPECS}

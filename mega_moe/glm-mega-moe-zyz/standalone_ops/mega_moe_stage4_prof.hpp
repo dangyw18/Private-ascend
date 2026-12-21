@@ -217,6 +217,23 @@ enum Tag : uint32_t {
     kEvRedWaitDrainEnd = 141u,           // a0=1, a1=iters
     kEvRedPreloadRoutedBegin = 142u,     // a0=tok
     kEvRedPreloadRoutedEnd = 143u,
+    // AIV0 Coop First-Wave Dispatch (B3 / B3b, 144..159)
+    kEvAiv0CoopDispWaitPrefixBegin = 144u, // a0=pool_blk
+    kEvAiv0CoopDispWaitPrefixEnd = 145u,   // a0=pool_blk, a1=valid_m
+    kEvAiv0CoopDispWaitMetaBegin = 146u,   // a0=cur_rank, a1=local_expert
+    kEvAiv0CoopDispWaitMetaEnd = 147u,     // a0=cur_rank, a1=local_expert
+    kEvAiv0CoopDispUrmaReadBegin = 148u,   // a0=cur_rank, a1=local_expert
+    kEvAiv0CoopDispUrmaReadEnd = 149u,     // a0=cur_rank, a1=local_expert, a2=pending
+    kEvAiv0CoopDispUrmaWaitSentBegin = 150u, // a0=cur_rank, a1=local_expert
+    kEvAiv0CoopDispUrmaWaitSentEnd = 151u,
+    kEvAiv0CoopDispGm2UbBegin = 152u,      // a0=cur_rank, a1=local_expert
+    kEvAiv0CoopDispGm2UbEnd = 153u,
+    kEvAiv0CoopDispUb2GmBegin = 154u,      // a0=cur_rank, a1=pool_blk, a2=is_urma
+    kEvAiv0CoopDispUb2GmEnd = 155u,
+    kEvAiv0CoopDispPublishBlkBegin = 156u, // a0=pool_blk
+    kEvAiv0CoopDispPublishBlkEnd = 157u,
+    kEvAiv0CoopDispWaitAllMetaBegin = 158u,
+    kEvAiv0CoopDispWaitAllMetaEnd = 159u,
 };
 
 // AIV1 idle wait reason bitmask (a0 for kEvAiv1IdleWaitBegin/End)
@@ -315,6 +332,12 @@ __aicore__ inline uint32_t profile_flags() {
 #endif
 #if TL_S4_OPT_AIV0_PREREDUCE
     flags |= 1u << 10;
+#endif
+#if TL_S4_OPT_SCALAR_DISP_PUB
+    flags |= 1u << 11;
+#endif
+#if TL_S4_OPT_COOP_DISP_AIV0
+    flags |= 1u << 12;
 #endif
     return flags;
 }

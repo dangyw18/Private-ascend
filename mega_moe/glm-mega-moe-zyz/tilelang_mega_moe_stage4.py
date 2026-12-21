@@ -1556,7 +1556,36 @@ def build_mega_moe_stage4(
                             T.call_extern("handle", "tl_mega_s4_prof::init", T.address_of(ws_u8[0]), T.address_of(aiv0_prof[0]), 1, block_idx)
                         prof_ev(ws_u8, aiv0_prof, 50, block_idx, num_tokens, 0)
 
-                        if combine_urma and dispatch_urma:
+                        if enable_inst_prof:
+                            if combine_urma and dispatch_urma:
+                                num_routed_m_blks = T.call_extern(
+                                    "int32",
+                                    "tl_mega_s4::aiv0_init_and_metadata",
+                                    T.address_of(ws_u8[0]),
+                                    T.address_of(peer_offsets[0]),
+                                    T.address_of(cum_stats[0]),
+                                    T.address_of(aiv0_st[0]),
+                                    num_tokens,
+                                    rank_idx,
+                                    block_idx,
+                                    urma_channels_addr,
+                                    T.address_of(aiv0_prof[0]),
+                                )
+                            else:
+                                num_routed_m_blks = T.call_extern(
+                                    "int32",
+                                    "tl_mega_s4::aiv0_init_and_metadata",
+                                    T.address_of(ws_u8[0]),
+                                    T.address_of(peer_offsets[0]),
+                                    T.address_of(cum_stats[0]),
+                                    T.address_of(aiv0_st[0]),
+                                    num_tokens,
+                                    rank_idx,
+                                    block_idx,
+                                    T.int64(0),
+                                    T.address_of(aiv0_prof[0]),
+                                )
+                        elif combine_urma and dispatch_urma:
                             num_routed_m_blks = T.call_extern(
                                 "int32",
                                 "tl_mega_s4::aiv0_init_and_metadata",
@@ -1581,7 +1610,6 @@ def build_mega_moe_stage4(
                                 rank_idx,
                                 block_idx,
                             )
-                        prof_ev(ws_u8, aiv0_prof, 51, rank_idx, num_routed_m_blks, 0)
 
                         # Initialize UB reuse credits (4x FP4 stages for both Prefill & Decode; 2x NZ stages for Decode)
                         T.ascend_set_flag("V_MTE2", 0)

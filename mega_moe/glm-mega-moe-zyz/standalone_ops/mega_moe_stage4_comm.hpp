@@ -5252,7 +5252,8 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
     uint32_t num_tokens,
     uint32_t rank_idx,
     uint32_t core_idx,
-    int64_t urma_channels_addr = 0) {
+    int64_t urma_channels_addr = 0,
+    int64_t* prof_raw = nullptr) {
     constexpr auto& kConfig = kWs.config;
     trace_stamp(buffer, core_idx, 0);
     // Exact 1:1 with mega_moe.hpp line 1250: compiler places ub_offsets in low UB safely below SIMT VF stack
@@ -5289,6 +5290,7 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
     if constexpr (kSimMetaDelayCycles != 0) {
         backoff(kSimMetaDelayCycles);
     }
+    TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv0MetaDone, rank_idx, core_idx, 0u);
 
     if constexpr (kLowLatency && (kOptCoopDispAiv0 > 0u)) {
         if (core_idx >= kNumAICores - kOptCoopDispAiv0) {
@@ -5368,6 +5370,7 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
             for (uint32_t pool_blk = 0u; pool_blk < kCoopBlocks; ++pool_blk) {
                 uint32_t expert_m_begin = 0u;
                 uint32_t valid_m = 0u;
+                TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv0CoopDispWaitPrefixBegin, pool_blk, 0u, 0u);
                 while (true) {
                     try_notify_meta();
                     if (meta_notified && pool_blk >= num_routed_m_blocks) {
@@ -5379,6 +5382,7 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
                     }
                     backoff(16u);
                 }
+                TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv0CoopDispWaitPrefixEnd, pool_blk, valid_m, 0u);
                 if (meta_notified && pool_blk >= num_routed_m_blocks) {
                     break;
                 }
@@ -5412,6 +5416,7 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
                         buffer, meta_bank_offset + kConfig.get_src_metadata_idx(
                                     cursor.local_expert_idx, cur_rank, src_slot_idx, kConfig.fast_slots));
                     uint64_t token_metadata = 0ull;
+                    TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv0CoopDispWaitMetaBegin, cur_rank, cursor.local_expert_idx, 0u);
                     wait_until([&]() __aicore__ {
                         try_notify_meta();
                         if (((token_metadata = asc_load_dev(metadata_ptr)) & kRecordArrivalBit) != 0ull) {
@@ -5422,6 +5427,7 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
                     }, [&]() __aicore__ { print_local_timeout(rank_idx); });
                     asc_store_dev(metadata_ptr, uint64_t{0});
                     token_metadata &= ~uint64_t{kRecordArrivalBit};
+                    TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv0CoopDispWaitMetaEnd, cur_rank, cursor.local_expert_idx, 0u);
 
                     const uint32_t token_topk_idx = static_cast<uint32_t>(token_metadata);
                     const uint32_t src_token_idx = token_topk_idx / kConfig.num_topk;
@@ -5447,6 +5453,7 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
                              src_token_idx) *
                                 kAiv0DispRowBytes);
                         auto* pkt_ub = stage_ub;
+                        TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv0CoopDispUrmaReadBegin, cur_rank, cursor.local_expert_idx, 0u);
                         copy_gm_to_ub(pkt_ub, pkt_gm, 1u, kAiv0DispRowBytes, kAiv0DispRowBytes,
                                       asc_load_l2_cache_mode::NOTALLOC_KEEP);
                         notify<PIPE_MTE2, PIPE_S>(kDispatchPullProbe);
@@ -5461,6 +5468,8 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
                             }
                         }
                         if (pending_chunks != 0ull) {
+                            TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv0CoopDispUrmaReadEnd, cur_rank, cursor.local_expert_idx, 1u);
+                            TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv0CoopDispUrmaWaitSentBegin, cur_rank, cursor.local_expert_idx, 0u);
                             constexpr uint32_t kU64PerBlock = kDataBlockBytes / sizeof(uint64_t);
                             auto* probe_u64 = reinterpret_cast<__ubuf__ volatile uint64_t*>(pkt_ub);
                             const auto tail_gm = pkt_gm + (kAiv0DispChunkBytes - kDataBlockBytes);
@@ -5484,7 +5493,11 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
                                           asc_load_l2_cache_mode::NOTALLOC_KEEP);
                             notify<PIPE_MTE2, PIPE_MTE3>(kAiv0DispFull, stg);
                             wait<PIPE_MTE2, PIPE_MTE3>(kAiv0DispFull, stg);
+                            TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv0CoopDispUrmaWaitSentEnd, cur_rank, cursor.local_expert_idx, 0u);
+                        } else {
+                            TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv0CoopDispUrmaReadEnd, cur_rank, cursor.local_expert_idx, 0u);
                         }
+                        TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv0CoopDispUb2GmBegin, cur_rank, pool_blk, 1u);
                         copy_ub_to_gm(
                             reinterpret_cast<__gm__ uint8_t*>(kWs.routed.l1_acts.data.get_ptr(buffer, ring_m_idx * kConfig.hidden)),
                             pkt_ub, 1u, kConfig.hidden, kConfig.hidden, kWriteThroughShare);
@@ -5493,11 +5506,14 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
                             reinterpret_cast<__ubuf__ int16_t*>(pkt_ub + kConfig.hidden),
                             1u, kConfig.num_input_sf_pairs, sf_bytes, kWriteThroughShare);
                         notify<PIPE_MTE3, PIPE_MTE2>(kAiv0DispEmpty, stg);
+                        TL_S4_PROF_SYNC_MTE3(prof_raw);
+                        TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv0CoopDispUb2GmEnd, cur_rank, pool_blk, 1u);
                     } else
 #endif
                     {
                         auto* tok_ub = stage_ub;
                         auto* sf_ub = reinterpret_cast<__ubuf__ int16_t*>(stage_ub + kConfig.hidden);
+                        TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv0CoopDispGm2UbBegin, cur_rank, cursor.local_expert_idx, 0u);
                         copy_gm_to_ub(
                             tok_ub,
                             reinterpret_cast<__gm__ uint8_t*>(kWs.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden)),
@@ -5507,6 +5523,9 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
                             kWs.input.acts.sf.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs),
                             1u, kConfig.num_input_sf_pairs, sf_bytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
                         notify<PIPE_MTE2, PIPE_MTE3>(kAiv0DispFull, stg);
+                        TL_S4_PROF_SYNC_MTE2(prof_raw);
+                        TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv0CoopDispGm2UbEnd, cur_rank, cursor.local_expert_idx, 0u);
+                        TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv0CoopDispUb2GmBegin, cur_rank, pool_blk, 0u);
                         wait<PIPE_MTE2, PIPE_MTE3>(kAiv0DispFull, stg);
                         copy_ub_to_gm(
                             reinterpret_cast<__gm__ uint8_t*>(kWs.routed.l1_acts.data.get_ptr(buffer, ring_m_idx * kConfig.hidden)),
@@ -5515,6 +5534,8 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
                             kWs.routed.l1_acts.sf.get_ptr(buffer, ring_m_idx * kConfig.num_input_sf_pairs),
                             sf_ub, 1u, kConfig.num_input_sf_pairs, sf_bytes, kWriteThroughShare);
                         notify<PIPE_MTE3, PIPE_MTE2>(kAiv0DispEmpty, stg);
+                        TL_S4_PROF_SYNC_MTE3(prof_raw);
+                        TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv0CoopDispUb2GmEnd, cur_rank, pool_blk, 0u);
                     }
                     stg ^= 1u;
 
@@ -5526,21 +5547,27 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
                     try_notify_meta();
                 }
 
+                TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv0CoopDispPublishBlkBegin, pool_blk, 0u, 0u);
                 notify<PIPE_MTE3, PIPE_S>(kCommDone);
                 wait<PIPE_MTE3, PIPE_S>(kCommDone);
                 asc_sync_data_barrier(DSB_DDR);
                 const auto progress = kWs.progress.blocks.get_ptr(
                     buffer, kConfig.get_progress_idx(kDispatched, num_sh_m_blks + pool_blk, core_idx % kNumProgressShards, kWs.num_max_progress_blocks));
                 asc_atomic_add(progress, uint32_t{1});
+                TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv0CoopDispPublishBlkEnd, pool_blk, 0u, 0u);
                 try_notify_meta();
             }
 
             wait<PIPE_MTE3, PIPE_MTE2, kAiv0DispStages>(kAiv0DispEmpty);
-            while (!meta_notified) {
-                try_notify_meta();
-                if (!meta_notified) {
-                    backoff(16u);
+            if (!meta_notified) {
+                TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv0CoopDispWaitAllMetaBegin, core_idx, 0u, 0u);
+                while (!meta_notified) {
+                    try_notify_meta();
+                    if (!meta_notified) {
+                        backoff(16u);
+                    }
                 }
+                TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv0CoopDispWaitAllMetaEnd, core_idx, num_routed_m_blocks, 0u);
             }
             return static_cast<int32_t>(num_routed_m_blocks);
         }

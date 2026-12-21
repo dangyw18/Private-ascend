@@ -20,27 +20,36 @@ import subprocess
 import sys
 import time
 
-# IMPORTANT: `import tilelang` must precede `from tvm.target import Target`.
-import tilelang  # noqa: F401
-import torch
-import torch.distributed as dist
-import torch.multiprocessing as mp
-import torch_npu  # noqa: F401
-
 _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-from stage4_ep64_proxy_bench import make_npu_fp4, make_npu_fp8
-from tilelang_mega_moe_stage4 import (
-    UrmaChannelManager,
-    build_mega_moe_stage4,
-    ensure_urma_lib,
-    transform_weights_stage4,
-)
+VARIANT_PRESETS = {
+    "b0":  dict(opt_scalar_disp_pub=False, opt_coop_disp_aiv0=0,  opt_coop_disp_blks=0),
+    "b1":  dict(opt_scalar_disp_pub=True,  opt_coop_disp_aiv0=0,  opt_coop_disp_blks=0),
+    "b3":  dict(opt_scalar_disp_pub=True,  opt_coop_disp_aiv0=16, opt_coop_disp_blks=0),
+    "b3b": dict(opt_scalar_disp_pub=True,  opt_coop_disp_aiv0=16, opt_coop_disp_blks=1),
+}
+
+
+def _resolve_head_opts(args) -> tuple[bool, int, int, str]:
+    if args.variant != "custom":
+        preset = VARIANT_PRESETS[args.variant]
+        return (
+            bool(preset["opt_scalar_disp_pub"]),
+            int(preset["opt_coop_disp_aiv0"]),
+            int(preset["opt_coop_disp_blks"]),
+            args.variant,
+        )
+    sc = bool(args.opt_scalar_disp_pub)
+    coop = int(args.opt_coop_disp_aiv0)
+    blks = int(args.opt_coop_disp_blks)
+    tag = f"sc{int(sc)}_c{coop}_b{blks}" if (sc or coop > 0) else "b0"
+    return sc, coop, blks, tag
 
 
 def _time_events(fn, warmups: int, tests: int) -> float:
+    import torch
     for _ in range(max(warmups, 1)):
         fn()
     torch.npu.synchronize()
@@ -58,6 +67,7 @@ def _time_events(fn, warmups: int, tests: int) -> float:
 
 
 def _make_local_topk(T: int, K: int, E: int, rank: int, mode: str, mask_ratio: float):
+    import torch
     if mode == "skew":
         gen = torch.Generator(device="cpu").manual_seed(23001 + rank)
         probs = 1.0 / (torch.arange(1, E + 1, dtype=torch.float32) ** 1.1)
@@ -81,6 +91,8 @@ def _make_local_topk(T: int, K: int, E: int, rank: int, mode: str, mask_ratio: f
 
 
 def _bench_kernel(fn, warmups: int, tests: int, group, is_dist: bool, use_msprof: bool):
+    import torch
+    import torch.distributed as dist
     if is_dist and use_msprof:
         try:
             from bench_ep64_stage4 import bench_kernel_timing, gather_stats
@@ -115,6 +127,18 @@ def _bench_kernel(fn, warmups: int, tests: int, group, is_dist: bool, use_msprof
 
 
 def _run_worker(local_rank: int, args):
+    import tilelang  # noqa: F401
+    import torch
+    import torch.distributed as dist
+    import torch_npu  # noqa: F401
+    from stage4_ep64_proxy_bench import make_npu_fp4, make_npu_fp8
+    from tilelang_mega_moe_stage4 import (
+        UrmaChannelManager,
+        build_mega_moe_stage4,
+        ensure_urma_lib,
+        transform_weights_stage4,
+    )
+
     is_dist = (args.num_nodes * args.local_world_size) > 1
     if is_dist:
         from bench_ep64_stage4 import init_dist, make_ep64_topk, sum_all
@@ -149,17 +173,25 @@ def _run_worker(local_rank: int, args):
     use_sentinel = bool(combine_urma or num_ranks > 8)
     cap = max(96, T)
 
+    opt_scalar_disp_pub, opt_coop_disp_aiv0, opt_coop_disp_blks, var_tag = _resolve_head_opts(args)
+
     if rank == 0:
         mode_tag = "pipe_sync(1)" if sync_mode else "overlap(0)"
+        branch_tag = "SGLang_GLM" if args.sglang else "RMSNorm"
         print(
             f"[INST-PROF v4] EP{num_ranks} ({args.num_nodes}x{args.local_world_size}) T={T} ({args.mode}) "
+            f"branch={branch_tag} variant={var_tag}(sc={int(opt_scalar_disp_pub)},coop={opt_coop_disp_aiv0},blks={opt_coop_disp_blks}) "
             f"E={E} (E_local={e_loc}) cap={cap} sync={mode_tag} k_sample={args.k_sample_tasks} "
-            f"urma={combine_urma} disp_urma={dispatch_urma}(E<{disp_experts}) sglang={args.sglang}",
+            f"urma={combine_urma} disp_urma={dispatch_urma}(E<{disp_experts})",
             flush=True,
         )
 
     if combine_urma:
-        if local_rank == 0:
+        if rank == 0:
+            ensure_urma_lib()
+        if is_dist:
+            dist.barrier(group)
+        if local_rank == 0 and rank != 0:
             ensure_urma_lib()
         if is_dist:
             dist.barrier(group)
@@ -199,6 +231,9 @@ def _run_worker(local_rank: int, args):
         dispatch_urma_experts=disp_experts,
         opt_tail_comb=bool(args.opt_tail_comb),
         opt_reduce_steal=bool(args.opt_reduce_steal),
+        opt_scalar_disp_pub=opt_scalar_disp_pub,
+        opt_coop_disp_aiv0=opt_coop_disp_aiv0,
+        opt_coop_disp_blks=opt_coop_disp_blks,
         use_sentinel_combine=use_sentinel,
     )
 
@@ -441,7 +476,7 @@ def main():
     p.add_argument("--node-rank", type=int, default=int(os.environ.get("NODE_RANK", os.environ.get("RANK", "0"))))
     p.add_argument("--num-nodes", type=int, default=int(os.environ.get("NNODES", os.environ.get("WORLD_SIZE", "8"))))
     p.add_argument("--local-world-size", type=int, default=8)
-    p.add_argument("--master-addr", type=str, default=os.environ.get("MASTER_ADDR", "172.27.9.101"))
+    p.add_argument("--master-addr", type=str, default=os.environ.get("MASTER_ADDR", "141.61.141.14"))
     p.add_argument("--master-port", type=int, default=int(os.environ.get("MASTER_PORT", "29881")))
     p.add_argument("--num-experts", type=int, default=0, help="0 -> 576 for EP64, else 9 * world_size.")
     p.add_argument("--tokens", type=int, default=96)
@@ -451,6 +486,11 @@ def main():
     p.add_argument("--no-combine-urma", dest="combine_urma", action="store_false")
     p.add_argument("--dispatch-urma", action="store_true", default=False)
     p.add_argument("--dispatch-urma-experts", type=int, default=0, help="0=all, 2=recommended EP64 E2.")
+    p.add_argument("--variant", type=str, default="custom", choices=("custom", "b0", "b1", "b3", "b3b"),
+                   help="Head-opt preset: b0=Base, b1=ScalarDispPub, b3=Coop48 Blk0..1, b3b=Coop48 Blk0.")
+    p.add_argument("--opt-scalar-disp-pub", action="store_true", default=False, help="Enable Scalar kDispatched publication.")
+    p.add_argument("--opt-coop-disp-aiv0", type=int, default=0, help="Number of AIV0 cores helping first-wave dispatch (0/16/32).")
+    p.add_argument("--opt-coop-disp-blks", type=int, default=0, help="First-wave blocks cooperated by AIV0 (0=all first-wave, 1=Blk0 only).")
     p.add_argument("--opt-tail-comb", action="store_true", default=False, help="Enable P0-1 Combine URMA burst + immediate block-end submit.")
     p.add_argument("--opt-reduce-steal", action="store_true", default=False, help="Enable P0-2 64-AIV dynamic token work-stealing in combine_reduce_final.")
     p.add_argument("--sglang", action="store_true", default=False)
@@ -471,13 +511,21 @@ def main():
     p.add_argument("--precompile-only", action="store_true", default=False)
     args = p.parse_args()
 
+    opt_scalar_disp_pub, opt_coop_disp_aiv0, opt_coop_disp_blks, var_tag = _resolve_head_opts(args)
+
     if not args.out_dir:
         suffix = "pipesync" if args.sync_mode else "overlap"
+        br_tag = "sglang" if args.sglang else "rmsnorm"
         du_tag = f"_du{args.dispatch_urma_experts}" if args.dispatch_urma else ""
-        args.out_dir = str(_THIS_DIR / f"inst_prof_v4_{suffix}{du_tag}")
+        args.out_dir = str(_THIS_DIR / f"inst_prof_v4_{br_tag}_{var_tag}_{suffix}{du_tag}")
 
     if args.precompile_only:
+        os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+        os.environ["TL_S4_OFFLINE_PRECOMPILE"] = "1"
+        sys.modules["torch_npu"] = None
+        import tilelang  # noqa: F401
         from tvm.target import Target
+        from tilelang_mega_moe_stage4 import build_mega_moe_stage4, ensure_urma_lib
 
         num_ranks = args.num_nodes * args.local_world_size
         E = args.num_experts if args.num_experts > 0 else (576 if num_ranks == 64 else 9 * num_ranks)
@@ -486,32 +534,43 @@ def main():
         dispatch_urma = bool(args.dispatch_urma and combine_urma)
         if combine_urma:
             ensure_urma_lib()
+        build_kw = dict(
+            num_ranks=num_ranks,
+            num_experts=E,
+            num_shared_experts=1,
+            num_max_tokens_per_rank=cap,
+            num_topk=8,
+            hidden=7168,
+            intermediate_hidden=3072,
+            has_rms_norm=not args.sglang,
+            low_latency=True,
+            soft_clamp=args.sglang,
+            shared_routed_post_scale=args.post_scale if args.sglang else None,
+            combine_urma=combine_urma,
+            dispatch_urma=dispatch_urma,
+            dispatch_urma_experts=args.dispatch_urma_experts if dispatch_urma else 0,
+            opt_tail_comb=bool(args.opt_tail_comb),
+            opt_reduce_steal=bool(args.opt_reduce_steal),
+            opt_scalar_disp_pub=opt_scalar_disp_pub,
+            opt_coop_disp_aiv0=opt_coop_disp_aiv0,
+            opt_coop_disp_blks=opt_coop_disp_blks,
+            use_sentinel_combine=bool(combine_urma or num_ranks > 8),
+        )
         t0 = time.time()
         with Target("ascend"):
+            if args.compare_unprof:
+                t_b0 = time.time()
+                build_mega_moe_stage4(enable_inst_prof=False, **build_kw)
+                print(f"[PRECOMPILE-INST-PROF v4] Unprof {var_tag} OK in {time.time() - t_b0:.2f}s", flush=True)
             _, lay = build_mega_moe_stage4(
-                num_ranks=num_ranks,
-                num_experts=E,
-                num_shared_experts=1,
-                num_max_tokens_per_rank=cap,
-                num_topk=8,
-                hidden=7168,
-                intermediate_hidden=3072,
-                has_rms_norm=not args.sglang,
-                low_latency=True,
-                soft_clamp=args.sglang,
-                shared_routed_post_scale=args.post_scale if args.sglang else None,
-                combine_urma=combine_urma,
-                dispatch_urma=dispatch_urma,
-                dispatch_urma_experts=args.dispatch_urma_experts if dispatch_urma else 0,
-                opt_tail_comb=bool(args.opt_tail_comb),
-                opt_reduce_steal=bool(args.opt_reduce_steal),
-                use_sentinel_combine=bool(combine_urma or num_ranks > 8),
                 enable_inst_prof=True,
                 prof_sync_mode=args.sync_mode,
                 prof_k_sample_tasks=args.k_sample_tasks,
+                **build_kw,
             )
         print(
-            f"[PRECOMPILE-INST-PROF v4] EP{num_ranks} sync={args.sync_mode} OK in {time.time() - t0:.2f}s | "
+            f"[PRECOMPILE-INST-PROF v4] EP{num_ranks} branch={'SGLang' if args.sglang else 'RMSNorm'} "
+            f"variant={var_tag} sync={args.sync_mode} OK in {time.time() - t0:.2f}s | "
             f"ws={lay.num_aligned_bytes:,} B + prof={lay.prof_bytes:,} B -> total={lay.ws_total_bytes:,} B",
             flush=True,
         )
@@ -520,6 +579,7 @@ def main():
     if args.num_nodes == 1 and args.local_world_size == 1:
         _run_worker(0, args)
     else:
+        import torch.multiprocessing as mp
         mp.spawn(_run_worker, args=(args,), nprocs=args.local_world_size, join=True)
 
 
