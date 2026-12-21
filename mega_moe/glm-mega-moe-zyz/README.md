@@ -16,6 +16,8 @@
 | **`run_ep64_matrix.sh`** | **新增：10-Shape 性能矩阵一键运行入口（支持 `--check` / `--precompile`）** |
 | **`bench_ep64_head_opt.py`** | **64 卡 `B0 (Base)` / `B1 (ScalarDispPub)` / `B3 (Coop48 Blk0..1)` / `B3b (Coop48 Blk0)` 同盘 A/B 脚本** |
 | **`run_ep64_head_opt.sh`** | **64 卡 `B0/B1/B3/B3b` 头部优化 A/B 一键运行入口（支持 `--check` / `--precompile`）** |
+| **`bench_ep64_rmsnorm_atomic.py`** | **新增：RMSNorm（`has_rms_norm=True`）最新代码（`B0/B3/B3b`）vs `+ atomic`（8 分片动态尾段）同盘 A/B 脚本** |
+| **`run_ep64_rmsnorm_atomic.sh`** | **新增：RMSNorm + Atomic 尾段 A/B 一键运行入口（`*_atomic` 后缀区分，支持 `--check` / `--precompile`）** |
 | **`run_inst_prof_rmsnorm.sh`** | **新增：RMSNorm 分支（`E2`）64 卡指令级流水采集一键入口（支持 `VARIANT=b3\|b0\|b1\|b3b`、`SYNC_MODE=0\|1`）** |
 | `run_ep64_node.sh` / `bench_ep64_stage4.py` | **保留：原 `T=96` 完整 21 变体 + 5 阶段硬件拆解单例测试** |
 | `run_inst_prof.sh` / `bench_ep64_inst_prof.py` / `analyze_mega_moe_inst_profile.py` | v4 指令级 Perfetto/CSV 流水采集与离线分析（已支持 `AIV0` 协同 dispatch 打点） |
@@ -160,7 +162,31 @@ cat ep64_head_opt_out/ep64_head_opt_summary.md
 
 ---
 
-### 第 6 步：采集 RMSNorm 分支 64 卡指令级流水并生成 Perfetto Trace（`run_inst_prof_rmsnorm.sh`）
+### 第 6 步：运行 RMSNorm 最新代码 vs `+ Atomic` 尾段 A/B 对比（`run_ep64_rmsnorm_atomic.sh`）
+
+专门在 **`has_rms_norm=True`（RMSNorm 开启，E2 Dispatch URMA E<2 + Combine URMA Sentinel，`T=96`）** 下，对最新代码的 `B0` / `B3 (Coop48 Blk0..1)` / `B3b (Coop48 Blk0)` 分别同盘对比 **未加 atomic vs 加 `opt_hybrid_sharded_reduce=True`（`_atomic` 后缀）** 的 64 卡性能与 5 阶段硬件 cycle 拆解（`meta / fw_wait / cmp / reduce`），并校验 `det=0, nan=0, neq=0`：
+
+```bash
+# （可选）1. 10 秒 CPU-only 环境自检（不占 NPU）
+bash run_ep64_rmsnorm_atomic.sh --check
+
+# （可选）2. 各节点离线预编译全部 RMSNorm Base / _atomic 内核（不占 NPU）
+bash run_ep64_rmsnorm_atomic.sh --precompile
+
+# 3. 8 台容器同时执行同盘 A/B 对比（默认 VARIANTS=b0,b3,b3b，共 3 组 6 变体）
+NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_rmsnorm_atomic.sh
+
+# 可选：只跑 B3 vs B3_atomic（2 变体极速对比）或测 Skew 负载不均路由
+# VARIANTS=b3 NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_rmsnorm_atomic.sh
+# ROUTING=skew NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_rmsnorm_atomic.sh
+
+# 4. Node 0 查看汇总对比表
+cat ep64_rmsnorm_atomic_out/ep64_rmsnorm_atomic_summary.md
+```
+
+---
+
+### 第 7 步：采集 RMSNorm 分支 64 卡指令级流水并生成 Perfetto Trace（`run_inst_prof_rmsnorm.sh`）
 
 基于 `ascend-kernel-timeline-prof`（16 B 双 store 紧凑事件、外层全量 + 内层 K-loop 采样 `<3%` 开销、3 连发硬件对齐、P2P 自动回传 Node 0），专门采集 **RMSNorm 分支（`has_rms_norm=True`, `E2 Dispatch URMA E<2`, `Combine URMA Sentinel`, `T=96`, `EP64`）** 的全核时间线，支持按 `VARIANT=b3|b0|b1|b3b` 切换变体（含 `AIV0` 协同 dispatch 细粒度打点），并自动输出 `unit_breakdown.csv`、`bubbles_by_role.csv` 和可直接在 [ui.perfetto.dev](https://ui.perfetto.dev) 打开的 `chrome_trace_r0_slowest.json`：
 
@@ -198,7 +224,7 @@ ls -lh inst_prof_rmsnorm_b3_overlap_du2/analysis/chrome_trace_r0_slowest.json
 
 ---
 
-### 第 7 步：运行保留的原版 `T=96` 完整单例测试（`run_ep64_node.sh`）
+### 第 8 步：运行保留的原版 `T=96` 完整单例测试（`run_ep64_node.sh`）
 
 如需复测原版 `T=96` 全套 21 变体（含 `E0/E2`、GLM/SGLang、Skew、5 阶段硬件 cycle 拆解）：
 
@@ -219,7 +245,7 @@ cat ep64_out/ep64_summary.md
 如果某次测试中途 `Ctrl+C` 或异常退出，建议在 8 台容器内清理残留进程并检查 NPU 状态后再重跑：
 
 ```bash
-pkill -9 -f "bench_ep64_matrix\.py|bench_ep64_head_opt\.py|bench_ep64_stage4\.py|bench_ep64_inst_prof\.py|run_ep64_matrix\.sh|run_ep64_head_opt\.sh|run_ep64_node\.sh|run_inst_prof.*\.sh|msprof" || true
+pkill -9 -f "bench_ep64_matrix\.py|bench_ep64_head_opt\.py|bench_ep64_rmsnorm_atomic\.py|bench_ep64_stage4\.py|bench_ep64_inst_prof\.py|run_ep64_matrix\.sh|run_ep64_head_opt\.sh|run_ep64_rmsnorm_atomic\.sh|run_ep64_node\.sh|run_inst_prof.*\.sh|msprof" || true
 npu-smi info
 ```
 
