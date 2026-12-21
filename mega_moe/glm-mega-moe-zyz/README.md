@@ -142,9 +142,9 @@ ls -lh ep64_matrix_out/
 
 ---
 
-### 第 5 步：运行 64 卡 `B0 / B2 / B3` 头部协同 Dispatch 优化 A/B 验证（`run_ep64_head_opt.sh`）
+### 第 5 步：运行 64 卡 `B0 / B1 / B3 / B3b` 头部优化消融 A/B 验证（`run_ep64_head_opt.sh`）
 
-验证 **B2（64 AIV 临时协同首波 `E0/E1` Dispatch 后切回 32:32）** 与 **B3（16 AIV0 + 32 AIV1 = 48 AIV 协同首波后切回 32:32）** 在真实 64 卡 `E2`（含 `Dispatch URMA E<2`）上的收益，默认同时测 `SGLang_GLM (208.47 us)` 与 `RMSNorm (210.28 us)` 并附带 5 阶段硬件 cycle 拆解（`meta / fw_wait / cmp / reduce`）：
+验证 **B1（纯 Scalar `kDispatched`）**、**B3（16 AIV0 + 32 AIV1 = 48 AIV 协同首波 `Blk 0..1` 后切回 32:32）** 与 **B3b（48 AIV 仅协同 `Blk 0` 后立即切回 32:32）** 在真实 64 卡 `E2`（含 `Dispatch URMA E<2`）上的收益，默认同时测 `SGLang_GLM (208.47 us)` 与 `RMSNorm (210.28 us)` 并附带 5 阶段硬件 cycle 拆解（`meta / fw_wait / cmp / reduce`）：
 
 ```bash
 # （可选）各节点离线预编译（不占 NPU）
@@ -180,7 +180,7 @@ cat ep64_out/ep64_summary.md
 如果某次测试中途 `Ctrl+C` 或异常退出，建议在 8 台容器内清理残留进程并检查 NPU 状态后再重跑：
 
 ```bash
-pkill -9 -f "bench_ep64_matrix\.py|bench_ep64_stage4\.py|bench_ep64_inst_prof\.py|run_ep64_matrix\.sh|run_ep64_node\.sh|run_inst_prof\.sh|msprof" || true
+pkill -9 -f "bench_ep64_matrix\.py|bench_ep64_head_opt\.py|bench_ep64_stage4\.py|bench_ep64_inst_prof\.py|run_ep64_matrix\.sh|run_ep64_head_opt\.sh|run_ep64_node\.sh|run_inst_prof\.sh|msprof" || true
 npu-smi info
 ```
 

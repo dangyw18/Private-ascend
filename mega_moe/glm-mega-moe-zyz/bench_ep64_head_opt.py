@@ -1,7 +1,8 @@
-"""8-Node (64-Card EP64) Same-Run A/B Benchmark for B2/B3 Head Coop First-Wave Dispatch:
+"""8-Node (64-Card EP64) Same-Run A/B Benchmark for Head Dispatch Optimizations:
   - B0_E2_Base          : Production E2 baseline (32 AIV0 : 32 AIV1, Dispatch URMA E<2)
-  - B2_E2_Coop64_FW     : B0 + Scalar kDispatched + 64-AIV (32 AIV0 + 32 AIV1) Coop First-Wave Dispatch (Blk 0..1), then 32:32
-  - B3_E2_Coop48_16Split: B0 + Scalar kDispatched + 48-AIV (16 AIV0 + 32 AIV1) Coop First-Wave Dispatch (Blk 0..1), then 32:32
+  - B1_E2_ScalarDispPub : B0 + Scalar kDispatched publication (no PIPE_MTE3 sync / DMA atomic)
+  - B3_E2_Coop48_16Split: B1 + 48-AIV (16 AIV0 + 32 AIV1) Coop First-Wave Dispatch (Blk 0..1), then 32:32
+  - B3b_E2_Coop48_Blk0  : B1 + 48-AIV (16 AIV0 + 32 AIV1) Coop Blk 0 Only (E0), then 32:32
 
 Supports both SGLang+GLM (208.47 us optimal config) and RMSNorm (210.28 us config),
 verifying bitwise determinism (det=0), zero NaN/Inf, bit-exact parity vs B0 (neq=0),
@@ -26,9 +27,10 @@ if str(_THIS_DIR) not in sys.path:
 
 
 VARIANTS = [
-    ("B0_E2_Base",           dict(opt_scalar_disp_pub=False, opt_coop_disp_aiv0=0)),
-    ("B2_E2_Coop64_FW",      dict(opt_scalar_disp_pub=True,  opt_coop_disp_aiv0=32)),
-    ("B3_E2_Coop48_16Split", dict(opt_scalar_disp_pub=True,  opt_coop_disp_aiv0=16)),
+    ("B0_E2_Base",           dict(opt_scalar_disp_pub=False, opt_coop_disp_aiv0=0,  opt_coop_disp_blks=0)),
+    ("B1_E2_ScalarDispPub",  dict(opt_scalar_disp_pub=True,  opt_coop_disp_aiv0=0,  opt_coop_disp_blks=0)),
+    ("B3_E2_Coop48_16Split", dict(opt_scalar_disp_pub=True,  opt_coop_disp_aiv0=16, opt_coop_disp_blks=0)),
+    ("B3b_E2_Coop48_Blk0",   dict(opt_scalar_disp_pub=True,  opt_coop_disp_aiv0=16, opt_coop_disp_blks=1)),
 ]
 
 
@@ -56,7 +58,7 @@ def write_outputs(results: dict, out_dir: Path):
 
     meta = results["meta"]
     lines = [
-        "# EP64 Head Optimization A/B Summary (B0 E2 Base vs B2 Coop64 vs B3 Coop48 16:48)",
+        "# EP64 Head Optimization A/B Summary (B0 Base vs B1 ScalarDispPub vs B3 Coop48 Blk0..1 vs B3b Coop48 Blk0)",
         "",
         f"- **Cluster**: `{meta['num_nodes']} nodes x {meta['local_world_size']} NPUs = {meta['num_ranks']} ranks` (`EP64`)",
         f"- **Spec**: `T={meta['T']}, E={meta['E']} (E_local={meta['E_local']}), K={meta['K']}, SH={meta['SH']}, H={meta['H']}, I={meta['I']}` | `routing={meta['routing']}`",
@@ -409,7 +411,7 @@ def worker(local_rank: int, args):
 
 
 def main():
-    p = argparse.ArgumentParser(description="EP64 B0 vs B2 (Coop64) vs B3 (Coop48 16:48) Head Optimization A/B")
+    p = argparse.ArgumentParser(description="EP64 B0 vs B1 (ScalarDispPub) vs B3 (Coop48 Blk0..1) vs B3b (Coop48 Blk0) Head Optimization A/B")
     p.add_argument("--node-rank", type=int, default=int(os.environ.get("NODE_RANK", os.environ.get("RANK", "0"))))
     p.add_argument("--num-nodes", type=int, default=int(os.environ.get("NNODES", os.environ.get("WORLD_SIZE", "8"))))
     p.add_argument("--local-world-size", type=int, default=8)

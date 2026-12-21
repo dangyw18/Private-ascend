@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Single-node entrypoint for 8-node (64-card EP64) B0 vs B2 (Coop64) vs B3 (Coop48 16:48) Head-Opt A/B test.
+# Single-node entrypoint for 8-node (64-card EP64) B0 vs B1 (ScalarDispPub) vs B3 (Coop48 Blk0..1) vs B3b (Coop48 Blk0) Head-Opt A/B test.
 #
 # Quick usage inside the green-zone container (glmx-cann93):
 #   1) 10s preflight check on Node 0 (CPU-only, zero NPU lock):

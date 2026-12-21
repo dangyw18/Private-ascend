@@ -99,6 +99,9 @@
 #ifndef TL_S4_OPT_COOP_DISP_AIV0
 #define TL_S4_OPT_COOP_DISP_AIV0 0
 #endif
+#ifndef TL_S4_OPT_COOP_DISP_BLKS
+#define TL_S4_OPT_COOP_DISP_BLKS 0
+#endif
 #ifndef TL_S4_EARLY_SHARED_L2
 #define TL_S4_EARLY_SHARED_L2 0
 #endif
@@ -212,6 +215,7 @@ inline constexpr bool kOptReduceSteal = (TL_S4_OPT_REDUCE_STEAL != 0);
 inline constexpr bool kOptHybridShardedReduce = (TL_S4_OPT_HYBRID_SHARDED_REDUCE != 0);
 inline constexpr bool kOptScalarDispPub = (TL_S4_OPT_SCALAR_DISP_PUB != 0);
 inline constexpr uint32_t kOptCoopDispAiv0 = static_cast<uint32_t>(TL_S4_OPT_COOP_DISP_AIV0);
+inline constexpr uint32_t kOptCoopDispBlks = static_cast<uint32_t>(TL_S4_OPT_COOP_DISP_BLKS);
 static_assert(kOptCoopDispAiv0 <= kNumAICores, "TL_S4_OPT_COOP_DISP_AIV0 must be <= kNumAICores");
 inline constexpr uint64_t kTraceOffset = static_cast<uint64_t>(TL_S4_TRACE_OFFSET);
 inline constexpr uint64_t kSimMetaDelayCycles = static_cast<uint64_t>(TL_S4_SIM_META_DELAY_CYCLES);
@@ -5126,9 +5130,11 @@ __aicore__ inline void aic_wait_input(
     if (track_first) {
         trace_stamp(buffer, static_cast<uint32_t>(block_idx), 5);
     }
+    const uint32_t fw_blks = cdiv(kNumAICores, num_linear1_n_blocks);
+    const uint32_t coop_blks =
+        (kOptCoopDispBlks > 0u && kOptCoopDispBlks < fw_blks) ? kOptCoopDispBlks : fw_blks;
     const uint32_t disp_target =
-        (kLowLatency && (kOptCoopDispAiv0 > 0u) && (is_shared == 0) &&
-         pool_block_idx < cdiv(kNumAICores, num_linear1_n_blocks))
+        (kLowLatency && (kOptCoopDispAiv0 > 0u) && (is_shared == 0) && pool_block_idx < coop_blks)
             ? (kNumAICores + kOptCoopDispAiv0)
             : kNumAICores;
     wait_for_block(
@@ -5287,31 +5293,46 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
     if constexpr (kLowLatency && (kOptCoopDispAiv0 > 0u)) {
         if (core_idx >= kNumAICores - kOptCoopDispAiv0) {
             constexpr uint32_t kNumFirstWaveBlocks = cdiv(kNumAICores, kConfig.get_num_linear1_n_blocks());
+            constexpr uint32_t kCoopBlocks =
+                (kOptCoopDispBlks > 0u && kOptCoopDispBlks < kNumFirstWaveBlocks)
+                    ? kOptCoopDispBlks
+                    : kNumFirstWaveBlocks;
             constexpr uint32_t kRowStride = kNumAICores + kOptCoopDispAiv0;
             constexpr uint32_t kAiv0DispStages = 2u;
             constexpr uint32_t sf_bytes = kConfig.num_input_sf_pairs * sizeof(int16_t);
             constexpr uintptr_t kAiv0DispTokBase = 196608u;
-            constexpr uintptr_t kAiv0DispSfBase = kAiv0DispTokBase + kAiv0DispStages * kConfig.hidden;
-            static_assert(kAiv0DispSfBase + kAiv0DispStages * sf_bytes <= UBSizeBytes, "AIV0 coop disp UB overflow");
 #if TL_S4_DISPATCH_URMA
             constexpr uint32_t kAiv0DispRowBytes = kWs.dispatch_row_bytes;
+            constexpr uint32_t kAiv0DispStageBytes = kAiv0DispRowBytes;
             constexpr uint32_t kAiv0DispChunkBytes = Workspace::kDispatchSentinelChunkBytes;
             constexpr uint32_t kAiv0DispNumChunks = kAiv0DispRowBytes / kAiv0DispChunkBytes;
             constexpr uint32_t kAiv0DispNumBanks = Workspace::kDispatchNumBanks;
-            static_assert(kAiv0DispTokBase + kAiv0DispStages * kAiv0DispRowBytes <= UBSizeBytes, "AIV0 coop disp URMA UB overflow");
+            static_assert(kAiv0DispStageBytes >= kConfig.hidden + sf_bytes, "AIV0 coop disp URMA row too small");
+            static_assert(kAiv0DispTokBase + kAiv0DispStages * kAiv0DispStageBytes <= UBSizeBytes, "AIV0 coop disp UB overflow");
             const uint32_t disp_bank = static_cast<uint32_t>(current_epoch % kAiv0DispNumBanks);
             uint64_t urma_peer_mask = 0ull;
             if (urma_channels_addr != 0) {
                 const auto lane = urma::combine_lane(core_idx, rank_idx, kConfig.num_ranks);
-                const auto table = reinterpret_cast<__gm__ uint64_t*>(static_cast<uint64_t>(urma_channels_addr)) +
-                                   urma::combine_lane_table_offset(lane, kNumAICores, kConfig.num_ranks);
+                const auto peer_tbl_gm = reinterpret_cast<__gm__ uint64_t*>(static_cast<uint64_t>(urma_channels_addr)) +
+                                         urma::combine_lane_table_offset(lane, kNumAICores, kConfig.num_ranks) +
+                                         kNumAICores;
+                auto* peer_tbl_ub = reinterpret_cast<__ubuf__ uint64_t*>(kAiv0DispTokBase);
+                copy_gm_to_ub(
+                    reinterpret_cast<__ubuf__ uint8_t*>(peer_tbl_ub),
+                    reinterpret_cast<__gm__ uint8_t*>(peer_tbl_gm),
+                    1u, kConfig.num_ranks * sizeof(uint64_t), kConfig.num_ranks * sizeof(uint64_t),
+                    asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                notify<PIPE_MTE2, PIPE_S>(kDispatchPullProbe);
+                wait<PIPE_MTE2, PIPE_S>(kDispatchPullProbe);
                 for (uint32_t p = 0u; p < kConfig.num_ranks; ++p) {
-                    if (asc_load_dev(table + kNumAICores + p) != 0ull) {
+                    if (peer_tbl_ub[p] != 0ull) {
                         urma_peer_mask |= (uint64_t{1} << p);
                     }
                 }
             }
 #else
+            constexpr uint32_t kAiv0DispStageBytes = aligned(kConfig.hidden + sf_bytes, uint32_t{kDataBlockBytes});
+            static_assert(kAiv0DispTokBase + kAiv0DispStages * kAiv0DispStageBytes <= UBSizeBytes, "AIV0 coop disp UB overflow");
             (void)urma_channels_addr;
 #endif
             constexpr PipeEvent<PIPE_MTE2, PIPE_MTE3> kAiv0DispFull{0};
@@ -5344,7 +5365,7 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
             uint32_t stg = 0u;
             const uint64_t meta_bank_offset = st.active_bank * kWs.fast_bank_elems;
 
-            for (uint32_t pool_blk = 0u; pool_blk < kNumFirstWaveBlocks; ++pool_blk) {
+            for (uint32_t pool_blk = 0u; pool_blk < kCoopBlocks; ++pool_blk) {
                 uint32_t expert_m_begin = 0u;
                 uint32_t valid_m = 0u;
                 while (true) {
@@ -5412,6 +5433,8 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
                     }
 
                     wait<PIPE_MTE3, PIPE_MTE2>(kAiv0DispEmpty, stg);
+                    auto* stage_ub = reinterpret_cast<__ubuf__ uint8_t*>(
+                        kAiv0DispTokBase + static_cast<uintptr_t>(stg) * kAiv0DispStageBytes);
 #if TL_S4_DISPATCH_URMA
                     const bool use_dispatch_urma =
                         (kDispatchUrmaExperts == 0u || cursor.local_expert_idx < kDispatchUrmaExperts) &&
@@ -5423,8 +5446,7 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
                                  kConfig.num_max_tokens_per_rank +
                              src_token_idx) *
                                 kAiv0DispRowBytes);
-                        auto* pkt_ub = reinterpret_cast<__ubuf__ uint8_t*>(
-                            kAiv0DispTokBase + static_cast<uintptr_t>(stg) * kAiv0DispRowBytes);
+                        auto* pkt_ub = stage_ub;
                         copy_gm_to_ub(pkt_ub, pkt_gm, 1u, kAiv0DispRowBytes, kAiv0DispRowBytes,
                                       asc_load_l2_cache_mode::NOTALLOC_KEEP);
                         notify<PIPE_MTE2, PIPE_S>(kDispatchPullProbe);
@@ -5474,8 +5496,8 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
                     } else
 #endif
                     {
-                        auto* tok_ub = reinterpret_cast<__ubuf__ uint8_t*>(kAiv0DispTokBase + static_cast<uintptr_t>(stg) * kConfig.hidden);
-                        auto* sf_ub = reinterpret_cast<__ubuf__ int16_t*>(kAiv0DispSfBase + static_cast<uintptr_t>(stg) * sf_bytes);
+                        auto* tok_ub = stage_ub;
+                        auto* sf_ub = reinterpret_cast<__ubuf__ int16_t*>(stage_ub + kConfig.hidden);
                         copy_gm_to_ub(
                             tok_ub,
                             reinterpret_cast<__gm__ uint8_t*>(kWs.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden)),
@@ -5501,6 +5523,7 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
                         asc_store_dev(kWs.routed.topk_weights.get_ptr<uint32_t>(buffer, pool_m_idx), static_cast<uint32_t>(token_metadata >> 32));
                     }
                     asc_store_dev(kWs.routed.src_metadata.get_ptr(buffer, pool_m_idx), static_cast<uint32_t>(combine_m_idx) | (cur_rank << 24));
+                    try_notify_meta();
                 }
 
                 notify<PIPE_MTE3, PIPE_S>(kCommDone);
@@ -6425,7 +6448,9 @@ __aicore__ inline void aiv1_advance_dispatch_pull(
             return;
         }
 #endif
-    const bool is_coop_blk = kLowLatency && (kOptCoopDispAiv0 > 0u) && (pull.pool_block_idx < kNumFirstWaveBlocks);
+    constexpr uint32_t kCoopBlocks =
+        (kOptCoopDispBlks > 0u && kOptCoopDispBlks < kNumFirstWaveBlocks) ? kOptCoopDispBlks : kNumFirstWaveBlocks;
+    const bool is_coop_blk = kLowLatency && (kOptCoopDispAiv0 > 0u) && (pull.pool_block_idx < kCoopBlocks);
     const uint32_t row_stride = is_coop_blk ? (kNumAICores + kOptCoopDispAiv0) : kNumAICores;
     if (pull.m_idx_in_block == core_idx) {
         if (pull.pool_block_idx >= kConfig.get_num_ring_blocks() &&
