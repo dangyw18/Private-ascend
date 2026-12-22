@@ -102,6 +102,12 @@
 #ifndef TL_S4_OPT_COOP_DISP_BLKS
 #define TL_S4_OPT_COOP_DISP_BLKS 0
 #endif
+#ifndef TL_S4_OPT_COOP_DISP_MIN_TOKENS
+#define TL_S4_OPT_COOP_DISP_MIN_TOKENS -1
+#endif
+#ifndef TL_S4_OPT_COOP_DISP_MAX_TOKENS
+#define TL_S4_OPT_COOP_DISP_MAX_TOKENS -1
+#endif
 #ifndef TL_S4_EARLY_SHARED_L2
 #define TL_S4_EARLY_SHARED_L2 0
 #endif
@@ -217,6 +223,24 @@ inline constexpr bool kOptScalarDispPub = (TL_S4_OPT_SCALAR_DISP_PUB != 0);
 inline constexpr uint32_t kOptCoopDispAiv0 = static_cast<uint32_t>(TL_S4_OPT_COOP_DISP_AIV0);
 inline constexpr uint32_t kOptCoopDispBlks = static_cast<uint32_t>(TL_S4_OPT_COOP_DISP_BLKS);
 static_assert(kOptCoopDispAiv0 <= kNumAICores, "TL_S4_OPT_COOP_DISP_AIV0 must be <= kNumAICores");
+// Runtime-adaptive token window for 16:48 AIV0 cooperative first-wave dispatch:
+//   - Lower bound (default: 32 * E_local / K + 1, i.e. T >= 37 on GLM EP64): when expected tokens/expert <= 32,
+//     32 AIV1 cores already finish in 1 wave and borrowed AIV0 cores (disp_id >= 32) process 0 rows.
+//   - Upper bound (default: 2 * (32 + coop) * E_local / K, i.e. T <= 108 on GLM EP64): above 2 full 48-AIV waves
+//     (e.g. T >= 128), Shared L1 already masks head dispatch while 6+ coop rows/AIV0 delay L1B weight feeding.
+//   Set MIN/MAX to 0 at compile time to disable the corresponding bound; Scalar kDispatched (B1) remains active for all T.
+inline constexpr uint32_t kOptCoopDispMinTokens =
+    (TL_S4_OPT_COOP_DISP_MIN_TOKENS < 0)
+        ? (kNumAICores * (TL_S4_NUM_EXPERTS / TL_S4_NUM_RANKS) / TL_S4_NUM_TOPK + 1u)
+        : static_cast<uint32_t>(TL_S4_OPT_COOP_DISP_MIN_TOKENS);
+inline constexpr uint32_t kOptCoopDispMaxTokens =
+    (TL_S4_OPT_COOP_DISP_MAX_TOKENS < 0)
+        ? (2u * (kNumAICores + kOptCoopDispAiv0) * (TL_S4_NUM_EXPERTS / TL_S4_NUM_RANKS) / TL_S4_NUM_TOPK)
+        : static_cast<uint32_t>(TL_S4_OPT_COOP_DISP_MAX_TOKENS);
+#define TL_S4_COOP_DISP_ACTIVE(num_toks)                                                                  \
+    (kLowLatency && (kOptCoopDispAiv0 > 0u) &&                                                            \
+     ((kOptCoopDispMinTokens == 0u) || (static_cast<uint32_t>(num_toks) >= kOptCoopDispMinTokens)) &&     \
+     ((kOptCoopDispMaxTokens == 0u) || (static_cast<uint32_t>(num_toks) <= kOptCoopDispMaxTokens)))
 inline constexpr uint64_t kTraceOffset = static_cast<uint64_t>(TL_S4_TRACE_OFFSET);
 inline constexpr uint64_t kSimMetaDelayCycles = static_cast<uint64_t>(TL_S4_SIM_META_DELAY_CYCLES);
 inline constexpr uint64_t kSimPullDelayCycles = static_cast<uint64_t>(TL_S4_SIM_PULL_DELAY_CYCLES);
@@ -1570,7 +1594,8 @@ void build_metadata_vf(
     }
 #endif
     if (thread_idx == 0) {
-        const bool skip_final_wait = kLowLatency && (kOptCoopDispAiv0 > 0u) && (core_idx >= kNumAICores - kOptCoopDispAiv0);
+        const bool skip_final_wait =
+            TL_S4_COOP_DISP_ACTIVE(num_tokens) && (core_idx >= kNumAICores - kOptCoopDispAiv0);
         if (!skip_final_wait) {
             const auto routed_m_block_count_ptr =
                 reinterpret_cast<__gm__ volatile uint32_t*>(kWs.routed_m_block_count.get_ptr(buffer));
@@ -5125,7 +5150,8 @@ __aicore__ inline void aic_wait_input(
     int32_t is_linear1,
     uint32_t num_shared_m_blocks,
     uint32_t pool_block_idx,
-    uint32_t num_linear1_n_blocks) {
+    uint32_t num_linear1_n_blocks,
+    uint32_t num_tokens) {
     const bool track_first = (kTraceOffset != 0) && (is_shared == 0) && (is_linear1 != 0) && (pool_block_idx == 0);
     if (track_first) {
         trace_stamp(buffer, static_cast<uint32_t>(block_idx), 5);
@@ -5134,7 +5160,7 @@ __aicore__ inline void aic_wait_input(
     const uint32_t coop_blks =
         (kOptCoopDispBlks > 0u && kOptCoopDispBlks < fw_blks) ? kOptCoopDispBlks : fw_blks;
     const uint32_t disp_target =
-        (kLowLatency && (kOptCoopDispAiv0 > 0u) && (is_shared == 0) && pool_block_idx < coop_blks)
+        (TL_S4_COOP_DISP_ACTIVE(num_tokens) && (is_shared == 0) && pool_block_idx < coop_blks)
             ? (kNumAICores + kOptCoopDispAiv0)
             : kNumAICores;
     wait_for_block(
@@ -5293,7 +5319,7 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
     TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv0MetaDone, rank_idx, core_idx, 0u);
 
     if constexpr (kLowLatency && (kOptCoopDispAiv0 > 0u)) {
-        if (core_idx >= kNumAICores - kOptCoopDispAiv0) {
+        if (TL_S4_COOP_DISP_ACTIVE(num_tokens) && (core_idx >= kNumAICores - kOptCoopDispAiv0)) {
             constexpr uint32_t kNumFirstWaveBlocks = cdiv(kNumAICores, kConfig.get_num_linear1_n_blocks());
             constexpr uint32_t kCoopBlocks =
                 (kOptCoopDispBlks > 0u && kOptCoopDispBlks < kNumFirstWaveBlocks)
@@ -6465,7 +6491,7 @@ __aicore__ constexpr uint32_t dispatch_pair_stride(uint32_t first, uint32_t seco
 }
 
 __aicore__ inline void aiv1_advance_dispatch_pull(
-    __gm__ uint8_t* buffer, Aiv1State& st, uint32_t rank_idx, uint32_t core_idx, int64_t* prof_raw = nullptr) {
+    __gm__ uint8_t* buffer, Aiv1State& st, uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx, int64_t* prof_raw = nullptr) {
     constexpr auto& kConfig = kWs.config;
     constexpr uint32_t kNumFirstWaveBlocks = cdiv(kNumAICores, kConfig.get_num_linear1_n_blocks());
     auto& pull = st.pull;
@@ -6477,7 +6503,7 @@ __aicore__ inline void aiv1_advance_dispatch_pull(
 #endif
     constexpr uint32_t kCoopBlocks =
         (kOptCoopDispBlks > 0u && kOptCoopDispBlks < kNumFirstWaveBlocks) ? kOptCoopDispBlks : kNumFirstWaveBlocks;
-    const bool is_coop_blk = kLowLatency && (kOptCoopDispAiv0 > 0u) && (pull.pool_block_idx < kCoopBlocks);
+    const bool is_coop_blk = TL_S4_COOP_DISP_ACTIVE(num_tokens) && (pull.pool_block_idx < kCoopBlocks);
     const uint32_t row_stride = is_coop_blk ? (kNumAICores + kOptCoopDispAiv0) : kNumAICores;
     if (pull.m_idx_in_block == core_idx) {
         if (pull.pool_block_idx >= kConfig.get_num_ring_blocks() &&
@@ -6966,7 +6992,7 @@ __aicore__ inline int32_t aiv1_tick_comm(
         return 1;
     }
     if (!pull_finished && (st.metadata_ready != 0 || (kLowLatency && st.pull.pool_block_idx < kNumFirstWaveBlocks))) {
-        aiv1_advance_dispatch_pull(buffer, st, rank_idx, core_idx, prof_raw);
+        aiv1_advance_dispatch_pull(buffer, st, num_tokens, rank_idx, core_idx, prof_raw);
     }
     if (st.metadata_ready != 0) {
         aiv1_advance_combine_push(buffer, st, rank_idx, core_idx, pull_finished, prof_raw);

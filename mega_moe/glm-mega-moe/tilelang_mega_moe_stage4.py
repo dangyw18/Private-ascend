@@ -725,6 +725,8 @@ def build_mega_moe_stage4(
     opt_scalar_disp_pub: bool | None = None,
     opt_coop_disp_aiv0: int | None = None,
     opt_coop_disp_blks: int = 0,
+    opt_coop_disp_min_tokens: int = -1,
+    opt_coop_disp_max_tokens: int = -1,
     early_shared_l2: bool = False,
     rms_sentinel_half_db: bool = True,
     trace_offset_bytes: int = 0,
@@ -750,9 +752,12 @@ def build_mega_moe_stage4(
       - `dispatch_urma=True, dispatch_urma_experts=2` (E2): enables Selective Dispatch URMA Write for
         the first 2 local experts (`E<2`) before metadata completes, eliminating first-wave inter-node pull stalls.
       - `opt_b3_head_coop=True` (B3, default ON in `low_latency=True`): enables Scalar `kDispatched`
-        publication (`TL_S4_OPT_SCALAR_DISP_PUB=1`) + 48-AIV (`16 AIV0 + 32 AIV1`) cooperative first-wave
-        dispatch (`TL_S4_OPT_COOP_DISP_AIV0=16`), then seamlessly returns to 32:32 steady state. Set
-        `opt_b3_head_coop=False` to disable B3 completely (reverts to clean 32:32 E2 baseline at compile time).
+        publication (`TL_S4_OPT_SCALAR_DISP_PUB=1`, active for all `T`) + runtime-gated 48-AIV
+        (`16 AIV0 + 32 AIV1`) cooperative first-wave dispatch (`TL_S4_OPT_COOP_DISP_AIV0=16`),
+        automatically activated when `32 < T * K / E_local <= 96` (i.e. `37 <= T <= 108` on GLM EP64)
+        and transparently bypassing to `32:32` for small `T <= 36` and compute-heavy `T > 108` without
+        recompilation. Set `opt_b3_head_coop=False` to disable B3 completely (clean 32:32 E2 baseline).
+        Override bounds via `opt_coop_disp_min_tokens` / `opt_coop_disp_max_tokens` (`-1`=auto, `0`=unbounded).
     """
     eff_scalar_disp_pub = (
         (bool(opt_b3_head_coop) and bool(low_latency))
@@ -864,6 +869,8 @@ def build_mega_moe_stage4(
         f"#define TL_S4_OPT_SCALAR_DISP_PUB {1 if eff_scalar_disp_pub else 0}\n"
         f"#define TL_S4_OPT_COOP_DISP_AIV0 {int(eff_coop_disp_aiv0)}\n"
         f"#define TL_S4_OPT_COOP_DISP_BLKS {int(opt_coop_disp_blks)}\n"
+        f"#define TL_S4_OPT_COOP_DISP_MIN_TOKENS {int(opt_coop_disp_min_tokens)}\n"
+        f"#define TL_S4_OPT_COOP_DISP_MAX_TOKENS {int(opt_coop_disp_max_tokens)}\n"
         f"#define TL_S4_EARLY_SHARED_L2 {1 if early_shared_l2 else 0}\n"
         f"#define TL_S4_RMS_SENTINEL_HALF_DB {1 if rms_sentinel_half_db else 0}\n"
         f"#define TL_S4_TRACE_OFFSET {int(trace_offset_bytes)}ull\n"
@@ -1106,6 +1113,7 @@ def build_mega_moe_stage4(
             aic_stage,
             num_issued,
             ws_u8,
+            num_tokens,
             rank_idx,
             sh_x_cur,
             sh_sf_cur,
@@ -1191,6 +1199,7 @@ def build_mega_moe_stage4(
                             num_sh_m_blks,
                             pool_blk,
                             num_l1_n_blks,
+                            num_tokens,
                         )
                         prof_ev(ws_u8, aic_prof, 15, pool_blk, 1 if is_l1_const else 0, is_shared)
 
@@ -1346,6 +1355,7 @@ def build_mega_moe_stage4(
             aic_stage,
             num_issued,
             ws_u8,
+            num_tokens,
             rank_idx,
             sh_x_cur,
             sh_sf_cur,
@@ -1371,7 +1381,7 @@ def build_mega_moe_stage4(
                 run_aic_k_loop(
                     is_l1_const, True, num_k_blks_c, sf_total_c,
                     is_shared, valid_m, aligned_m, pool_blk, n_blk, w_blk, sf_reuse, in_blk,
-                    num_sh_m_blks, num_l1_n_blks, reuse_sh, aic_stage, num_issued, ws_u8, rank_idx,
+                    num_sh_m_blks, num_l1_n_blks, reuse_sh, aic_stage, num_issued, ws_u8, num_tokens, rank_idx,
                     sh_x_cur, sh_sf_cur, r_x_cur, r_sf_cur, sh_w_cur, sh_w_sf_cur, r_w_sf_cur,
                     sh_out_cur, r_out_cur, ub_accum, l1a, l1b, l1_sfa, l1_sfb, l0a, l0b, l0c_0, l0c_1, aic_prof,
                 )
@@ -1379,7 +1389,7 @@ def build_mega_moe_stage4(
                 run_aic_k_loop(
                     is_l1_const, False, num_k_blks_c, sf_total_c,
                     is_shared, valid_m, aligned_m, pool_blk, n_blk, w_blk, sf_reuse, in_blk,
-                    num_sh_m_blks, num_l1_n_blks, reuse_sh, aic_stage, num_issued, ws_u8, rank_idx,
+                    num_sh_m_blks, num_l1_n_blks, reuse_sh, aic_stage, num_issued, ws_u8, num_tokens, rank_idx,
                     sh_x_cur, sh_sf_cur, r_x_cur, r_sf_cur, sh_w_cur, sh_w_sf_cur, r_w_sf_cur,
                     sh_out_cur, r_out_cur, ub_accum, l1a, l1b, l1_sfa, l1_sfb, l0a, l0b, l0c_0, l0c_1, aic_prof,
                 )
@@ -1531,7 +1541,7 @@ def build_mega_moe_stage4(
                                 run_aic_task(
                                     True, hidden // BLOCK_K, SF_H,
                                     is_shared, valid_m, aligned_m, pool_blk, n_blk, w_blk, sf_reuse, in_blk,
-                                    num_sh_m_blks, num_l1_n_blks, reuse_sh, aic_stage, num_issued, ws_u8, rank_idx,
+                                    num_sh_m_blks, num_l1_n_blks, reuse_sh, aic_stage, num_issued, ws_u8, num_tokens, rank_idx,
                                     in_x, in_x_sf, r_l1_x, r_l1_sf, sh_w1_nz, sh_w1_sf, w1_sf,
                                     sh_out, r_out, ub_accum, l1a, l1b, l1_sfa, l1_sfb, l0a, l0b, l0c_0, l0c_1, aic_prof,
                                 )
@@ -1539,7 +1549,7 @@ def build_mega_moe_stage4(
                                 run_aic_task(
                                     False, intermediate_hidden // BLOCK_K, SF_I,
                                     is_shared, valid_m, aligned_m, pool_blk, n_blk, w_blk, sf_reuse, in_blk,
-                                    num_sh_m_blks, num_l1_n_blks, reuse_sh, aic_stage, num_issued, ws_u8, rank_idx,
+                                    num_sh_m_blks, num_l1_n_blks, reuse_sh, aic_stage, num_issued, ws_u8, num_tokens, rank_idx,
                                     sh_l2_x, sh_l2_sf, r_l2_x, r_l2_sf, sh_w2_nz, sh_w2_sf, w2_sf,
                                     sh_out, r_out, ub_accum, l1a, l1b, l1_sfa, l1_sfb, l0a, l0b, l0c_0, l0c_1, aic_prof,
                                 )
