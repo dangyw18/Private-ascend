@@ -62,10 +62,61 @@ bash run_ep64_matrix.sh --check
 ```
 
 确认输出以下关键信息：
-- `[OK] import deep_gemm` 且 `AscendC_URMA=True`（如显示 `False`，则容器内默认 `deep_gemm` 为 MTE 版，需设置 `DEEP_GEMM_PATH` 指向 URMA 版）
+- `[OK] import deep_gemm` 且 `AscendC_URMA_detected=True`（如显示 `False`，则容器内默认 `deep_gemm` 为 MTE-only 版，请按下面 **第 2.5 步** 编译 URMA 版并通过 `DEEP_GEMM_PATH` 加载）
 - `[OK] import tilelang`
 - `[OK] URMA helper compiled/loaded`
 - `=== PREFLIGHT PASSED: Ready for EP64 10-shape x 2-backend matrix! ===`
+
+---
+
+### 第 2.5 步（若容器默认 `deep_gemm` 为 MTE 版）：拉取并编译 URMA 版 `DeepGEMM-Ascend`
+
+> 建议编译到独立目录并通过 `DEEP_GEMM_PATH` 加载，**不要覆盖容器原有 `site-packages/deep_gemm`**。若 `/home/d00957057` 为 8 机共享盘，只需在 **Node 0** 执行一次编译，8 台容器即可共享；若为本地盘，请在 8 台容器同步执行。
+
+```bash
+# 1. 拉取 DeepGEMM-Ascend 仓库（必须带 --recursive 拉取子模块）
+export DEEP_GEMM_PATH=/home/d00957057/DeepGEMM-Ascend-urma
+git clone --recursive https://github.com/deepseek-ai/DeepGEMM-Ascend.git "$DEEP_GEMM_PATH"
+cd "$DEEP_GEMM_PATH"
+
+# 2. 加载 CANN 9.3.0 工具链并原地编译 C++ 扩展（若容器 GCC 13 报 stl_pair.h 错误，再加 CPLUS_INCLUDE_PATH=/usr/include/c++/11:/usr/include/aarch64-linux-gnu/c++/11）
+source /usr/local/Ascend/cann-9.3.0-beta.1/set_env.sh
+bash develop.sh
+# （如 develop.sh 报缺 tree-sitter 或需直接编扩展，也可改用：python3 setup.py build_ext --inplace）
+
+# 3. 验证已成功切换为 AscendC URMA 版（10 秒，不占 NPU）
+cd /home/d00957057/Private-ascend/mega_moe/glm-mega-moe-zyz
+DEEP_GEMM_PATH="$DEEP_GEMM_PATH" bash run_ep64_matrix.sh --check
+# 确认输出中出现：AscendC_URMA_detected=True
+```
+
+确认 `AscendC_URMA_detected=True` 后，在 **8 台容器** 带上 `DEEP_GEMM_PATH` 重新跑性能对比测试：
+
+```bash
+export DEEP_GEMM_PATH=/home/d00957057/DeepGEMM-Ascend-urma
+cd /home/d00957057/Private-ascend/mega_moe/glm-mega-moe-zyz
+
+# (1) T=128 三路同盘对比：AscendC 原生 URMA vs B0 vs B3（RMSNorm 分支）
+TOKENS=128 MODE=rmsnorm VARIANTS=b0,b3 INCLUDE_ASCENDC=1 WARMUPS=5 TESTS=16 \
+  OUT_DIR=./ep64_head_opt_t128_urma_out \
+  NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_head_opt.sh
+
+# (2) T=96 三路同盘对比：AscendC 原生 URMA vs B0 vs B3（RMSNorm 分支）
+TOKENS=96 MODE=rmsnorm VARIANTS=b0,b3 INCLUDE_ASCENDC=1 WARMUPS=5 TESTS=20 \
+  OUT_DIR=./ep64_head_opt_t96_urma_out \
+  NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_head_opt.sh
+
+# (3) 10-Shape x 2-Backend 完整矩阵对比（加 --require-ascendc-urma 强制校验 URMA 未退化为 MTE）
+MODE=rmsnorm EXTRA_ARGS="--require-ascendc-urma" \
+  NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_matrix.sh
+```
+
+Node 0 查看对比汇总表：
+```bash
+cat ep64_head_opt_t128_urma_out/ep64_head_opt_summary.md
+cat ep64_head_opt_t96_urma_out/ep64_head_opt_summary.md
+cat ep64_matrix_out/ep64_matrix_summary.md
+```
 
 ---
 
@@ -156,15 +207,16 @@ bash run_ep64_head_opt.sh --precompile
 # 8 台容器同时执行同盘 A/B 对比（默认 MODE=both，只测 RMSNorm 可加 MODE=rmsnorm）
 NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_head_opt.sh
 
-# 【T=128 三路同盘对比：AscendC 原生 URMA vs B0 vs B3（RMSNorm 分支）】
-TOKENS=128 MODE=rmsnorm VARIANTS=b0,b3 INCLUDE_ASCENDC=1 WARMUPS=5 TESTS=16 \
-  OUT_DIR=./ep64_head_opt_t128_out \
+# 【T=128 三路同盘对比：AscendC 原生 URMA vs B0 vs B3（RMSNorm 分支，需先按第 2.5 步编好 DEEP_GEMM_PATH）】
+DEEP_GEMM_PATH=/home/d00957057/DeepGEMM-Ascend-urma \
+  TOKENS=128 MODE=rmsnorm VARIANTS=b0,b3 INCLUDE_ASCENDC=1 WARMUPS=5 TESTS=16 \
+  OUT_DIR=./ep64_head_opt_t128_urma_out \
   NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_head_opt.sh
 
 # Node 0 查看对比汇总表
 cat ep64_head_opt_out/ep64_head_opt_summary.md
 # T=128 汇总表：
-cat ep64_head_opt_t128_out/ep64_head_opt_summary.md
+cat ep64_head_opt_t128_urma_out/ep64_head_opt_summary.md
 ```
 
 ---
