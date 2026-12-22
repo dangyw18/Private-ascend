@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
-# Single-node entrypoint for 8-node (64-card EP64) 10-shape x 2-backend Mega-MoE Performance Matrix:
+# Single-node entrypoint for 8-node (64-card EP64) 10-shape x 3-group Mega-MoE Performance Matrix:
 #   T in [4, 8, 12, 16, 24, 32, 48, 64, 96, 128]  (batch=1,2,4,8,16 x seq_len=4,6,8)
-#   Compares TileLang E2 (208.47 us optimal config) vs AscendC URMA (DeepGEMM-Ascend) -> 20 results.
+#   Compares AscendC URMA vs TileLang E2_B0 vs TileLang E2_B3 (all RMSNorm by default) -> 30 results + MFU% / BWU%.
 #
 # Quick usage inside the green-zone container (glmx-cann93):
 #   1) 10s preflight check on Node 0 (CPU-only, zero NPU lock):
-#        bash run_ep64_matrix.sh --check
-#   2) Optional offline precompile on each node (2 kernels: cap=96 & cap=128):
+#        DEEP_GEMM_PATH=/home/d00957057/DeepGEMM-Ascend-urma bash run_ep64_matrix.sh --check
+#   2) Optional offline precompile on each node (4 kernels: E2_B0 & E2_B3 x cap=96 & cap=128):
 #        bash run_ep64_matrix.sh --precompile
 #   3) Launch on all 8 nodes simultaneously (after `source /home/z00957040/setenv/parallel.sh`):
-#        NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_matrix.sh
+#        DEEP_GEMM_PATH=/home/d00957057/DeepGEMM-Ascend-urma EXTRA_ARGS="--require-ascendc-urma" \
+#          NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_matrix.sh
 #
 # Optional env vars:
-#   MODE=sglang|rmsnorm           (default: sglang, 208.47 us optimal E2; rmsnorm = 210.28 us E2)
+#   MODE=rmsnorm|sglang           (default: rmsnorm — all 3 groups with RMSNorm enabled)
 #   ROUTING=uniform|skew          (default: uniform)
 #   WARMUPS=3  TESTS=8            (msprof warmups & repeat count)
 #   NNODES=8  LOCAL_WORLD_SIZE=8  MASTER_PORT=29863
@@ -93,7 +94,7 @@ if [[ -z "${CPLUS_INCLUDE_PATH:-}" ]] && [[ -d /usr/include/c++/11 ]] && command
   rm -f "${_probe_src}" "${_probe_obj}"
 fi
 
-BENCH_MODE="${MODE:-sglang}"
+BENCH_MODE="${MODE:-rmsnorm}"
 ROUTING="${ROUTING:-uniform}"
 WARMUPS="${WARMUPS:-3}"
 TESTS="${TESTS:-8}"
@@ -172,7 +173,7 @@ try:
 except Exception as e:
     print(f"  [FAIL] URMA helper build -> {e}")
     sys.exit(3)
-print("\n=== PREFLIGHT PASSED: Ready for EP64 10-shape x 2-backend matrix! ===")
+print("\n=== PREFLIGHT PASSED: Ready for EP64 10-shape x 3-group (AscendC URMA vs E2_B0 vs E2_B3) matrix! ===")
 PY
   exit 0
 fi

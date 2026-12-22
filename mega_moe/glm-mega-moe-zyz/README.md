@@ -12,8 +12,8 @@
 | `standalone_ops/mega_moe_stage4_comm.hpp` | Stage 4 C++ 通信/反量化/归约核心实现 |
 | `standalone_ops/mega_moe_stage4_prof.hpp` | v4 指令级流水采集头 |
 | `standalone_ops/tl_urma_channels.cpp` | HCOMM URMA 通道管理 C++ 库（自动编译缓存到节点本地目录） |
-| **`bench_ep64_matrix.py`** | **新增：10-Shape × 2-Backend（20 组数据）EP64 性能矩阵脚本** |
-| **`run_ep64_matrix.sh`** | **新增：10-Shape 性能矩阵一键运行入口（支持 `--check` / `--precompile`）** |
+| **`bench_ep64_matrix.py`** | **10-Shape × 3-Group（AscendC URMA vs E2_B0 vs E2_B3，默认全 RMSNorm，共 30 组数据 + 32-AIC Roofline MFU%/BWU%）** |
+| **`run_ep64_matrix.sh`** | **10-Shape × 3-Group 性能矩阵一键运行入口（支持 `--check` / `--precompile`）** |
 | **`bench_ep64_head_opt.py`** | **64 卡 `B0 (Base)` / `B1 (ScalarDispPub)` / `B3 (Coop48 Blk0..1)` / `B3b (Coop48 Blk0)` 同盘 A/B 脚本** |
 | **`run_ep64_head_opt.sh`** | **64 卡 `B0/B1/B3/B3b` 头部优化 A/B 一键运行入口（支持 `--check` / `--precompile`）** |
 | **`bench_ep64_rmsnorm_atomic.py`** | **新增：RMSNorm（`has_rms_norm=True`）最新代码（`B0/B3/B3b`）vs `+ atomic`（8 分片动态尾段）同盘 A/B 脚本** |
@@ -130,37 +130,33 @@ bash run_ep64_matrix.sh --precompile
 
 ---
 
-### 第 4 步：运行 10-Shape × 2-Backend 完整性能矩阵（共 20 组数据）
+### 第 4 步：运行 10-Shape × 3-Group 完整性能矩阵（共 30 组数据 + Roofline MFU% / BWU%）
 
 覆盖 `batch = 1, 2, 4, 8, 16`、`seq_len = 4, 6, 8` 对应的全部 10 个 `T` 值：
-`T ∈ [4, 8, 12, 16, 24, 32, 48, 64, 96, 128]`，每个 `T` 依次测试：
-1. **TileLang E2 最优版**（默认 `MODE=sglang`，对应 `208.47 us` 配置：`low_latency=True, combine_urma=True, use_sentinel_combine=True, dispatch_urma=True, dispatch_urma_experts=2, has_rms_norm=False, soft_clamp=True, post_scale=2.5`）
-2. **AscendC URMA（DeepGEMM-Ascend）**
+`T ∈ [4, 8, 12, 16, 24, 32, 48, 64, 96, 128]`，默认 **`MODE=rmsnorm`**（3 组全部开启 RMSNorm），每个 `T` 同盘依次测试 3 组：
+1. **`AscendC_URMA`**（原生 `DeepGEMM-Ascend` URMA + RMSNorm）
+2. **`TileLang_E2_B0`**（原版 `32:32` E2 基线 + RMSNorm）
+3. **`TileLang_E2_B3`**（`ScalarDispPub + 16:48 Coop48 Blk0..1` + RMSNorm）
 
-在 **8 台容器内同时执行**（`RUN_NODE_ID` 由 `parallel.sh` 自动提供；加 `--require-ascendc-urma` 防止 AscendC 静默回退 MTE）：
+并自动按 `tilelang-harness` 32-AIC Ascend 950DT Roofline 口径（`Peak_MXFP8 = 865 TFLOPS`、`HBM_BW = 4000 GB/s`、脊点 `216.25 FLOP/B`）计算每组的 **`MFU%`** 与 **`BWU%`**。
 
-```bash
-# 完整 10-Shape x 2-Backend = 20 组数据（默认 SGLang+GLM 208.47 us 配置 vs AscendC URMA）
-EXTRA_ARGS="--require-ascendc-urma" NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_matrix.sh
-```
-
-#### 只跑 `T=96` 快速验证指令（直接复用 `run_ep64_matrix.sh`）
+在 **8 台容器内同时执行**（带上 `DEEP_GEMM_PATH` 与 `--require-ascendc-urma` 防静默退化 MTE）：
 
 ```bash
-# (A) 只跑 T=96：SGLang+GLM (E2, 208.47 us) vs AscendC URMA
-EXTRA_ARGS="--shapes 96 --require-ascendc-urma" \
-  NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_matrix.sh
-
-# (B) 只跑 T=96（RMSNorm）：同盘 A/B 对比 E2 Base vs E2 + HybridSharded（8 分片动态尾段）vs AscendC URMA
-MODE=rmsnorm EXTRA_ARGS="--shapes 96 --compare-hybrid --require-ascendc-urma" \
-  NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_matrix.sh
-
-# (C) 只跑 T=96（RMSNorm Skew 负载不均）：验证 HybridSharded 在长尾场景下的收益
-MODE=rmsnorm ROUTING=skew EXTRA_ARGS="--shapes 96 --compare-hybrid --require-ascendc-urma" \
+# 完整 10-Shape x 3-Group = 30 组数据（AscendC URMA vs E2_B0 vs E2_B3，全 RMSNorm + MFU%/BWU%）
+DEEP_GEMM_PATH=/home/d00957057/DeepGEMM-Ascend-urma \
+  EXTRA_ARGS="--require-ascendc-urma" \
   NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_matrix.sh
 ```
 
-> **说明**：`SGLang+GLM`（`has_rms_norm=False`）在 `T=96` 下内核已内置零原子的 `kCanHalfTailSentinelNoRMS`（将尾部 32 个 token 沿 `H/2` 切为 64 个半行，64 核严格 1.5 token/核静态均衡）；而 `RMSNorm`（`has_rms_norm=True`）因需整行平方和无法拆半，故新增的 `HybridSharded`（`opt_hybrid_sharded_reduce=True`）专门针对 **`RMSNorm` `T > 64`** 场景（前 64 个 token 零原子静态直取 + `AIV0` 2-slot PreReduce + 尾部 `64..T-1` 经 8 个 128B 对齐独立分片动态领取）。
+#### 只跑单 shape（如 `T=96` 或 `T=128`）快速验证指令
+
+```bash
+DEEP_GEMM_PATH=/home/d00957057/DeepGEMM-Ascend-urma \
+  EXTRA_ARGS="--shapes 96 128 --require-ascendc-urma" \
+  WARMUPS=5 TESTS=16 \
+  NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_matrix.sh
+```
 
 #### 其他常用可选参数
 
