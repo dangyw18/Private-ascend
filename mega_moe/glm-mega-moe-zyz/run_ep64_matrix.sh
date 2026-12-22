@@ -83,13 +83,38 @@ export TILELANG_CACHE_DIR="${TILELANG_CACHE_DIR:-${_LOCAL_BASE}/tl_local_cache}"
 export TMPDIR="${TMPDIR:-${_LOCAL_BASE}/tl_local_tmp}"
 mkdir -p "${TILELANG_CACHE_DIR}" "${TMPDIR}"
 
-# 4. Auto-probe GCC 11/13 header compatibility for bisheng (Ubuntu 24 containers with GCC 13)
-if [[ -z "${CPLUS_INCLUDE_PATH:-}" ]] && [[ -d /usr/include/c++/11 ]] && command -v bisheng >/dev/null 2>&1; then
-  _probe_src="${TMPDIR}/tl_bisheng_probe_$$.cpp"
+# 4. Auto-probe GCC 11/12/13 header compatibility for bisheng (deep_gemm/TileLang --cce-aicore-only -std=c++20)
+#    GCC 13's <utility> (bits/stl_pair.h:416) fails under bisheng 15 C++20; switch CPLUS_INCLUDE_PATH to GCC 11/12/10 if present.
+#    Note: ensure_urma_lib() explicitly strips CPLUS_INCLUDE_PATH before invoking host g++.
+_BISHENG_CXX20_STATUS="skipped"
+if command -v bisheng >/dev/null 2>&1; then
+  _probe_src="${TMPDIR}/tl_bisheng_probe_$$.asc"
   _probe_obj="${TMPDIR}/tl_bisheng_probe_$$.o"
-  printf '#include <type_traits>\nint f() { return std::is_same_v<int,int>; }\n' > "${_probe_src}"
-  if ! bisheng -std=c++20 -c "${_probe_src}" -o "${_probe_obj}" >/dev/null 2>&1; then
-    export CPLUS_INCLUDE_PATH="/usr/include/c++/11:/usr/include/aarch64-linux-gnu/c++/11"
+  printf '#include <utility>\n#include <type_traits>\nstatic_assert(sizeof(std::pair<int,int>) > 0);\n' > "${_probe_src}"
+  if bisheng --npu-arch=dav-3510 --cce-aicore-only -std=c++20 "${_probe_src}" -o "${_probe_obj}" >/dev/null 2>&1; then
+    _BISHENG_CXX20_STATUS="OK (default)"
+  elif [[ -z "${CPLUS_INCLUDE_PATH:-}" ]]; then
+    _BISHENG_CXX20_STATUS="FAIL (default GCC 13 stl_pair.h; no GCC 11/12/10 headers found)"
+    for _gcc_ver in 11 12 10; do
+      if [[ -d "/usr/include/c++/${_gcc_ver}" ]]; then
+        _cand_inc="/usr/include/c++/${_gcc_ver}"
+        if [[ -d "/usr/include/aarch64-linux-gnu/c++/${_gcc_ver}" ]]; then
+          _cand_inc="${_cand_inc}:/usr/include/aarch64-linux-gnu/c++/${_gcc_ver}"
+        elif [[ -d "/usr/include/x86_64-linux-gnu/c++/${_gcc_ver}" ]]; then
+          _cand_inc="${_cand_inc}:/usr/include/x86_64-linux-gnu/c++/${_gcc_ver}"
+        fi
+        if CPLUS_INCLUDE_PATH="${_cand_inc}" bisheng --npu-arch=dav-3510 --cce-aicore-only -std=c++20 "${_probe_src}" -o "${_probe_obj}" >/dev/null 2>&1; then
+          export CPLUS_INCLUDE_PATH="${_cand_inc}"
+          _BISHENG_CXX20_STATUS="OK (auto-switched to GCC ${_gcc_ver} headers)"
+          break
+        fi
+      fi
+    done
+    if [[ -z "${CPLUS_INCLUDE_PATH:-}" ]]; then
+      echo "[WARN] bisheng --cce-aicore-only -std=c++20 failed on <utility> (GCC 13 stl_pair.h), and no working GCC 11/12/10 headers found in /usr/include/c++/" >&2
+    fi
+  else
+    _BISHENG_CXX20_STATUS="FAIL (with user CPLUS_INCLUDE_PATH=${CPLUS_INCLUDE_PATH})"
   fi
   rm -f "${_probe_src}" "${_probe_obj}"
 fi
@@ -107,6 +132,7 @@ if [[ "${MODE_ACTION}" == "check" ]]; then
   echo "  bisheng            = $(command -v bisheng || echo MISSING)"
   echo "  g++                = $(command -v g++ || echo MISSING)"
   echo "  CPLUS_INCLUDE_PATH = ${CPLUS_INCLUDE_PATH:-<default>}"
+  echo "  bisheng C++20      = ${_BISHENG_CXX20_STATUS}"
   echo "  TILELANG_CACHE_DIR = ${TILELANG_CACHE_DIR}"
   echo "  TMPDIR             = ${TMPDIR}"
   echo "  RUN_NODE_ID        = ${RUN_NODE_ID:-<unset>}"
@@ -227,7 +253,7 @@ python3 -u "${SCRIPT_DIR}/bench_ep64_matrix.py" \
 if [[ "${NODE_RANK}" == "0" ]] && [[ -f "${OUT_DIR}/ep64_matrix_summary.md" ]]; then
   echo ""
   echo "====================================================================="
-  echo "DONE! 20-point matrix results on Node 0:"
+  echo "DONE! 30-point matrix results on Node 0:"
   echo "  1) ${OUT_DIR}/ep64_matrix_summary.md"
   echo "  2) ${OUT_DIR}/ep64_matrix_results.csv"
   echo "  3) ${OUT_DIR}/ep64_matrix_results.json"
