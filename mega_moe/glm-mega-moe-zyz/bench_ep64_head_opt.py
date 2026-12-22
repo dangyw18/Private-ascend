@@ -318,6 +318,21 @@ def worker(local_rank: int, args):
                 ac_sb_urma_kwargs["local_world_size"] = args.local_world_size
         except Exception:
             pass
+        dg_c_file = getattr(getattr(deep_gemm, "_C", None), "__file__", "") or ""
+        dg_urma_hpp = Path(deep_gemm.__file__).resolve().parent / "include" / "deep_gemm" / "comm" / "urma.hpp"
+        c_has_urma_sym = False
+        if dg_c_file and Path(dg_c_file).is_file():
+            try:
+                c_has_urma_sym = b"UrmaChannels" in Path(dg_c_file).read_bytes()
+            except Exception:
+                pass
+        if dg_urma_hpp.is_file() and c_has_urma_sym:
+            ac_urma_supported = True
+        if rank == 0:
+            print(
+                f"[EP64-HEAD-OPT] deep_gemm._C = {dg_c_file} | cpp_auto_urma={dg_urma_hpp.is_file() and c_has_urma_sym}",
+                flush=True,
+            )
 
     try:
         raw_handle = deep_gemm._C.SymmBuffer(rank, num_ranks, comm_name, req_bytes, rank_hosts)

@@ -380,6 +380,18 @@ def worker(local_rank: int, args):
                 ac_sb_urma_kwargs["local_world_size"] = args.local_world_size
         except Exception as e:
             ac_sig_info["SymmBuffer_err"] = str(e)
+        dg_c_file = getattr(getattr(deep_gemm, "_C", None), "__file__", "") or ""
+        dg_urma_hpp = Path(deep_gemm.__file__).resolve().parent / "include" / "deep_gemm" / "comm" / "urma.hpp"
+        c_has_urma_sym = False
+        if dg_c_file and Path(dg_c_file).is_file():
+            try:
+                c_has_urma_sym = b"UrmaChannels" in Path(dg_c_file).read_bytes()
+            except Exception:
+                pass
+        ac_sig_info["_C_file"] = dg_c_file
+        ac_sig_info["cpp_auto_urma"] = bool(dg_urma_hpp.is_file() and c_has_urma_sym)
+        if ac_sig_info["cpp_auto_urma"]:
+            ac_urma_supported = True
 
     # Allocate ONE shared SymmBuffer base large enough for max_cap (both TileLang E2 and AscendC)
     tl_max_layout = tl_kernels[max_cap][1]
@@ -447,6 +459,7 @@ def worker(local_rank: int, args):
     if rank == 0:
         print(
             f"[EP64-MATRIX] AscendC URMA Diagnostics:\n"
+            f"  deep_gemm._C             = {ac_sig_info.get('_C_file', 'N/A')} | cpp_auto_urma={ac_sig_info.get('cpp_auto_urma', False)}\n"
             f"  _C.SymmBuffer host_passed={_raw_host_passed} | init_urma={_ac_urma_init_msg}\n"
             f"  SymmBuffer.__init__ sig  = {ac_sig_info.get('SymmBuffer.__init__', 'N/A')}\n"
             f"  fp8_fp4_mega_moe sig     = {ac_sig_info.get('fp8_fp4_mega_moe', 'N/A')}\n"

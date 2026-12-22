@@ -147,6 +147,19 @@ if dg is not None:
         print(f"         _C.SymmBuffer attrs : {c_sb_attrs}")
         if "init_urma" in c_sb_attrs:
             has_urma = True
+    from pathlib import Path
+    dg_c_file = getattr(getattr(dg, "_C", None), "__file__", "") or ""
+    dg_urma_hpp = Path(dg.__file__).resolve().parent / "include" / "deep_gemm" / "comm" / "urma.hpp"
+    c_has_urma_sym = False
+    if dg_c_file and Path(dg_c_file).is_file():
+        try:
+            c_has_urma_sym = b"UrmaChannels" in Path(dg_c_file).read_bytes()
+        except Exception:
+            pass
+    if dg_urma_hpp.is_file() and c_has_urma_sym:
+        has_urma = True
+    print(f"         _C binary           : {dg_c_file}")
+    print(f"         C++ auto-URMA       : urma.hpp={dg_urma_hpp.is_file()} UrmaChannels_sym={c_has_urma_sym}")
     print(f"         deep_gemm SymmBuffer={has_symm} fp8_fp4_mega_moe={has_mm} AscendC_URMA_detected={has_urma}")
 tl = check("tilelang")
 if tl is None:
