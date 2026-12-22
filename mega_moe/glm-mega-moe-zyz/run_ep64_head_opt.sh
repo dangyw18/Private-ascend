@@ -11,6 +11,8 @@
 #
 # Optional env vars:
 #   MODE=both|sglang|rmsnorm      (default: both — tests both 208.47us SGLang+GLM and 210.28us RMSNorm)
+#   VARIANTS=all|b0,b3            (default: all — subset of b0,b1,b3,b3b)
+#   INCLUDE_ASCENDC=0|1           (default: 0 — set 1 to also benchmark native AscendC URMA)
 #   ROUTING=uniform|skew          (default: uniform)
 #   TOKENS=96                     (default: 96)
 #   WARMUPS=3  TESTS=8            (default: 3 / 8)
@@ -92,10 +94,17 @@ if [[ -z "${CPLUS_INCLUDE_PATH:-}" ]] && [[ -d /usr/include/c++/11 ]] && command
 fi
 
 BENCH_MODE="${MODE:-both}"
+VARIANTS="${VARIANTS:-all}"
+INCLUDE_ASCENDC="${INCLUDE_ASCENDC:-0}"
 ROUTING="${ROUTING:-uniform}"
 TOKENS="${TOKENS:-96}"
 WARMUPS="${WARMUPS:-3}"
 TESTS="${TESTS:-8}"
+
+ASCENDC_FLAG=()
+if [[ "${INCLUDE_ASCENDC}" == "1" ]]; then
+  ASCENDC_FLAG+=(--include-ascendc)
+fi
 
 # 5. Preflight check mode (CPU-only, zero NPU lock)
 if [[ "${MODE_ACTION}" == "check" ]]; then
@@ -138,6 +147,7 @@ if [[ "${MODE_ACTION}" == "precompile" ]]; then
     --local-world-size "${LOCAL_WORLD_SIZE}" \
     --tokens "${TOKENS}" \
     --mode "${BENCH_MODE}" \
+    --variants "${VARIANTS}" \
     --precompile-only \
     ${EXTRA_ARGS:-} \
     "${PASSTHROUGH[@]}"
@@ -153,7 +163,7 @@ fi
 LOG_FILE="${OUT_DIR}/ep64_head_opt_node${NODE_RANK}.log"
 
 echo "=== [EP64 HEAD-OPT RUN] node_rank=${NODE_RANK}/${NNODES} master=${MASTER_ADDR}:${MASTER_PORT} host=$(hostname) ==="
-echo "    mode=${BENCH_MODE} routing=${ROUTING} T=${TOKENS} warmups=${WARMUPS} tests=${TESTS}"
+echo "    mode=${BENCH_MODE} variants=${VARIANTS} include_ascendc=${INCLUDE_ASCENDC} routing=${ROUTING} T=${TOKENS} warmups=${WARMUPS} tests=${TESTS}"
 echo "    out_dir=${OUT_DIR} | log=${LOG_FILE}"
 
 # shellcheck disable=SC2086
@@ -165,6 +175,8 @@ python3 -u "${SCRIPT_DIR}/bench_ep64_head_opt.py" \
   --master-port "${MASTER_PORT}" \
   --tokens "${TOKENS}" \
   --mode "${BENCH_MODE}" \
+  --variants "${VARIANTS}" \
+  ${ASCENDC_FLAG[@]+"${ASCENDC_FLAG[@]}"} \
   --routing "${ROUTING}" \
   --warmups "${WARMUPS}" \
   --tests "${TESTS}" \

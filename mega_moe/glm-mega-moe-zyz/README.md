@@ -153,11 +153,18 @@ ls -lh ep64_matrix_out/
 # （可选）各节点离线预编译（不占 NPU）
 bash run_ep64_head_opt.sh --precompile
 
-# 8 台容器同时执行同盘 A/B 对比（默认 MODE=both，只测 SGLang 可加 MODE=sglang）
+# 8 台容器同时执行同盘 A/B 对比（默认 MODE=both，只测 RMSNorm 可加 MODE=rmsnorm）
 NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_head_opt.sh
+
+# 【T=128 三路同盘对比：AscendC 原生 URMA vs B0 vs B3（RMSNorm 分支）】
+TOKENS=128 MODE=rmsnorm VARIANTS=b0,b3 INCLUDE_ASCENDC=1 WARMUPS=5 TESTS=16 \
+  OUT_DIR=./ep64_head_opt_t128_out \
+  NODE_RANK=$RUN_NODE_ID MASTER_ADDR=141.61.141.14 bash run_ep64_head_opt.sh
 
 # Node 0 查看对比汇总表
 cat ep64_head_opt_out/ep64_head_opt_summary.md
+# T=128 汇总表：
+cat ep64_head_opt_t128_out/ep64_head_opt_summary.md
 ```
 
 ---
