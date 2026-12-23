@@ -15,6 +15,8 @@
 | 文件 | 说明 |
 | :--- | :--- |
 | `tilelang_mega_moe_stage4.py` | Stage 4 手排流水主算子、对称 Workspace 布局 (`Stage4WorkspaceLayout`)、权重转换 (`transform_weights_stage4`) 与 URMA 通道管理 (`UrmaChannelManager`) |
+| `test_mega_moe_stage4.py` | 通用单机/多机精度验证与性能基准脚本（支持 EP8/EP16/EP32/EP64、任意 Shape 列表、确定性/FP32/B0/AscendC 对拍与 32-AIC Roofline `MFU%/BWU%`） |
+| `run_test.sh` | 通用启动脚本（自动探测 CANN 与 `bisheng` C++20 头文件兼容、隔离本地缓存，支持 `--check` / `--precompile` / 单机 / 多机一键启动） |
 | `standalone_ops/mega_moe_stage4_comm.hpp` | 设备端 AIC / AIV0 / AIV1 通信、反量化、调度与归约核心实现（含 E2 Dispatch URMA、B3 16:48 首波协同与 Scalar `kDispatched`、V4 Metadata/Dispatch/PreReduce 优化、2-lane URMA Combine + 双缓冲 Sentinel） |
 | `standalone_ops/mega_moe_stage4_prof.hpp` | 可选编译期指令级 `get_sys_cnt()` 流水采集头（`enable_inst_prof=False` 时零开销完全裁剪） |
 | `standalone_ops/tl_urma_channels.cpp` | 零 PyTorch 依赖的独立 C++17 HCOMM UBC_CTP (URMA) 通道初始化动态库源码（首次调用自动编译并缓存） |
@@ -136,7 +138,91 @@ kern, layout = build_mega_moe_stage4(
 
 ---
 
-## 四、精度与确定性保证
+## 四、通用测试与验证方法
+
+目录内已内置完全自包含、不绑定具体集群/IP 的通用测试脚本 `test_mega_moe_stage4.py` 与启动封装 `run_test.sh`，同时支持**单机 8 卡（EP8）**与**多机多卡（如 8 机 64 卡 EP64）**验证。
+
+### 1. 环境自检（CPU-only，不占 NPU）
+
+在目标容器内进入 `mega_moe/glm-mega-moe` 目录后先执行自检（若 `tilelang` 或 `deep_gemm` 不在系统默认路径，可通过 `TILELANG_PATH` / `DEEP_GEMM_PATH` 指定）：
+
+```bash
+bash run_test.sh --check
+```
+
+确认 `torch` / `torch_npu` / `deep_gemm` / `tilelang`、`bisheng C++20` 与 `URMA helper` 均显示 `[OK]`。
+
+### 2. 单机 8 卡（EP8）快速功能与精度验证
+
+默认 `NNODES=1, LOCAL_WORLD_SIZE=8, MASTER_ADDR=127.0.0.1, SHAPES=96`，自动关闭跨机 URMA、自动设置 `E=72 (E_local=9)`，执行确定性校验（`det=0, nan=0`）、FP32 参考对齐（`cos >= 0.999`）与性能测试：
+
+```bash
+# 默认 RMSNorm Decode 验证（T=96）
+bash run_test.sh
+
+# 仅精度验证（跳过耗时 benchmark）并检查 B3 vs B0 逐 bit 一致
+EXTRA_ARGS="--skip-bench --check-b0-parity" bash run_test.sh
+
+# 多 Shape 覆盖验证 + 与容器内 deep_gemm AscendC 对比
+SHAPES="4,16,48,96" EXTRA_ARGS="--compare-ascendc" bash run_test.sh
+
+# SGLang + GLM 模式（soft_clamp=True, post_scale=2.5, has_rms_norm=False）
+MODE=sglang bash run_test.sh
+```
+
+### 3. 多机多卡（如 8 机 64 卡 EP64）性能与精度测试
+
+多机下（`NNODES >= 2`）脚本自动开启 `combine_urma=True` 与 `dispatch_urma=True (E<2)`，默认 `E = 9 * NNODES * LOCAL_WORLD_SIZE`（EP64 即 `E=576`）。
+
+**(1) 可选：各节点先 CPU 离线预编译（不占 NPU，缩短多机联跑等待）**
+
+```bash
+NNODES=8 SHAPES="4,8,12,16,24,32,48,64,96,128" bash run_test.sh --precompile
+```
+
+**(2) 在全部节点同时启动（仅 `NODE_RANK=0..N-1` 不同，`<NODE0_IP>` 替换为 Node 0 可达 IP）**
+
+```bash
+# 单 Shape (T=96) 快速验证
+NNODES=8 NODE_RANK=<0..7> MASTER_ADDR=<NODE0_IP> bash run_test.sh
+
+# 完整 10-Shape 性能矩阵（含 32-AIC MFU% / BWU%）
+NNODES=8 NODE_RANK=<0..7> MASTER_ADDR=<NODE0_IP> \
+  SHAPES="4,8,12,16,24,32,48,64,96,128" WARMUPS=5 TESTS=16 bash run_test.sh
+
+# 同时校验 B3 vs B0 逐 bit 一致性与 AscendC 对比
+NNODES=8 NODE_RANK=<0..7> MASTER_ADDR=<NODE0_IP> \
+  SHAPES="96" EXTRA_ARGS="--check-b0-parity --compare-ascendc" bash run_test.sh
+```
+
+> 若容器多网卡环境需要显式绑定通信网卡，可在命令前追加：`HCCL_SOCKET_IFNAME=<网卡名> GLOO_SOCKET_IFNAME=<网卡名>`。
+
+### 4. 常用配置参数与产物说明
+
+| 环境变量 / 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `NNODES` / `LOCAL_WORLD_SIZE` | `1` / `8` | 节点数与每节点卡数（`NNODES=1` 自动走单机非 URMA，`>=2` 自动开 E2 URMA） |
+| `NODE_RANK` / `MASTER_ADDR` / `MASTER_PORT` | `0` / `127.0.0.1` / `29863` | 多机节点编号与 Node 0 通信地址（亦自动读取 `RUN_NODE_ID`） |
+| `SHAPES` | `96` | 逗号分隔的运行期 `T` 列表，如 `"4,8,12,16,24,32,48,64,96,128"` |
+| `MODE` | `rmsnorm` | `rmsnorm`（默认 GLM Decode 融合 RMSNorm）或 `sglang`（SGLang soft_clamp + post_scale） |
+| `B3_MODE` | `auto` | `auto`（默认运行期自适应门控）、`off`（关闭 B3 退回 B0）、`force`（全 `T` 强制开启 B3） |
+| `ROUTING` | `uniform` | `uniform`（均匀路由）或 `skew`（偏斜热专家路由） |
+| `WARMUPS` / `TESTS` | `3` / `8` | 性能测试热身与重复次数 |
+| `TILELANG_PATH` / `DEEP_GEMM_PATH` | `<系统默认>` | 可选覆盖 TileLang 或 DeepGEMM-Ascend 路径 |
+| `EXTRA_ARGS` | `""` | 透传给 `test_mega_moe_stage4.py`（如 `--check-b0-parity`、`--compare-ascendc`、`--skip-bench`、`--prefill`、`--verify-fp32-all`） |
+
+- **输出产物**（保存在 Node 0 的 `OUT_DIR`，默认 `./test_out/`）：
+  - `test_summary.md`：Markdown 汇总表（Max/Mean/Min、MAD%、MFU%、BWU%、精度状态）
+  - `test_results.csv` / `test_results.json`：结构化逐项数据
+  - `test_node<rank>.log`：各节点完整运行日志
+- **异常中断清理**（如多机运行中途退出，在各节点执行清理残留进程）：
+  ```bash
+  pkill -9 -f "test_mega_moe_stage4\.py|run_test\.sh|msprof" || true
+  ```
+
+---
+
+## 五、精度与确定性保证
 
 - **比特级确定性**：64 卡双缓冲 Sentinel 多次运行 `det=0, nan=0, inf=0`；
 - **B3 零精度漂移**：开启/关闭 `opt_b3_head_coop`（B3 vs B0）在 `RMSNorm` 与 `SGLang_GLM` 双模式下均满足 **100% bit-exact（`neq=0`）**；
@@ -144,7 +230,7 @@ kern, layout = build_mega_moe_stage4(
 
 ---
 
-## 五、64 卡 EP64 实测性能结果
+## 六、64 卡 EP64 实测性能结果
 
 - **测试配置**：8 机 × 8 卡（EP64，`32 AIC / 64 AIV`），`E=576 (E_local=9), K=8, SH=1, H=7168, I=3072`，`has_rms_norm=True`，`routing=uniform`，`warmups=5, tests=16`。
 - **Roofline 口径**（`tilelang-harness` `ascend950dt-32`）：`Peak_MXFP8 = 865 TFLOPS`，`HBM_BW = 4000 GB/s`，`Ridge = 216.25 FLOP/B`；`MFU%` 与 `BWU%` 均按 64 卡最慢卡（`Max us`）口径计算。
