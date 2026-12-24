@@ -113,11 +113,11 @@ flowchart TB
         direction TB
         C_PUSH["AIV1 COMM · Combine Push (Overlapped with GEMM2)<br/>Reads r_out + routed_src_meta → target (dst_rank, tok, k)<br/>Inter-Node: 2-Lane HCOMM UBC_CTP URMA Write<br/>Intra-Node: UBMEM MTE Push · publishes kCombineSent & urma_rows"]
 
-        BUF_COMB_IN[["Combine Recv Buffer · Dual-Bank Sentinel (Source ws_u8)<br/>comb_in [2 banks, K, T_max, H] BF16<br/>Active bank = epoch & 1 · Zero-barrier 0xFF Sentinel arrival"]]
+        BUF_COMB_IN[["Combine Recv Buffer · Dual-Bank Sentinel (Source ws_u8)<br/>comb_in [2 banks, K, T_max, H] BF16<br/>Active bank = epoch & 1 · Zero-barrier 0xFF81 (-sNaN) Sentinel arrival"]]
 
         C_PRE["AIV0 · V4 Pre-Reduce (Optional, RMSNorm)<br/>While waiting for sh_out, pre-sums arrived K routed rows in UB"]
 
-        C_RED["AIV0 / AIV1 · Final Combine Reduce (FP32)<br/>Polls 0xFF Sentinel clear on comb_in[bank] + waits sh_out<br/>FP32 accumulate: sum(K routed) + sh_out<br/>Resets previous bank comb_in[bank^1] to 0xFF"]
+        C_RED["AIV0 / AIV1 · Final Combine Reduce (FP32)<br/>Polls 0xFF81 Sentinel clear on comb_in[bank] + waits sh_out<br/>FP32 accumulate: sum(K routed) + sh_out<br/>Resets previous bank comb_in[bank^1] to 0xFF81"]
 
         W_RMS[("RMSNorm Weight · HBM<br/>rms_weight [H] BF16")]
 

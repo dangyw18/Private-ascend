@@ -148,11 +148,11 @@ flowchart TB
         direction TB
         C_PUSH["AIV1 COMM · Combine Push (Overlapped with GEMM2)<br/>Reads r_out + routed_src_meta → target (dst_rank, tok, k)<br/>Inter-Node: 2-Lane HCOMM UBC_CTP URMA Write<br/>Intra-Node: UBMEM MTE Push · publishes kCombineSent & urma_rows"]
 
-        BUF_COMB_IN[["Combine Recv Buffer · Dual-Bank Sentinel (Source ws_u8)<br/>comb_in [2 banks, K, T_max, H] BF16<br/>Active bank = epoch & 1 · Zero-barrier 0xFF Sentinel arrival"]]
+        BUF_COMB_IN[["Combine Recv Buffer · Dual-Bank Sentinel (Source ws_u8)<br/>comb_in [2 banks, K, T_max, H] BF16<br/>Active bank = epoch & 1 · Zero-barrier 0xFF81 (-sNaN) Sentinel arrival"]]
 
         C_PRE["AIV0 · V4 Pre-Reduce (Optional, RMSNorm)<br/>While waiting for sh_out, pre-sums arrived K routed rows in UB"]
 
-        C_RED["AIV0 / AIV1 · Final Combine Reduce (FP32)<br/>Polls 0xFF Sentinel clear on comb_in[bank] + waits sh_out<br/>FP32 accumulate: sum(K routed) + sh_out<br/>Resets previous bank comb_in[bank^1] to 0xFF"]
+        C_RED["AIV0 / AIV1 · Final Combine Reduce (FP32)<br/>Polls 0xFF81 Sentinel clear on comb_in[bank] + waits sh_out<br/>FP32 accumulate: sum(K routed) + sh_out<br/>Resets previous bank comb_in[bank^1] to 0xFF81"]
 
         W_RMS[("RMSNorm Weight · HBM<br/>rms_weight [H] BF16")]
 
@@ -308,7 +308,7 @@ flowchart TB
 | `r_out` | Phase 2 → 3 | `kern` 参数（`ws_u8` 视图） | `(RING_ROWS, H)` | `bfloat16` | Routed Linear2 输出 Ring Buffer（`AIV1` 直接作为 URMA/MTE Combine Push 源数据） |
 | `sh_l2_x` / `sh_l2_sf` | Phase 1 | `kern` 参数（`ws_u8` 视图） | `(T_pad, SI)` / `(SH_M_blks, SF_SI, 256)` | `FP8` / `uint16` | Shared Linear1 SwiGLU+Quant 输出的中间激活与 SF |
 | `sh_out` | Phase 1 → 3 | `kern` 参数（`ws_u8` 视图） | `(T_max, H)` | `bfloat16` | Shared Linear2 输出缓冲（独立于 `comb_in`，供 Final Combine Reduce 累加） |
-| `comb_in` | Phase 3 | `ws_u8` 内部视图 | `(2, K, T_max, H)` | `bfloat16` | **双缓冲 Combine 接收区**（按 `epoch & 1` 交替使用）；`use_sentinel_combine=True` 时通过 `0xFF` Sentinel 实现零跨卡屏障的逐行就绪检测，并在归约后将上一 bank 复位为 `0xFF` |
+| `comb_in` | Phase 3 | `ws_u8` 内部视图 | `(2, K, T_max, H)` | `bfloat16` | **双缓冲 Combine 接收区**（按 `epoch & 1` 交替使用）；`use_sentinel_combine=True` 时通过 `0xFF81`（BF16 `-sNaN`）Sentinel 实现零跨卡屏障的逐行就绪检测，并在归约后将上一 bank 复位为 `0xFF81` |
 | `progress.blocks` / `retired` | 全阶段 | `ws_u8` 内部控制区 | `4 × M_blk_max × 4 × 128B` | `uint32` / `uint64` | 4 阶段（`kDispatched / kLinear1Ready / kLinear2Ready / kCombineSent`）× 4 分片无锁原子进度表与 `epoch` 状态；尾段由 `aic_cleanup` 清零复位 |
 | `prof_buf` | 可选诊断 | `ws_u8` 尾部附加（`enable_inst_prof=True`） | `prof_bytes`（默认 `~6.29 MB`） | `uint8` | 指令级 `get_sys_cnt()` v3/v4 16B 双写流水采集缓冲区（关闭时 0 字节开销） |
 
@@ -340,7 +340,7 @@ kern, layout = build_mega_moe_stage4(
     soft_clamp=False,              # True: 启用平滑 L*tanh(x/L) clamp (SGLang GLM)
     shared_routed_post_scale=None, # 浮点值(如 2.5)启用 SGLang post_scale 语义 (需 has_rms_norm=False)
     combine_urma=True,             # 开启 2-lane HCOMM UBC_CTP (URMA) Combine Push
-    use_sentinel_combine=True,     # 开启双缓冲 0xFF Sentinel 协议 (combine_urma=True 时必开)
+    use_sentinel_combine=True,     # 开启双缓冲 0xFF81 (-sNaN) Combine Sentinel 协议 (combine_urma=True 时必开)
     dispatch_urma=True,            # 开启 E2 选择性 Dispatch URMA Write
     dispatch_urma_experts=2,       # 提前 URMA Write 的本地专家数 (推荐 2，即 E<2; 0=全部专家)
     # --- 编译期优化开关 ---
@@ -481,11 +481,43 @@ NNODES=8 NODE_RANK=<0..7> MASTER_ADDR=<NODE0_IP> \
 
 ---
 
-## 七、精度与确定性保证
+## 七、精度、确定性与关键缺陷修复记录
+
+### 1. 精度与确定性保证
 
 - **比特级确定性**：64 卡双缓冲 Sentinel 多次运行 `det=0, nan=0, inf=0`；
 - **B3 零精度漂移**：开启/关闭 `opt_b3_head_coop`（B3 vs B0）在 `RMSNorm` 与 `SGLang_GLM` 双模式下均满足 **100% bit-exact（`neq=0`）**；
-- **FP32 参考对齐**：`RMSNorm` 路径 `cos = 0.999996, rel_l2 = 2.83e-3`；`SGLang_GLM` 路径 `cos = 1.0`。
+- **FP32 参考对齐**：`RMSNorm` 路径 `cos = 0.999996, rel_l2 = 2.83e-3`；`SGLang_GLM` 路径 `cos = 1.000000`。
+
+### 2. 近期关键缺陷修复（已通过 EP8 专项复现 + EP64 真机验证）
+
+#### 修复一：Combine Push MTE2 脏 L2 行丢失导致旧数据读取（`BUG-01`，commit `9628267`）
+- **问题现象与根因**：在 `standalone_ops/mega_moe_stage4_comm.hpp` 的 `aiv1_advance_combine_push` 中，MTE Combine Push 路径（EP8 100%、Prefill 100%、EP64 本机同节点路由 12.5% 命中）读取 AIC 刚以 `NORMAL_FIRST_VICTIM` 写入 L2 脏行的 `kWs.routed.output` 时误用了 `asc_load_l2_cache_mode::NOTALLOC_DROP`。在 Ascend 950DT（DAV_3510）上，`NOTALLOC_DROP` 命中奇数 512B 脏 L2 行时会直接丢弃脏行且不回写 HBM，导致该次读穿透返回 HBM 中的陈旧垃圾数据。
+- **修复措施**：将 `aiv1_advance_combine_push` 中的缓存模式改为 `asc_load_l2_cache_mode::NOTALLOC_KEEP`（与全文件其余 MTE2 读取保持一致，全文件 0 处 `NOTALLOC_DROP`）。
+- **验证结果**：
+  - **EP8 专项压力验证**（100% 命中该路径）：`r_out` 主动投毒 `100.0` 并刷穿 L2（Decode `T=96`）、16-Layer 连续流式不清空 `r_out`、Prefill `T=2048` Ring Buffer 绕回投毒全部通过（`det=0, nan=0, cos=0.999996, min_tok_cos=0.999993`）；
+  - **EP64 真机验证**：精度 `det=0, nan=0, cos=0.999996`，性能零回退。
+
+#### 修复二：SGLang 精度损失与 Combine Sentinel `-qNaN` 撞码（`BUG-15`，commit `b417227`）
+- **问题现象与根因**：
+  1. **`BUG-15a`（乘 `2.5×` 前多余 BF16 舍入）**：`vf_combine_reduce_sglang` 与 `combine_reduce_sentinel_vec` 将已在 FP32 累加的 `routed_sum` 先强转回 BF16 再乘 `kSGLangRoutedScale (2.5×)` 加 `shared_out`，在相消场景（如 `routed_f32=-1.00390625, shared=+2.5, R=2.5`）产生 100% 相对误差（输出 `0.0` vs 精确 `-0.009766`）。
+  2. **`BUG-15b`（`sglang_quant=True` 硬裁顶削波）**：`tilelang_mega_moe_stage4.py` 在 `sglang_shared=True` 时关闭了 `+0x001FFFFF` UE8M0 向上进位并做 `±448.0` 硬截断，凡 1×32 块最大值落在 `[448·2^k, 512·2^k)` 区间均被平顶削波，最大误差达 `-12.49%`。
+  3. **`BUG-15c`（`0xFFFF` 哨兵撞码 BF16 `-qNaN`）**：Combine 接收端原用 `0xFFFF`（`0xFFFFFFFFFFFFFFFF`）作为到达哨兵，但 `0xFFFF` 恰为 IEEE BF16 的 `-qNaN`；若任意专家输出 `-qNaN`，接收核会误判未到达并死等 60 秒直至 `__trap()` 超时。
+- **修复措施**：
+  1. 在 `vf_combine_reduce_sglang` 与 `combine_reduce_sentinel_vec` 两处移除中间 BF16 舍入，全程 FP32 完成 `* kSGLangRoutedScale + shared_out`，仅在最终输出写回时舍入一次；
+  2. 在 `tilelang_mega_moe_stage4.py` 的 `sglang_shared` 分支关闭 `sglang_quant=True`，统一采用精确的 `+0x001FFFFF` UE8M0 向上进位量化（无硬裁顶）；
+  3. 将 Combine Sentinel 切换为 BF16 `-sNaN`（`kCombineSentinelBF16 = 0xFF81u` / `kCombineSentinelU64 = 0xFF81FF81FF81FF81ull`，`init_workspace` 以 `int16(-127)` 初始化），与 Dispatch URMA 的 `0xFF`（`kDispatchSentinelU64`）哨兵解耦；全部 SIMD 哨兵检测改用 `asc_xor(v, 0xFF81) + asc_min + asc_reduce_min == 0` 精确匹配，彻底避免与任何 qNaN/有限值撞码。
+- **验证结果**：
+  - **EP8 专项 A/B 复现验证（BEFORE vs AFTER）**：
+    - `15a` 相消反例（`NoSentinel` & `Sentinel`）：误差 `rel_l2` 从 `100.0%` 降至 **`0.0%`**（`act = -0.009766, cos = 1.000000`）；
+    - `15b` 削波反例（`NoSentinel` & `Sentinel`）：误差 `rel_l2` 从 `12.50%`（`98.0` vs `112.0`）降至 **`0.0%`**（`112.0` vs `112.0`）；随机 SGLang Decode `rel_l2` 降低 **`10.3×`**（`6.72e-4 → 6.5e-5`）；
+    - `15c` 撞码反例：向 Token 0 全部 7168 个 BF16 元素（含尾 8B）强制注入 `0xFFFF`（`-qNaN`），`RMSNorm Sentinel` 与 `SGLang Sentinel` 均在 `~0.5 ms` 内正常完成（**零卡死**），且同 batch 其余 token 精度不受影响（`nan=0, cos=0.999996 / 1.000000`）；8-Epoch 双 bank 交替复位全部通过。
+  - **EP64 真机双模式复测（叠加 `BUG-01 + BUG-15` 最新主线，`T=96, B3=auto, warmups=3, tests=8`）**：
+
+| Mode | Max (us) | Mean (us) | Min (us) | MAD% | MFU% | BWU% | Accuracy / Det |
+| :--- |---:|---:|---:|---:|---:|---:|:---|
+| `RMSNorm` (`has_rms_norm=True`) | **204.82** | 201.46 | 196.17 | 74.1% | 64.43% | 47.12% | `det=0 nan=0 cos=0.999996` |
+| `SGLang_GLM` (`post_scale=2.5, soft_clamp=True`) | **205.84** | 201.83 | 196.43 | 74.2% | 64.11% | 46.89% | `det=0 nan=0 cos=1.000000` |
 
 ---
 
