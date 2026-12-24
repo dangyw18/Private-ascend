@@ -283,11 +283,11 @@ def verify_sampled_fp32_ref(
     n_samp = min(sample_tokens, T)
     sglang_shared = shared_routed_post_scale is not None
 
-    sx = x_fp8[:n_samp].contiguous() if rank == 0 else torch.empty((n_samp, H), dtype=torch.float8_e4m3fn, device="npu")
+    sx = x_fp8.view(torch.uint8)[:n_samp].contiguous().view(torch.float8_e4m3fn) if rank == 0 else torch.empty((n_samp, H), dtype=torch.float8_e4m3fn, device="npu")
     sxf = x_sf[:n_samp].contiguous() if rank == 0 else torch.empty((n_samp, x_sf.shape[1]), dtype=torch.int16, device="npu")
     st_idx = topk_idx[:n_samp].contiguous() if rank == 0 else torch.empty((n_samp, topk_idx.shape[1]), dtype=torch.int64, device="npu")
     st_w = topk_w[:n_samp].contiguous() if rank == 0 else torch.empty((n_samp, topk_w.shape[1]), dtype=torch.float32, device="npu")
-    dist.broadcast(sx, src=0, group=group)
+    dist.broadcast(sx.view(torch.uint8), src=0, group=group)
     dist.broadcast(sxf, src=0, group=group)
     dist.broadcast(st_idx, src=0, group=group)
     dist.broadcast(st_w, src=0, group=group)
@@ -827,7 +827,7 @@ def worker(local_rank: int, args):
         dist.barrier(group)
         y2 = y_out[:T].clone()
 
-        det_neq = int(sum_all(float((y1.view(torch.uint16) != y2.view(torch.uint16)).sum().item()), group))
+        det_neq = int(sum_all(float((y1.view(torch.int16) != y2.view(torch.int16)).sum().item()), group))
         nan_tot = int(sum_all(float((torch.isnan(y1.float()).sum() + torch.isinf(y1.float()).sum()).item()), group))
 
         p_max = p_mean = p_min = r0_mad = r0_vec = 0.0
@@ -939,7 +939,7 @@ def worker(local_rank: int, args):
         if tl_b0_kernels:
             y_b0, b0_info = run_tl(tl_b0_kernels, cap_v, T, x_fp8, x_sf, t_idx, t_w)
             if y_ac is not None:
-                b0_info["neq_vs_ac"] = int(sum_all(float((y_b0.view(torch.uint16) != y_ac.view(torch.uint16)).sum().item()), group))
+                b0_info["neq_vs_ac"] = int(sum_all(float((y_b0.view(torch.int16) != y_ac.view(torch.int16)).sum().item()), group))
             rows.append(dict(
                 T=T, batch_seq=SHAPE_BS_LABEL.get(T, f"T={T}"), cap=cap_v,
                 routing=args.routing, mode=args.mode, variant="TileLang_B0", **b0_info,
@@ -947,9 +947,9 @@ def worker(local_rank: int, args):
 
         y_tl, tl_info = run_tl(tl_kernels, cap_v, T, x_fp8, x_sf, t_idx, t_w)
         if y_b0 is not None:
-            tl_info["neq_vs_b0"] = int(sum_all(float((y_tl.view(torch.uint16) != y_b0.view(torch.uint16)).sum().item()), group))
+            tl_info["neq_vs_b0"] = int(sum_all(float((y_tl.view(torch.int16) != y_b0.view(torch.int16)).sum().item()), group))
         if y_ac is not None:
-            tl_info["neq_vs_ac"] = int(sum_all(float((y_tl.view(torch.uint16) != y_ac.view(torch.uint16)).sum().item()), group))
+            tl_info["neq_vs_ac"] = int(sum_all(float((y_tl.view(torch.int16) != y_ac.view(torch.int16)).sum().item()), group))
 
         do_fp32 = args.verify_fp32_all or (args.verify_fp32 and (s_idx == 0 or s_idx == len(shapes) - 1))
         if do_fp32:
