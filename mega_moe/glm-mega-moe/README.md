@@ -94,7 +94,7 @@ flowchart TB
             subgraph E2_LANE["AIV1 · E2 Early Dispatch URMA (Zero Metadata Wait)"]
                 direction TB
                 D_URMA_TX["AIV1 COMM · E2 Selective Dispatch URMA Write<br/>Scans local topk_idx at t≈2us for remote E0/E1 (local_expert = 0, 1)<br/>Packs in_x(7168B) + in_x_sf(224B) → 7680B row<br/>2-Lane HCOMM UBC_CTP async write"]
-                BUF_DISP_URMA[["Dispatch URMA Recv Buffer · Peer ws_u8<br/>dispatch_urma_recv [3 banks, R, T_max, 7680B] UINT8<br/>512B-chunk 0xFF Sentinel arrival check"]]
+                BUF_DISP_URMA[["Dispatch URMA Recv Buffer · Peer ws_u8<br/>dispatch_urma_recv [3 banks, R, T_max, 7680B] UINT8<br/>512B-chunk 0xFF7F Alternating FP8 NaN Sentinel"]]
                 D_URMA_TX --> BUF_DISP_URMA
             end
         end
@@ -487,7 +487,7 @@ NNODES=8 NODE_RANK=<0..7> MASTER_ADDR=<NODE0_IP> \
 
 - **比特级确定性**：64 卡双缓冲 Sentinel 多次运行 `det=0, nan=0, inf=0`；
 - **B3 零精度漂移**：开启/关闭 `opt_b3_head_coop`（B3 vs B0）在 `RMSNorm` 与 `SGLang_GLM` 双模式下均满足 **100% bit-exact（`neq=0`）**；
-- **FP32 参考对齐**：`RMSNorm` 路径 `cos = 0.999996, rel_l2 = 2.83e-3`；`SGLang_GLM` 路径 `cos = 1.000000`。
+- **FP32 参考对齐**：`RMSNorm` 路径与 `SGLang_GLM` 路径均已对齐纯 FP32 融合参考，单机 EP8 实测 **`cos = 1.000000`、`rel_l2 = 2.95e-5`（RMSNorm，误差降低 96×）** 与 **`cos = 1.000000`（SGLang）**。
 
 ### 2. 近期关键缺陷修复（已通过 EP8 专项复现 + EP64 真机验证）
 
@@ -518,6 +518,20 @@ NNODES=8 NODE_RANK=<0..7> MASTER_ADDR=<NODE0_IP> \
 | :--- |---:|---:|---:|---:|---:|---:|:---|
 | `RMSNorm` (`has_rms_norm=True`) | **204.82** | 201.46 | 196.17 | 74.1% | 64.43% | 47.12% | `det=0 nan=0 cos=0.999996` |
 | `SGLang_GLM` (`post_scale=2.5, soft_clamp=True`) | **205.84** | 201.83 | 196.43 | 74.2% | 64.11% | 46.89% | `det=0 nan=0 cos=1.000000` |
+
+#### 修复三：整网精度与鲁棒性专项加固（`R-01 / R-02 / R-03 / R-04 / R-08`）
+- **修复内容**：
+  1. **`R-01`（Dispatch URMA 哨兵防撞码）**：将 `kDispatchSentinelU64` 由全 `0xFF`（`0xFFFFFFFFFFFFFFFF`）切换为交替 FP8 `+NaN/-NaN` 非对称魔数 `0xFF7FFF7FFF7FFF7F`（`init_workspace` 以 `int16(-129)` 初始化），消除上游全 `0xFF`（FP8 `-NaN` 或 UE8M0 NaN scale）触发的 60 秒卡死风险。
+  2. **`R-02`（`topk_idx` 越界保护 + `T <= cap` 校验）**：`build_metadata_vf` 与 `aiv1_launch_dispatch_urma` 统一按完整 64-bit 读取 `topk_idx`，将任意 `< 0` 或 `>= E` 脏路由统一归一化为 `~0u`（杜绝 Combine 死等）；Host 侧入口增加 `0 <= num_tokens <= num_max_tokens_per_rank` 断言。
+  3. **`R-03`（Hard-Clamp Gate 下界保护 + Soft-Clamp 参数校验）**：`soft_clamp=False` 分支为 gate 增加下界限幅 `-80.0`（杜绝 `g < -88.72` 导致 `exp(-g)=+Inf` 或 `-Inf/+Inf → NaN` 传染 1×32 MXFP8 块缩放）；`soft_clamp=True` 入口强制拦截 `+inf / NaN / <= 0` 非法 `activation_clamp`。
+  4. **`R-04`（全路径 RMSNorm 消除多余中间 BF16 舍入）**：在 `combine_reduce_rms_sentinel_f32_vec`、`vf_finalize_shared_and_rms_norm_f32`、`vf_combine_reduce<true>` + `vf_rms_norm`（原地 FP32→BF16）与 `vf_combine_reduce_rms_sentinel` 全部 4 条 RMSNorm Combine 路径上移除多余的中间 `FP32→BF16→FP32` 舍入，全程 FP32 累加求 `square_sum` 并完成归一化后仅做最后一次 BF16 舍入。
+  5. **`R-08`（Workspace 布局复用与 URMA 缓存生命周期防护）**：`Stage4WorkspaceLayout` 增加布局指纹注册表，防止不同 `cap/E/dispatch_urma/use_sentinel` 编译实例复用同一 `ws_u8` 而忘调 `init_workspace`；`UrmaChannelManager` 增加代数追踪，拦截已销毁句柄并在同地址重建时自动清零 `urma_jetty_cache`。
+- **单机 EP8 真机回归结果（`195.121.26.10`，12 变体含 EP64 URMA+E2+B3 全部编译通过，`ALL_PASS=True`）**：
+  - `R-01`：`dispatch_urma_recv` 100% 初始化为 `0xFF7FFF7FFF7FFF7F`（不含全 `0xFF`），设备端常量对齐；
+  - `R-02`：注入 `-2 / E / E+100 / (1<<33) / -(1<<40)` 越界路由在 `Decode RMSNorm Sent` / `Decode SGLang Sent` / `Prefill RMSNorm` 下均与 `-1` 基准 **`neq=0, nan=0`**，无卡死；`T > cap` 与 `T < 0` 入口立即拦截；
+  - `R-03`：强制构造 L1 Gate 通道 `-Inf`（同 32 通道块其余 31 通道正常），`nan=0, cos=1.000000, rel_l2=0.0`；`soft_clamp=True` 传 `inf / 0 / -7 / nan` 全部立即拦截；
+  - `R-04`：全 3 条 RMSNorm 路径精度提升 **96×**（`Decode Sent` / `Decode MTE` / `Prefill` 均由 `cos=0.999996, rel_l2=2.8361e-3` 提升至 **`cos=1.000000, rel_l2=2.9539e-5, det=0, nan=0`**）；`SGLang` 保持 `cos=1.000000, det=0, nan=0`；跨轮异构 `T=0` 序列（`96 → 0/48 → 64`）保持 `cos=1.000000, rel_l2=2.9539e-5, nan=0`；
+  - `R-08`：`cap=64` vs `cap=96` 复用 `ws_u8` 立即拦截、重调 `init_workspace` 恢复正常；URMA 销毁拦截与同地址重建自动清 `urma_jetty_cache` 均通过。
 
 ---
 

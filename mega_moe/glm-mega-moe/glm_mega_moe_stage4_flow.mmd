@@ -59,7 +59,7 @@ flowchart TB
             subgraph E2_LANE["AIV1 · E2 Early Dispatch URMA (Zero Metadata Wait)"]
                 direction TB
                 D_URMA_TX["AIV1 COMM · E2 Selective Dispatch URMA Write<br/>Scans local topk_idx at t≈2us for remote E0/E1 (local_expert = 0, 1)<br/>Packs in_x(7168B) + in_x_sf(224B) → 7680B row<br/>2-Lane HCOMM UBC_CTP async write"]
-                BUF_DISP_URMA[["Dispatch URMA Recv Buffer · Peer ws_u8<br/>dispatch_urma_recv [3 banks, R, T_max, 7680B] UINT8<br/>512B-chunk 0xFF Sentinel arrival check"]]
+                BUF_DISP_URMA[["Dispatch URMA Recv Buffer · Peer ws_u8<br/>dispatch_urma_recv [3 banks, R, T_max, 7680B] UINT8<br/>512B-chunk 0xFF7F Alternating FP8 NaN Sentinel"]]
                 D_URMA_TX --> BUF_DISP_URMA
             end
         end

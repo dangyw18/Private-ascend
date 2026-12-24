@@ -176,12 +176,13 @@ inline constexpr uint32_t kNumFastSrcSlotsPerExpert = kNumCompletionMBlocks * BL
 inline constexpr uint32_t kJettyCacheBytesPerCore = 3200;
 // BUG-15c: Use BF16 -sNaN (0xFF81) instead of 0xFFFF (-qNaN) for combine sentinel
 // so valid IEEE BF16 -qNaN outputs never collide with the combine arrival sentinel.
-// Dispatch URMA zero-pads its 512B chunk tails, so it keeps its own 0xFF sentinel.
+// R-01: Use asymmetric alternating FP8 +NaN/-NaN (0xFF7FFF7FFF7FFF7F) for Dispatch URMA
+// instead of all-0xFF so uniform FP8 -NaN (0xFF) / UE8M0 NaN scales never stall arrival polling.
 inline constexpr uint16_t kCombineSentinelBF16 = 0xff81u;
 inline constexpr uint32_t kCombineSentinelU32 = 0xff81ff81u;
 inline constexpr uint64_t kCombineSentinelU64 = 0xff81ff81ff81ff81ull;
 inline constexpr uint16_t kCombineSentinelHitStatus = 0u;
-inline constexpr uint64_t kDispatchSentinelU64 = 0xffffffffffffffffull;
+inline constexpr uint64_t kDispatchSentinelU64 = 0xff7fff7fff7fff7full;
 inline constexpr uint32_t kSentinelStatusBytes = 256;
 inline constexpr uint32_t kSentinelHeaderBytes = 2 * kSentinelStatusBytes;
 // 12 pending slots (768 tokens/rank across 64 AIVs) keeps sentinel header + pending metadata <= 3,968 B,
@@ -1353,21 +1354,25 @@ void build_metadata_vf(
             for (uint32_t token_topk_idx = thread_idx - kNumThreadsPerWarp;
                  token_topk_idx < num_tokens * kConfig.num_topk;
                  token_topk_idx += kNumDispatchThreads - kNumThreadsPerWarp) {
-                const auto expert_idx = *kWs.input.topk_idx.get_ptr<uint32_t>(buffer, token_topk_idx);
+                // R-02: Read full 64-bit topk_idx and treat any out-of-range value (< 0 or >= E) as invalid (~0u)
+                // so bogus/negative routes never leave Combine Reduce waiting forever on a nonexistent peer.
+                const uint64_t expert_idx64 = *kWs.input.topk_idx.get_ptr<uint64_t>(buffer, token_topk_idx);
+                const bool route_valid = (expert_idx64 < static_cast<uint64_t>(kConfig.num_experts));
+                const uint32_t expert_idx = route_valid ? static_cast<uint32_t>(expert_idx64) : ~uint32_t{0};
 #if TL_S4_OPT_META
                 if (token_topk_idx >= dst_meta_begin && token_topk_idx < dst_meta_end) {
                     *kWs.token_dst_metadata.get_ptr(buffer, token_topk_idx) =
-                        expert_idx == ~uint32_t{0} ? ~uint32_t{0}
-                                                   : ((expert_idx / kNumExpertsPerRank) << 24) | 0x00ffffffu;
+                        !route_valid ? ~uint32_t{0}
+                                     : ((expert_idx / kNumExpertsPerRank) << 24) | 0x00ffffffu;
                 }
 #else
                 if (core_idx == 0) {
                     *kWs.token_dst_metadata.get_ptr(buffer, token_topk_idx) =
-                        expert_idx == ~uint32_t{0} ? ~uint32_t{0}
-                                                   : ((expert_idx / kNumExpertsPerRank) << 24) | 0x00ffffffu;
+                        !route_valid ? ~uint32_t{0}
+                                     : ((expert_idx / kNumExpertsPerRank) << 24) | 0x00ffffffu;
                 }
 #endif
-                if (expert_idx < expert_begin || expert_idx >= expert_end) {
+                if (!route_valid || expert_idx < expert_begin || expert_idx >= expert_end) {
                     continue;
                 }
                 const uint32_t slot_idx = asc_atomic_add(ub_expert_send_count + expert_idx, 1u);
@@ -1900,16 +1905,15 @@ __aicore__ __forceinline__ void with_sglang_route_weights(
     }
 }
 
-template <bool kRMSNorm>
+template <bool kRMSNorm, typename out_t>
 __simd_vf__ inline void vf_combine_reduce(
     __ubuf__ bfloat16_t* inputs,
-    __ubuf__ bfloat16_t* output,
+    __ubuf__ out_t* output,
     uint32_t num_inputs,
     uint32_t num_channels,
     __ubuf__ float* row_square_sum,
     bool is_first_chunk) {
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
-    const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
     vector_bfloat16_t zero_bf16;
     asc_duplicate_scalar(zero_bf16, 0);
@@ -1948,24 +1952,12 @@ __simd_vf__ inline void vf_combine_reduce(
                 asc_add(sum0b, sum0b, vb0, mask_b32);
                 asc_add(sum1b, sum1b, vb1, mask_b32);
             }
-            vector_bfloat16_t o0a, o1a, o0b, o1b;
-            asc_float2bfloat16_rn(o0a, sum0a, mask_b32, ASC_POSITION_EVEN);
-            asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(o0a), mask_b32);
-            output_ptr += kNumChannelsPerVector / 2;
-            asc_float2bfloat16_rn(o1a, sum1a, mask_b32, ASC_POSITION_EVEN);
-            asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(o1a), mask_b32);
-            output_ptr += kNumChannelsPerVector / 2;
-            asc_float2bfloat16_rn(o0b, sum0b, mask_b32, ASC_POSITION_EVEN);
-            asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(o0b), mask_b32);
-            output_ptr += kNumChannelsPerVector / 2;
-            asc_float2bfloat16_rn(o1b, sum1b, mask_b32, ASC_POSITION_EVEN);
-            asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(o1b), mask_b32);
-            output_ptr += kNumChannelsPerVector / 2;
             if constexpr (kRMSNorm) {
-                asc_bfloat162float(sum0a, o0a, mask_b16, ASC_POSITION_EVEN);
-                asc_bfloat162float(sum1a, o1a, mask_b16, ASC_POSITION_EVEN);
-                asc_bfloat162float(sum0b, o0b, mask_b16, ASC_POSITION_EVEN);
-                asc_bfloat162float(sum1b, o1b, mask_b16, ASC_POSITION_EVEN);
+                // R-04: Keep full FP32 sum directly for RMSNorm without extra intermediate BF16 round.
+                asc_storealign_postupdate(output_ptr, sum0a, kNumChannelsPerVector / 2, mask_b32);
+                asc_storealign_postupdate(output_ptr, sum1a, kNumChannelsPerVector / 2, mask_b32);
+                asc_storealign_postupdate(output_ptr, sum0b, kNumChannelsPerVector / 2, mask_b32);
+                asc_storealign_postupdate(output_ptr, sum1b, kNumChannelsPerVector / 2, mask_b32);
                 asc_mul(sum0a, sum0a, sum0a, mask_b32);
                 asc_mul(sum1a, sum1a, sum1a, mask_b32);
                 asc_mul(sum0b, sum0b, sum0b, mask_b32);
@@ -1974,6 +1966,20 @@ __simd_vf__ inline void vf_combine_reduce(
                 asc_add(square_sum, square_sum, sum1a, mask_b32);
                 asc_add(square_sum, square_sum, sum0b, mask_b32);
                 asc_add(square_sum, square_sum, sum1b, mask_b32);
+            } else {
+                vector_bfloat16_t o0a, o1a, o0b, o1b;
+                asc_float2bfloat16_rn(o0a, sum0a, mask_b32, ASC_POSITION_EVEN);
+                asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(o0a), mask_b32);
+                output_ptr += kNumChannelsPerVector / 2;
+                asc_float2bfloat16_rn(o1a, sum1a, mask_b32, ASC_POSITION_EVEN);
+                asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(o1a), mask_b32);
+                output_ptr += kNumChannelsPerVector / 2;
+                asc_float2bfloat16_rn(o0b, sum0b, mask_b32, ASC_POSITION_EVEN);
+                asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(o0b), mask_b32);
+                output_ptr += kNumChannelsPerVector / 2;
+                asc_float2bfloat16_rn(o1b, sum1b, mask_b32, ASC_POSITION_EVEN);
+                asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(o1b), mask_b32);
+                output_ptr += kNumChannelsPerVector / 2;
             }
         }
     }
@@ -1991,20 +1997,22 @@ __simd_vf__ inline void vf_combine_reduce(
             asc_add(sum0, sum0, value0, mask_b32);
             asc_add(sum1, sum1, value1, mask_b32);
         }
-        vector_bfloat16_t output0, output1;
-        asc_float2bfloat16_rn(output0, sum0, mask_b32, ASC_POSITION_EVEN);
-        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output0), mask_b32);
-        output_ptr += kNumChannelsPerVector / 2;
-        asc_float2bfloat16_rn(output1, sum1, mask_b32, ASC_POSITION_EVEN);
-        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output1), mask_b32);
-        output_ptr += kNumChannelsPerVector / 2;
         if constexpr (kRMSNorm) {
-            asc_bfloat162float(sum0, output0, mask_b16, ASC_POSITION_EVEN);
-            asc_bfloat162float(sum1, output1, mask_b16, ASC_POSITION_EVEN);
+            // R-04: Keep full FP32 sum directly for RMSNorm without extra intermediate BF16 round.
+            asc_storealign_postupdate(output_ptr, sum0, kNumChannelsPerVector / 2, mask_b32);
+            asc_storealign_postupdate(output_ptr, sum1, kNumChannelsPerVector / 2, mask_b32);
             asc_mul(sum0, sum0, sum0, mask_b32);
             asc_add(square_sum, square_sum, sum0, mask_b32);
             asc_mul(sum1, sum1, sum1, mask_b32);
             asc_add(square_sum, square_sum, sum1, mask_b32);
+        } else {
+            vector_bfloat16_t output0, output1;
+            asc_float2bfloat16_rn(output0, sum0, mask_b32, ASC_POSITION_EVEN);
+            asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output0), mask_b32);
+            output_ptr += kNumChannelsPerVector / 2;
+            asc_float2bfloat16_rn(output1, sum1, mask_b32, ASC_POSITION_EVEN);
+            asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output1), mask_b32);
+            output_ptr += kNumChannelsPerVector / 2;
         }
     }
     if constexpr (kRMSNorm) {
@@ -2014,10 +2022,12 @@ __simd_vf__ inline void vf_combine_reduce(
 
 template <uint32_t kHidden>
 __simd_vf__ inline void vf_rms_norm(
-    __ubuf__ bfloat16_t* row,
+    __ubuf__ float* row_f32,
     __ubuf__ bfloat16_t* weight,
     float rms_eps,
     __ubuf__ float* row_square_sum) {
+    // R-04: Read full-precision FP32 sum and write BF16 output in-place into the lower half
+    // (safe: for every channel_idx >= 0, write bytes [2*c, 2*c+256) never overwrite unread [4*c, 4*c+512)).
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
     vector_bfloat16_t zero_bf16;
@@ -2031,13 +2041,13 @@ __simd_vf__ inline void vf_rms_norm(
     asc_add_scalar(inv_rms, inv_rms, rms_eps, mask_b32);
     asc_sqrt(inv_rms, inv_rms, mask_b32);
     asc_div(inv_rms, one, inv_rms, mask_b32);
+    auto out_bf16 = reinterpret_cast<__ubuf__ bfloat16_t*>(row_f32);
     for (uint32_t channel_idx = 0; channel_idx < kHidden; channel_idx += kNumChannelsPerVector) {
-        vector_bfloat16_t row_bf16, weight_bf16;
+        vector_bfloat16_t weight_bf16;
         vector_float v0, v1, w0, w1;
-        asc_loadalign(row_bf16, row + channel_idx);
+        asc_loadalign(v0, row_f32 + channel_idx);
+        asc_loadalign(v1, row_f32 + channel_idx + kNumChannelsPerVector / 2);
         asc_loadalign(weight_bf16, weight + channel_idx);
-        asc_intlv(reinterpret_cast<vector_bfloat16_t&>(v0),
-                  reinterpret_cast<vector_bfloat16_t&>(v1), zero_bf16, row_bf16);
         asc_intlv(reinterpret_cast<vector_bfloat16_t&>(w0),
                   reinterpret_cast<vector_bfloat16_t&>(w1), zero_bf16, weight_bf16);
         asc_mul(v0, v0, inv_rms, mask_b32);
@@ -2046,9 +2056,9 @@ __simd_vf__ inline void vf_rms_norm(
         asc_mul(v1, v1, w1, mask_b32);
         vector_bfloat16_t p0, p1;
         asc_float2bfloat16_rn(p0, v0, mask_b32, ASC_POSITION_EVEN);
-        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(row + channel_idx), reinterpret_cast<vector_float&>(p0), mask_b32);
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(out_bf16 + channel_idx), reinterpret_cast<vector_float&>(p0), mask_b32);
         asc_float2bfloat16_rn(p1, v1, mask_b32, ASC_POSITION_EVEN);
-        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(row + channel_idx + kNumChannelsPerVector / 2),
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(out_bf16 + channel_idx + kNumChannelsPerVector / 2),
                             reinterpret_cast<vector_float&>(p1), mask_b32);
     }
 }
@@ -2208,12 +2218,7 @@ __simd_callee__ inline void combine_reduce_rms_sentinel_f32_vec(
         asc_add(sum0, sum0, sh0, mask_b32);
         asc_add(sum1, sum1, sh1, mask_b32);
     }
-    // Preserve exact BF16-rounded sum semantics, store directly as FP32 to avoid re-unpack in vf_rms_norm_f32
-    vector_bfloat16_t output0, output1;
-    asc_float2bfloat16_rn(output0, sum0, mask_b32, ASC_POSITION_EVEN);
-    asc_float2bfloat16_rn(output1, sum1, mask_b32, ASC_POSITION_EVEN);
-    asc_bfloat162float(sum0, output0, mask_b16, ASC_POSITION_EVEN);
-    asc_bfloat162float(sum1, output1, mask_b16, ASC_POSITION_EVEN);
+    // R-04: Keep full FP32 sum directly for RMSNorm (single final BF16 round inside vf_rms_norm_f32).
     asc_storealign_postupdate(sum_f32_ptr, sum0, kNumChannelsPerVector / 2, mask_b32);
     asc_storealign_postupdate(sum_f32_ptr, sum1, kNumChannelsPerVector / 2, mask_b32);
     asc_mul(sum0, sum0, sum0, mask_b32);
@@ -2480,7 +2485,7 @@ __simd_vf__ inline void vf_finalize_shared_and_rms_norm_f32(
     auto s_rd = sum_f32;
     auto s_wr = sum_f32;
     for (uint32_t ch = 0; ch < kHidden; ch += kNumChannelsPerVector) {
-        vector_bfloat16_t sh, o0, o1;
+        vector_bfloat16_t sh;
         vector_float sum0, sum1, sh0, sh1;
         asc_loadalign_postupdate(sum0, s_rd, kVecF32);
         asc_loadalign_postupdate(sum1, s_rd, kVecF32);
@@ -2489,10 +2494,7 @@ __simd_vf__ inline void vf_finalize_shared_and_rms_norm_f32(
                   reinterpret_cast<vector_bfloat16_t&>(sh1), zero_bf16, sh);
         asc_add(sum0, sum0, sh0, mask_b32);
         asc_add(sum1, sum1, sh1, mask_b32);
-        asc_float2bfloat16_rn(o0, sum0, mask_b32, ASC_POSITION_EVEN);
-        asc_float2bfloat16_rn(o1, sum1, mask_b32, ASC_POSITION_EVEN);
-        asc_bfloat162float(sum0, o0, mask_b16, ASC_POSITION_EVEN);
-        asc_bfloat162float(sum1, o1, mask_b16, ASC_POSITION_EVEN);
+        // R-04: Keep full FP32 sum directly for RMSNorm without intermediate BF16 round.
         asc_storealign_postupdate(s_wr, sum0, kVecF32, mask_b32);
         asc_storealign_postupdate(s_wr, sum1, kVecF32, mask_b32);
         asc_mul(sum0, sum0, sum0, mask_b32);
@@ -2569,7 +2571,7 @@ __simd_vf__ inline void vf_finalize_shared_and_rms_norm_f32(
 template <bool kHasShared>
 __simd_vf__ inline void vf_combine_reduce_rms_sentinel(
     __ubuf__ bfloat16_t* inputs,
-    __ubuf__ bfloat16_t* output,
+    __ubuf__ float* output_f32,
     uint32_t num_routed,
     uint32_t num_channels,
     __ubuf__ float* row_square_sum,
@@ -2585,7 +2587,7 @@ __simd_vf__ inline void vf_combine_reduce_rms_sentinel(
     asc_duplicate_scalar(smin1, uint16_t{0xffffu});
     vector_float square_sum;
     asc_duplicate_scalar(square_sum, 0.0f);
-    auto output_ptr = output;
+    auto output_ptr = output_f32;
 
     for (uint32_t channel_idx = 0; channel_idx < num_channels; channel_idx += kNumChannelsPerVector) {
         vector_float sum0, sum1;
@@ -2643,15 +2645,9 @@ __simd_vf__ inline void vf_combine_reduce_rms_sentinel(
             asc_add(sum0, sum0, sh0, mask_b32);
             asc_add(sum1, sum1, sh1, mask_b32);
         }
-        vector_bfloat16_t output0, output1;
-        asc_float2bfloat16_rn(output0, sum0, mask_b32, ASC_POSITION_EVEN);
-        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output0), mask_b32);
-        output_ptr += kNumChannelsPerVector / 2;
-        asc_float2bfloat16_rn(output1, sum1, mask_b32, ASC_POSITION_EVEN);
-        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output1), mask_b32);
-        output_ptr += kNumChannelsPerVector / 2;
-        asc_bfloat162float(sum0, output0, mask_b16, ASC_POSITION_EVEN);
-        asc_bfloat162float(sum1, output1, mask_b16, ASC_POSITION_EVEN);
+        // R-04: Keep full FP32 sum directly for RMSNorm without intermediate BF16 round.
+        asc_storealign_postupdate(output_ptr, sum0, kNumChannelsPerVector / 2, mask_b32);
+        asc_storealign_postupdate(output_ptr, sum1, kNumChannelsPerVector / 2, mask_b32);
         asc_mul(sum0, sum0, sum0, mask_b32);
         asc_add(square_sum, square_sum, sum0, mask_b32);
         asc_mul(sum1, sum1, sum1, mask_b32);
@@ -2879,7 +2875,7 @@ inline constexpr uint32_t kFinalRMSHalfPreload =
     (kLowLatency && !kSentinel && kHasRMSNorm && kNumCombineInputs < 32 &&
      (kWs.config.num_max_tokens_per_rank > kNumAIVs) &&
      (kWs.config.hidden % (2u * (sizeof(vector_bfloat16_t) / sizeof(bfloat16_t))) == 0) &&
-     ((kFinalRMSNormEnd - 2u * kWs.config.hidden * sizeof(bfloat16_t) - sizeof(vector_float)) /
+     ((kFinalRMSNormEnd - kWs.config.hidden * (sizeof(float) + sizeof(bfloat16_t)) - sizeof(vector_float)) /
           (kNumCombineInputs * (kWs.config.hidden / 2u) * sizeof(bfloat16_t)) >= 2u))
         ? 2u
         : 1u;
@@ -2900,7 +2896,10 @@ template <bool kFinalCombine = false>
 __aicore__ constexpr ub_ptr<bfloat16_t> make_reduce_buffer(uint32_t addr = 0, uint32_t end_addr = UBSizeBytes) {
     constexpr auto& kConfig = kWs.config;
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
-    constexpr uint32_t kReservedBytes = kHasRMSNorm ? (1u + (kFinalCombine ? 1u : 0u)) * kConfig.hidden * sizeof(bfloat16_t) + sizeof(vector_float) : 0u;
+    constexpr uint32_t kReservedBytes =
+        kHasRMSNorm
+            ? (kConfig.hidden * sizeof(float) + (kFinalCombine ? kConfig.hidden * sizeof(bfloat16_t) : 0u) + sizeof(vector_float))
+            : 0u;
     const uint32_t num_available_bytes = addr + kReservedBytes <= end_addr ? end_addr - addr - kReservedBytes : 0;
     const uint32_t num_channels =
         num_available_bytes / (kNumReduceStages * kNumCombineInputs * sizeof(bfloat16_t)) / kNumChannelsPerVector * kNumChannelsPerVector;
@@ -2948,7 +2947,9 @@ __aicore__ inline bool advance_combine_reduce(
     int64_t* prof_raw = nullptr) {
     constexpr auto& kConfig = kWs.config;
     constexpr uint32_t kRowEnd = (kFinalCombine && kHasRMSNorm && !kSentinel) ? kFinalRMSNormEnd : UBSizeBytes;
-    constexpr ub_ptr<bfloat16_t> ub_output_row(1, kConfig.hidden, kRowEnd - kConfig.hidden * sizeof(bfloat16_t));
+    constexpr uint32_t kOutputRowBytes = kHasRMSNorm ? (kConfig.hidden * sizeof(float)) : (kConfig.hidden * sizeof(bfloat16_t));
+    constexpr ub_ptr<bfloat16_t> ub_output_row(1, kConfig.hidden, kRowEnd - kOutputRowBytes);
+    constexpr ub_ptr<float> ub_sum_row(1, kConfig.hidden, kRowEnd - kOutputRowBytes);
     constexpr ub_ptr<float> ub_square_sum(1, sizeof(vector_float) / sizeof(float), ub_output_row.addr - sizeof(vector_float));
     const uint32_t num_chunk_channels = ub_reduce_inputs.shape_n;
     const auto combine_input = kWs.combine_input.get_ptr(buffer, active_bank * kWs.combine_bank_elems);
@@ -2975,8 +2976,10 @@ __aicore__ inline bool advance_combine_reduce(
                 [&]<bool kAllRoutesValid>(auto... weights) __aicore__ {
                     vf_combine_reduce_sglang<kAllRoutesValid>(ub_inputs, ub_output, num_inputs - 1, num_channels, weights...);
                 });
+        } else if constexpr (kHasRMSNorm) {
+            vf_combine_reduce<true>(ub_inputs, ub_sum_row.ptr() + channel_base, num_inputs, num_channels, ub_square_sum.ptr(), channel_base == 0);
         } else {
-            vf_combine_reduce<kHasRMSNorm>(ub_inputs, ub_output, num_inputs, num_channels, ub_square_sum.ptr(), channel_base == 0);
+            vf_combine_reduce<false>(ub_inputs, ub_output, num_inputs, num_channels, ub_square_sum.ptr(), channel_base == 0);
         }
         const auto output_row = output + static_cast<uint64_t>(token_idx) * kConfig.hidden;
         if constexpr (kHasRMSNorm) {
@@ -2994,7 +2997,7 @@ __aicore__ inline bool advance_combine_reduce(
                 notify<PIPE_MTE2, PIPE_V>(kReduceFull, reduce_stage_idx);
                 wait<PIPE_MTE2, PIPE_V>(kReduceFull, reduce_stage_idx);
             }
-            vf_rms_norm<kConfig.hidden>(ub_output_row.ptr(), ub_weight.ptr(), rms_eps, ub_square_sum.ptr());
+            vf_rms_norm<kConfig.hidden>(ub_sum_row.ptr(), ub_weight.ptr(), rms_eps, ub_square_sum.ptr());
             if constexpr (!kFinalCombine) {
                 notify<PIPE_V, PIPE_MTE2, kNumReduceStages>(kReduceInputsEmpty);
             }
@@ -3772,7 +3775,7 @@ __aicore__ inline bool advance_combine_reduce(
                 wait<PIPE_MTE2, PIPE_V>(kReduceFull, 0);
                 wait<PIPE_MTE3, PIPE_V>(kOutputRowEmpty);
                 vf_combine_reduce_rms_sentinel<kHasSharedExperts>(
-                    ub_inputs, ub_output_row.ptr(), num_routed, kConfig.hidden, ub_square_sum.ptr(), ub_sentinel_status);
+                    ub_inputs, ub_sum_row.ptr(), num_routed, kConfig.hidden, ub_square_sum.ptr(), ub_sentinel_status);
                 notify<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, 0);
                 notify<PIPE_V, PIPE_S>(kSentinelChecked, 0);
                 wait<PIPE_V, PIPE_S>(kSentinelChecked, 0);
@@ -3782,7 +3785,7 @@ __aicore__ inline bool advance_combine_reduce(
                     return false;
                 }
                 constexpr ub_ptr<bfloat16_t> ub_weight(1, kConfig.hidden, ub_square_sum.addr - kConfig.hidden * sizeof(bfloat16_t));
-                vf_rms_norm<kConfig.hidden>(ub_output_row.ptr(), ub_weight.ptr(), rms_eps, ub_square_sum.ptr());
+                vf_rms_norm<kConfig.hidden>(ub_sum_row.ptr(), ub_weight.ptr(), rms_eps, ub_square_sum.ptr());
                 notify<PIPE_V, PIPE_MTE3>(kReduceOutputFull, 0);
                 wait<PIPE_V, PIPE_MTE3>(kReduceOutputFull, 0);
                 copy_ub_to_gm(output + static_cast<uint64_t>(token_idx) * kConfig.hidden,
@@ -3902,7 +3905,7 @@ __aicore__ inline void combine_reduce_final(
     constexpr bool kRMSHalfPreload = (!kSentinel) && (kFinalRMSHalfPreload > 1u);
     constexpr bool kRMSFullPreload =
         (!kSentinel) && !kRMSHalfPreload && kLowLatency && kHasRMSNorm && (kNumCombineInputs < 32) &&
-        ((kNumCombineInputs + 2u) * kRowBytes + sizeof(vector_float) <= kFinalRMSNormEnd);
+        (kNumCombineInputs * kRowBytes + kConfig.hidden * (sizeof(float) + sizeof(bfloat16_t)) + sizeof(vector_float) <= kFinalRMSNormEnd);
     constexpr bool kRMSPreload = kRMSHalfPreload || kRMSFullPreload;
     if constexpr (!kLowLatency || (kHasRMSNorm && !kRMSPreload)) {
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
@@ -3925,7 +3928,7 @@ __aicore__ inline void combine_reduce_final(
     constexpr uint32_t kChannelSplit = kRMSHalfPreload ? kFinalRMSHalfPreload : 1u;
     constexpr bool kCanSingleChunkRMSNormSentinel =
         kSentinel && kHasRMSNorm && (kNumCombineInputs < 32) &&
-        (kReduceBaseAddr + (kNumCombineInputs + 2u) * kRowBytes + sizeof(vector_float) <= UBSizeBytes);
+        (kReduceBaseAddr + kNumCombineInputs * kRowBytes + kConfig.hidden * (sizeof(float) + sizeof(bfloat16_t)) + sizeof(vector_float) <= UBSizeBytes);
     constexpr auto ub_reduce_inputs =
         (kChannelSplit > 1u)
             ? ub_ptr<bfloat16_t>(kNumCombineInputs, kConfig.hidden / kChannelSplit, 0)
@@ -3947,7 +3950,7 @@ __aicore__ inline void combine_reduce_final(
             vf_unpack_bf16_to_f32<kConfig.hidden>(ub_out_fast[0].ptr(), ub_weight_f32.ptr());
             notify<PIPE_MTE3, PIPE_V>(kOutputRowEmpty, 1);
         } else {
-            constexpr ub_ptr<bfloat16_t> ub_weight(1, kConfig.hidden, kEnd - 2 * kWeightBytes - sizeof(vector_float));
+            constexpr ub_ptr<bfloat16_t> ub_weight(1, kConfig.hidden, kEnd - kConfig.hidden * sizeof(float) - kWeightBytes - sizeof(vector_float));
             copy_gm_to_ub(ub_weight, rms_weight, kWeightBytes);
             if constexpr (!kRMSPreload) {
                 notify<PIPE_MTE2, PIPE_V>(kReduceFull);
@@ -3957,7 +3960,7 @@ __aicore__ inline void combine_reduce_final(
     }
     constexpr uint32_t kRMSFit =
         kRMSPreload
-            ? ((kFinalRMSNormEnd - 2u * kRowBytes - sizeof(vector_float)) / ub_reduce_inputs.size_per_stage())
+            ? ((kFinalRMSNormEnd - kConfig.hidden * sizeof(float) - kRowBytes - sizeof(vector_float)) / ub_reduce_inputs.size_per_stage())
             : 0u;
     constexpr uint32_t kPreloadStages =
         kSentinel
@@ -6104,8 +6107,9 @@ __aicore__ inline void aiv1_launch_dispatch_urma(
         const uint64_t topk_base = static_cast<uint64_t>(t) * kConfig.num_topk;
         #pragma unroll
         for (uint32_t k = 0; k < kConfig.num_topk; ++k) {
-            const uint32_t expert_idx = asc_load_dev(kWs.input.topk_idx.get_ptr<uint32_t>(buffer, topk_base + k));
-            if (expert_idx < kConfig.num_experts) {
+            const uint64_t expert_idx64 = asc_load_dev(kWs.input.topk_idx.get_ptr<uint64_t>(buffer, topk_base + k));
+            if (expert_idx64 < static_cast<uint64_t>(kConfig.num_experts)) {
+                const uint32_t expert_idx = static_cast<uint32_t>(expert_idx64);
                 if constexpr (kDispatchUrmaExperts > 0u) {
                     if ((expert_idx % kExpertsPerRank) >= kDispatchUrmaExperts) {
                         continue;

@@ -160,6 +160,12 @@ def ensure_urma_lib() -> ctypes.CDLL:
     return lib
 
 
+_URMA_GEN_COUNTER = 0
+_URMA_ADDR_GEN: dict[int, int] = {}
+_WS_INIT_REGISTRY: dict[int, tuple] = {}
+_WS_URMA_LAST_GEN: dict[tuple[int, int], int] = {}
+
+
 class UrmaChannelManager:
     """Manages HCOMM UBC_CTP (URMA) channels for Stage 4 Combine Push on an HCCL SymmBuffer."""
 
@@ -173,6 +179,7 @@ class UrmaChannelManager:
         buffer_name: str = "tl_mega_moe_urma_0",
         num_jetties: int = K_NUM_AI_CORES,
     ):
+        global _URMA_GEN_COUNTER
         self._lib = ensure_urma_lib()
         self._handle = None
         hosts = list(rank_hosts) if rank_hosts else []
@@ -194,12 +201,19 @@ class UrmaChannelManager:
             raise RuntimeError(f"tl_urma_create failed on rank {rank_idx}")
         self._handle = handle
         self.device_channels_addr = int(self._lib.tl_urma_get_device_channels(handle))
+        _URMA_GEN_COUNTER += 1
+        self._gen = _URMA_GEN_COUNTER
+        _URMA_ADDR_GEN[self.device_channels_addr] = self._gen
         self.urma_rows = torch.empty((num_jetties,), dtype=torch.int32, device=buf_u8.device)
 
     def destroy(self):
+        global _URMA_GEN_COUNTER
         if self._handle is not None:
             self._lib.tl_urma_destroy(self._handle)
             self._handle = None
+            _URMA_GEN_COUNTER += 1
+            if _URMA_ADDR_GEN.get(self.device_channels_addr) == self._gen:
+                _URMA_ADDR_GEN[self.device_channels_addr] = -1
 
     def __del__(self):
         self.destroy()
@@ -356,6 +370,23 @@ class Stage4WorkspaceLayout:
         out_path.write_bytes(self.prof_view(buf_u8).detach().cpu().contiguous().numpy().tobytes())
         return out_path
 
+    def layout_signature(self, use_sentinel: bool) -> tuple:
+        """Unique layout fingerprint to prevent mismatched kernels from sharing an un-reinitialized ws_u8."""
+        return (
+            self.num_ranks,
+            self.num_experts,
+            self.num_shared_experts,
+            self.num_max_tokens_per_rank,
+            self.num_topk,
+            self.hidden,
+            self.intermediate_hidden,
+            self.dispatch_urma,
+            self.enable_inst_prof,
+            bool(use_sentinel),
+            self.off_combine_input,
+            self.off_dispatch_urma_recv,
+        )
+
     def init_workspace(self, buf_u8: torch.Tensor, use_sentinel: bool = True) -> None:
         """Zero control/scratch state and initialize combine/dispatch sentinel banks when enabled."""
         buf_u8.zero_()
@@ -365,7 +396,16 @@ class Stage4WorkspaceLayout:
             # instead of 0xFFFF (-qNaN) so IEEE BF16 -qNaN never collides with the sentinel.
             buf_u8[self.off_combine_input : self.off_combine_input + comb_bytes].view(torch.int16).fill_(-127)
             if self.dispatch_urma and self.dispatch_recv_bytes > 0:
-                buf_u8[self.off_dispatch_urma_recv : self.off_dispatch_urma_recv + self.dispatch_recv_bytes].fill_(0xFF)
+                # R-01: Initialize dispatch sentinel banks to alternating FP8 +NaN/-NaN (0xFF7F == int16(-129),
+                # repeating to 0xFF7FFF7FFF7FFF7F) so uniform FP8 -NaN (0xFF) never stalls arrival polling.
+                buf_u8[self.off_dispatch_urma_recv : self.off_dispatch_urma_recv + self.dispatch_recv_bytes].view(
+                    torch.int16
+                ).fill_(-129)
+        ws_ptr = int(buf_u8.data_ptr())
+        _WS_INIT_REGISTRY[ws_ptr] = self.layout_signature(use_sentinel)
+        # Clear any stale URMA cache-generation entries tied to this workspace buffer.
+        for k in [k for k in _WS_URMA_LAST_GEN if k[0] == ws_ptr]:
+            _WS_URMA_LAST_GEN.pop(k, None)
 
     def slice_views(self, buf_u8: torch.Tensor) -> dict[str, torch.Tensor]:
         """Return zero-copy PyTorch views into the single symmetric workspace buffer."""
@@ -652,20 +692,21 @@ def tl_s4_swiglu_quant_inplace_ub(
                 e2 = T.simd.vexpdif(zero_f32, g2, mask_f32)
                 e3 = T.simd.vexpdif(zero_f32, g3, mask_f32)
             else:
-                # Clamp + fused exp(0 - gate) across all 4 vectors back-to-back to hide vexp latency
-                g0 = T.simd.vmins(T.reinterpret(g0_raw, "float32x64"), clamp_val, mask_f32)
+                # R-03: Clamp gate to [-80.0, clamp_val] so exp(-g) never overflows FP32 (+Inf) or produces
+                # -Inf/+Inf -> NaN contaminating the 1x32 MXFP8 block scale (SiLU(-80) == -1.4e-33 ~ 0).
+                g0 = T.simd.vmaxs(T.simd.vmins(T.reinterpret(g0_raw, "float32x64"), clamp_val, mask_f32), T.float32(-80.0), mask_f32)
                 u0 = T.simd.vmaxs(T.simd.vmins(T.reinterpret(u0_raw, "float32x64"), clamp_val, mask_f32), -clamp_val, mask_f32)
                 e0 = T.simd.vexpdif(zero_f32, g0, mask_f32)
 
-                g1 = T.simd.vmins(T.reinterpret(g1_raw, "float32x64"), clamp_val, mask_f32)
+                g1 = T.simd.vmaxs(T.simd.vmins(T.reinterpret(g1_raw, "float32x64"), clamp_val, mask_f32), T.float32(-80.0), mask_f32)
                 u1 = T.simd.vmaxs(T.simd.vmins(T.reinterpret(u1_raw, "float32x64"), clamp_val, mask_f32), -clamp_val, mask_f32)
                 e1 = T.simd.vexpdif(zero_f32, g1, mask_f32)
 
-                g2 = T.simd.vmins(T.reinterpret(g2_raw, "float32x64"), clamp_val, mask_f32)
+                g2 = T.simd.vmaxs(T.simd.vmins(T.reinterpret(g2_raw, "float32x64"), clamp_val, mask_f32), T.float32(-80.0), mask_f32)
                 u2 = T.simd.vmaxs(T.simd.vmins(T.reinterpret(u2_raw, "float32x64"), clamp_val, mask_f32), -clamp_val, mask_f32)
                 e2 = T.simd.vexpdif(zero_f32, g2, mask_f32)
 
-                g3 = T.simd.vmins(T.reinterpret(g3_raw, "float32x64"), clamp_val, mask_f32)
+                g3 = T.simd.vmaxs(T.simd.vmins(T.reinterpret(g3_raw, "float32x64"), clamp_val, mask_f32), T.float32(-80.0), mask_f32)
                 u3 = T.simd.vmaxs(T.simd.vmins(T.reinterpret(u3_raw, "float32x64"), clamp_val, mask_f32), -clamp_val, mask_f32)
                 e3 = T.simd.vexpdif(zero_f32, g3, mask_f32)
 
@@ -2123,4 +2164,95 @@ def build_mega_moe_stage4(
 
         return kernel
 
-    return _jit_factory(), ws_layout
+    raw_kernel = _jit_factory()
+    return _Stage4KernelWrapper(
+        raw_kernel,
+        ws_layout,
+        soft_clamp=bool(soft_clamp),
+        combine_urma=bool(combine_urma),
+        use_sentinel=bool(use_sentinel),
+    ), ws_layout
+
+
+class _Stage4KernelWrapper:
+    """Transparent host-side safety wrapper around the compiled Stage 4 TileLang JIT kernel.
+
+    Enforces O(1) zero-sync host invariants (R-02/R-03/R-08) while forwarding all attribute access
+    (e.g., `get_kernel_source()`) to the underlying compiled kernel.
+    """
+
+    def __init__(
+        self,
+        kernel,
+        ws_layout: Stage4WorkspaceLayout,
+        *,
+        soft_clamp: bool,
+        combine_urma: bool,
+        use_sentinel: bool,
+    ):
+        self._kernel = kernel
+        self._ws_layout = ws_layout
+        self._cap = int(ws_layout.num_max_tokens_per_rank)
+        self._soft_clamp = soft_clamp
+        self._combine_urma = combine_urma
+        self._expected_sig = ws_layout.layout_signature(use_sentinel)
+        self._jetty_cache_start = ws_layout.off_urma_jetty_cache
+        self._jetty_cache_end = ws_layout.off_urma_jetty_cache + K_NUM_AI_CORES * K_JETTY_CACHE_BYTES_PER_CORE
+
+    def __getattr__(self, name: str):
+        return getattr(self._kernel, name)
+
+    def __call__(self, *args, **kwargs):
+        n_args = len(args)
+        ws_u8 = args[0] if n_args > 0 else kwargs.get("ws_u8")
+        num_tokens = args[23] if n_args > 23 else kwargs.get("num_tokens")
+
+        # R-02: Prevent out-of-bounds workspace writes when dynamic batch exceeds compiled capacity.
+        if num_tokens is not None:
+            nt = int(num_tokens)
+            if nt < 0 or nt > self._cap:
+                raise ValueError(
+                    f"Stage4 Mega-MoE num_tokens={nt} out of valid range [0, {self._cap}] "
+                    f"(num_max_tokens_per_rank={self._cap})."
+                )
+
+        # R-03: Reject non-finite or non-positive activation_clamp under soft_clamp=True (prevents 100% NaN).
+        if self._soft_clamp:
+            activation_clamp = args[25] if n_args > 25 else kwargs.get("activation_clamp")
+            if activation_clamp is not None:
+                cval = float(activation_clamp)
+                if (not math.isfinite(cval)) or cval <= 0.0:
+                    raise ValueError(
+                        f"Stage4 Mega-MoE soft_clamp=True requires finite positive activation_clamp, got {activation_clamp!r}."
+                    )
+
+        # R-08a/R-08b: Detect mismatched Stage4WorkspaceLayout or recreated/destroyed UrmaChannelManager.
+        if ws_u8 is not None:
+            data_ptr_fn = getattr(ws_u8, "data_ptr", None)
+            if data_ptr_fn is not None:
+                ws_ptr = int(data_ptr_fn())
+                reg_sig = _WS_INIT_REGISTRY.get(ws_ptr)
+                if reg_sig is not None and reg_sig != self._expected_sig:
+                    raise RuntimeError(
+                        "Stage4 Mega-MoE workspace layout mismatch: ws_u8 was initialized for a different "
+                        "Stage4WorkspaceLayout (e.g. different cap/E/dispatch_urma/use_sentinel). "
+                        "Call ws_layout.init_workspace(ws_u8, use_sentinel=...) before launching this kernel."
+                    )
+
+                if self._combine_urma:
+                    urma_addr = args[27] if n_args > 27 else kwargs.get("urma_channels_addr")
+                    if urma_addr is not None:
+                        addr_i = int(urma_addr)
+                        cur_gen = _URMA_ADDR_GEN.get(addr_i)
+                        if cur_gen == -1:
+                            raise RuntimeError(
+                                "Stage4 Mega-MoE launched with a destroyed UrmaChannelManager (urma_channels_addr invalidated)."
+                            )
+                        if cur_gen is not None:
+                            key = (ws_ptr, addr_i)
+                            prev_gen = _WS_URMA_LAST_GEN.get(key)
+                            if prev_gen is not None and prev_gen != cur_gen:
+                                ws_u8[self._jetty_cache_start : self._jetty_cache_end].zero_()
+                            _WS_URMA_LAST_GEN[key] = cur_gen
+
+        return self._kernel(*args, **kwargs)
