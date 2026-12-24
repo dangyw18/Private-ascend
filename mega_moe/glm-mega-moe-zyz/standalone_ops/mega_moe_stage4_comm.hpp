@@ -6877,7 +6877,7 @@ __aicore__ inline void aiv1_advance_combine_push(
         TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvAiv1CombMtePushBegin, dst_rank_idx, combine_m_idx, pool_block_idx);
         asc_lock(PIPE_MTE2, stage_idx);
         copy_gm_to_ub(kUbPushToken[stage_idx], src, kConfig.hidden * sizeof(bfloat16_t),
-                      asc_load_l2_cache_mode::NOTALLOC_DROP);
+                      asc_load_l2_cache_mode::NOTALLOC_KEEP);
         asc_unlock(PIPE_MTE2, stage_idx);
 
         if constexpr (kSimPushDelayCycles != 0) {
