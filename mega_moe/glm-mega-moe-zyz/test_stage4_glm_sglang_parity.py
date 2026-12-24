@@ -156,7 +156,7 @@ def verify_sampled_reference(
         w2 = _dequant_mxfp4(l2_w[0][le], l2_w[1][le])
         l1_out = (sx_f32[tok_pos] @ w1.t()).to(torch.bfloat16)
         rw = None if sglang_shared else st_w[tok_pos, k_pos]
-        l2_in = _apply_swiglu_ref(l1_out, I, clamp_val, soft_clamp=soft_clamp, route_w=rw, sglang_quant=sglang_shared)
+        l2_in = _apply_swiglu_ref(l1_out, I, clamp_val, soft_clamp=soft_clamp, route_w=rw, sglang_quant=False)
         l2_out = (l2_in @ w2.t()).to(torch.bfloat16).float()
         if sglang_shared:
             l2_out = l2_out * st_w[tok_pos, k_pos].unsqueeze(-1)
@@ -167,11 +167,10 @@ def verify_sampled_reference(
         sw1 = _dequant_mxfp8(sh_l1_w[0], sh_l1_w[1])
         sw2 = _dequant_mxfp8(sh_l2_w[0], sh_l2_w[1])
         sh_l1 = (sx_f32 @ sw1.t()).to(torch.bfloat16)
-        sh_l2_in = _apply_swiglu_ref(sh_l1, I, clamp_val, soft_clamp=soft_clamp, route_w=None, sglang_quant=sglang_shared)
+        sh_l2_in = _apply_swiglu_ref(sh_l1, I, clamp_val, soft_clamp=soft_clamp, route_w=None, sglang_quant=False)
         sh_out = (sh_l2_in @ sw2.t()).to(torch.bfloat16).float()
         if sglang_shared:
-            routed_bf16 = partial.to(torch.bfloat16).float()
-            ref = (routed_bf16 * float(shared_routed_post_scale) + sh_out).to(torch.bfloat16).float()
+            ref = (partial * float(shared_routed_post_scale) + sh_out).to(torch.bfloat16).float()
         else:
             comb = partial + sh_out
             if has_rms_norm:

@@ -357,11 +357,13 @@ class Stage4WorkspaceLayout:
         return out_path
 
     def init_workspace(self, buf_u8: torch.Tensor, use_sentinel: bool = True) -> None:
-        """Zero control/scratch state and initialize combine/dispatch sentinel banks to 0xFF when enabled."""
+        """Zero control/scratch state and initialize combine/dispatch sentinel banks when enabled."""
         buf_u8.zero_()
         if use_sentinel:
             comb_bytes = self.combine_elems * 2
-            buf_u8[self.off_combine_input : self.off_combine_input + comb_bytes].fill_(0xFF)
+            # BUG-15c: Initialize combine sentinel banks to BF16 -sNaN (0xFF81 == int16(-127))
+            # instead of 0xFFFF (-qNaN) so IEEE BF16 -qNaN never collides with the sentinel.
+            buf_u8[self.off_combine_input : self.off_combine_input + comb_bytes].view(torch.int16).fill_(-127)
             if self.dispatch_urma and self.dispatch_recv_bytes > 0:
                 buf_u8[self.off_dispatch_urma_recv : self.off_dispatch_urma_recv + self.dispatch_recv_bytes].fill_(0xFF)
 
@@ -744,11 +746,11 @@ def build_mega_moe_stage4(
       - `soft_clamp=True`: applies smooth `L * tanh(x / L)` to gate and up (requires finite positive
         `activation_clamp` at launch time; passing `+inf` or `<= 0` produces NaN/invalid clamp).
       - `shared_routed_post_scale`: finite float enabling SGLang semantics (defers route weights to
-        Combine, rounds routed sum to BF16 before scaling and adding shared output, and uses SGLang
-        BF16-round + floor-UE8M0 + clamp-448 MXFP8 quant). Requires `num_shared_experts > 0` and
-        `has_rms_norm=False`.
-      - `combine_urma=True`: enables 2-lane HCOMM UBC_CTP (URMA) Combine Push with dual-bank `0xFF`
-        Sentinel protocol (`use_sentinel_combine=True`) for EP8/16/32/64 low-latency Decode.
+        Combine, accumulates routed sum * scale + shared output in FP32 with a single final BF16
+        round, and uses accurate `+0x001FFFFF` UE8M0 round-up MXFP8 quant without `+/-448` clipping).
+        Requires `num_shared_experts > 0` and `has_rms_norm=False`.
+      - `combine_urma=True`: enables 2-lane HCOMM UBC_CTP (URMA) Combine Push with dual-bank
+        `0xFF81` (BF16 `-sNaN`) Sentinel protocol (`use_sentinel_combine=True`) for EP8/16/32/64 low-latency Decode.
       - `dispatch_urma=True, dispatch_urma_experts=2` (E2): enables Selective Dispatch URMA Write for
         the first 2 local experts (`E<2`) before metadata completes, eliminating first-wave inter-node pull stalls.
       - `opt_b3_head_coop=True` (B3, default ON in `low_latency=True`): enables Scalar `kDispatched`
@@ -1916,8 +1918,10 @@ def build_mega_moe_stage4(
                                 e_vm = epi_meta[2]
                                 prof_ev(ws_u8, aiv1_prof, 72, e_sh, e_stg, e_vm)
                                 if sglang_shared:
+                                    # BUG-15b: Use standard +0x001FFFFF UE8M0 round-up quantizer (sglang_quant=False)
+                                    # to eliminate floor-UE8M0 + hard +/-448.0 flat-top clipping (-12.49% on [448*2^k, 512*2^k)).
                                     tl_s4_swiglu_quant_inplace_ub(
-                                        ub_accum, e_stg, ub_rw_f32, ub_sf_i16, e_vm, activation_clamp, False, soft_clamp, True
+                                        ub_accum, e_stg, ub_rw_f32, ub_sf_i16, e_vm, activation_clamp, False, soft_clamp, False
                                     )
                                 else:
                                     if e_sh == 1:

@@ -174,9 +174,14 @@ inline constexpr uint32_t kCountValueMask = kCountArrivalBit - 1;
 inline constexpr uint32_t kRecordArrivalBit = 1u << 31;
 inline constexpr uint32_t kNumFastSrcSlotsPerExpert = kNumCompletionMBlocks * BLOCK_M;
 inline constexpr uint32_t kJettyCacheBytesPerCore = 3200;
-inline constexpr uint16_t kCombineSentinelBF16 = 0xffffu;
-inline constexpr uint32_t kCombineSentinelU32 = 0xffffffffu;
-inline constexpr uint64_t kCombineSentinelU64 = 0xffffffffffffffffull;
+// BUG-15c: Use BF16 -sNaN (0xFF81) instead of 0xFFFF (-qNaN) for combine sentinel
+// so valid IEEE BF16 -qNaN outputs never collide with the combine arrival sentinel.
+// Dispatch URMA zero-pads its 512B chunk tails, so it keeps its own 0xFF sentinel.
+inline constexpr uint16_t kCombineSentinelBF16 = 0xff81u;
+inline constexpr uint32_t kCombineSentinelU32 = 0xff81ff81u;
+inline constexpr uint64_t kCombineSentinelU64 = 0xff81ff81ff81ff81ull;
+inline constexpr uint16_t kCombineSentinelHitStatus = 0u;
+inline constexpr uint64_t kDispatchSentinelU64 = 0xffffffffffffffffull;
 inline constexpr uint32_t kSentinelStatusBytes = 256;
 inline constexpr uint32_t kSentinelHeaderBytes = 2 * kSentinelStatusBytes;
 // 12 pending slots (768 tokens/rank across 64 AIVs) keeps sentinel header + pending metadata <= 3,968 B,
@@ -1824,7 +1829,6 @@ __simd_vf__ inline void vf_combine_reduce_sglang(
     uint32_t num_channels,
     RouteWeights... route_weights) {
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
-    const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
     vector_bfloat16_t zero_bf16;
     asc_duplicate_scalar(zero_bf16, 0);
@@ -1838,12 +1842,7 @@ __simd_vf__ inline void vf_combine_reduce_sglang(
         (accumulate_sglang_route<kAllRoutesValid>(
              input_ptr, row++, num_routed, num_channels, route_weights, zero_bf16, sum0, sum1),
          ...);
-        // SGLang rounds routed sum to BF16 before scaling and adding shared output.
-        vector_bfloat16_t rounded0, rounded1;
-        asc_float2bfloat16_rn(rounded0, sum0, mask_b32, ASC_POSITION_EVEN);
-        asc_float2bfloat16_rn(rounded1, sum1, mask_b32, ASC_POSITION_EVEN);
-        asc_bfloat162float(sum0, rounded0, mask_b16, ASC_POSITION_EVEN);
-        asc_bfloat162float(sum1, rounded1, mask_b16, ASC_POSITION_EVEN);
+        // BUG-15a: Keep routed_sum in FP32 through scaling + shared add; round to BF16 only once at final store.
         asc_mul_scalar(sum0, sum0, kSGLangRoutedScale, mask_b32);
         asc_mul_scalar(sum1, sum1, kSGLangRoutedScale, mask_b32);
 
@@ -2071,13 +2070,19 @@ __simd_vf__ inline void vf_check_sentinel(
     constexpr uint32_t kVec = sizeof(vector_uint16_t) / sizeof(uint16_t);
     const auto mask = asc_create_mask_b16(PAT_ALL);
     auto ptr = reinterpret_cast<__ubuf__ uint16_t*>(row);
+    vector_uint16_t svec;
+    asc_duplicate_scalar(svec, kCombineSentinelBF16);
     vector_uint16_t acc0, acc1, acc2, acc3;
     asc_loadalign_postupdate(acc0, ptr, kVec);
+    asc_xor(acc0, acc0, svec, mask);
     uint32_t ch = kVec;
     if (num_channels >= 4 * kVec) {
         asc_loadalign_postupdate(acc1, ptr, kVec);
         asc_loadalign_postupdate(acc2, ptr, kVec);
         asc_loadalign_postupdate(acc3, ptr, kVec);
+        asc_xor(acc1, acc1, svec, mask);
+        asc_xor(acc2, acc2, svec, mask);
+        asc_xor(acc3, acc3, svec, mask);
         ch = 4 * kVec;
         for (; ch + 3 * kVec < num_channels; ch += 4 * kVec) {
             vector_uint16_t v0, v1, v2, v3;
@@ -2085,21 +2090,26 @@ __simd_vf__ inline void vf_check_sentinel(
             asc_loadalign_postupdate(v1, ptr, kVec);
             asc_loadalign_postupdate(v2, ptr, kVec);
             asc_loadalign_postupdate(v3, ptr, kVec);
-            asc_max(acc0, acc0, v0, mask);
-            asc_max(acc1, acc1, v1, mask);
-            asc_max(acc2, acc2, v2, mask);
-            asc_max(acc3, acc3, v3, mask);
+            asc_xor(v0, v0, svec, mask);
+            asc_xor(v1, v1, svec, mask);
+            asc_xor(v2, v2, svec, mask);
+            asc_xor(v3, v3, svec, mask);
+            asc_min(acc0, acc0, v0, mask);
+            asc_min(acc1, acc1, v1, mask);
+            asc_min(acc2, acc2, v2, mask);
+            asc_min(acc3, acc3, v3, mask);
         }
-        asc_max(acc0, acc0, acc1, mask);
-        asc_max(acc2, acc2, acc3, mask);
-        asc_max(acc0, acc0, acc2, mask);
+        asc_min(acc0, acc0, acc1, mask);
+        asc_min(acc2, acc2, acc3, mask);
+        asc_min(acc0, acc0, acc2, mask);
     }
     for (; ch < num_channels; ch += kVec) {
         vector_uint16_t v0;
         asc_loadalign_postupdate(v0, ptr, kVec);
-        asc_max(acc0, acc0, v0, mask);
+        asc_xor(v0, v0, svec, mask);
+        asc_min(acc0, acc0, v0, mask);
     }
-    asc_reduce_max(acc0, acc0, mask);
+    asc_reduce_min(acc0, acc0, mask);
     asc_storealign_1st(status, acc0, static_cast<int32_t>(status_idx));
 }
 
@@ -2130,8 +2140,9 @@ __simd_callee__ inline void combine_reduce_rms_sentinel_f32_vec(
     uint32_t num_routed,
     uint32_t num_channels,
     const vector_bfloat16_t& zero_bf16,
-    vector_uint16_t& smax0,
-    vector_uint16_t& smax1,
+    const vector_uint16_t& sentinel_vec,
+    vector_uint16_t& smin0,
+    vector_uint16_t& smin1,
     vector_float& square_sum) {
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
     const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
@@ -2142,7 +2153,9 @@ __simd_callee__ inline void combine_reduce_rms_sentinel_f32_vec(
         vector_bfloat16_t first;
         asc_loadalign_postupdate(first, input_ptr, num_channels);
         if constexpr (kCheckSentinel) {
-            asc_max(smax0, smax0, reinterpret_cast<vector_uint16_t&>(first), mask_b16);
+            vector_uint16_t sdiff;
+            asc_xor(sdiff, reinterpret_cast<vector_uint16_t&>(first), sentinel_vec, mask_b16);
+            asc_min(smin0, smin0, sdiff, mask_b16);
         }
         asc_intlv(reinterpret_cast<vector_bfloat16_t&>(sum0),
                   reinterpret_cast<vector_bfloat16_t&>(sum1), zero_bf16, first);
@@ -2153,8 +2166,11 @@ __simd_callee__ inline void combine_reduce_rms_sentinel_f32_vec(
             asc_loadalign_postupdate(va, input_ptr, num_channels);
             asc_loadalign_postupdate(vb, input_ptr, num_channels);
             if constexpr (kCheckSentinel) {
-                asc_max(smax1, smax1, reinterpret_cast<vector_uint16_t&>(va), mask_b16);
-                asc_max(smax0, smax0, reinterpret_cast<vector_uint16_t&>(vb), mask_b16);
+                vector_uint16_t sdiff_a, sdiff_b;
+                asc_xor(sdiff_a, reinterpret_cast<vector_uint16_t&>(va), sentinel_vec, mask_b16);
+                asc_xor(sdiff_b, reinterpret_cast<vector_uint16_t&>(vb), sentinel_vec, mask_b16);
+                asc_min(smin1, smin1, sdiff_a, mask_b16);
+                asc_min(smin0, smin0, sdiff_b, mask_b16);
             }
             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(f0),
                       reinterpret_cast<vector_bfloat16_t&>(f1), zero_bf16, va);
@@ -2170,7 +2186,9 @@ __simd_callee__ inline void combine_reduce_rms_sentinel_f32_vec(
             vector_float v0, v1;
             asc_loadalign_postupdate(v, input_ptr, num_channels);
             if constexpr (kCheckSentinel) {
-                asc_max(smax1, smax1, reinterpret_cast<vector_uint16_t&>(v), mask_b16);
+                vector_uint16_t sdiff;
+                asc_xor(sdiff, reinterpret_cast<vector_uint16_t&>(v), sentinel_vec, mask_b16);
+                asc_min(smin1, smin1, sdiff, mask_b16);
             }
             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(v0),
                       reinterpret_cast<vector_bfloat16_t&>(v1), zero_bf16, v);
@@ -2218,10 +2236,11 @@ __simd_vf__ inline void vf_combine_reduce_rms_sentinel_f32_half(
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
     vector_bfloat16_t zero_bf16;
     asc_duplicate_scalar(zero_bf16, 0);
-    vector_uint16_t smax0, smax1;
+    vector_uint16_t sentinel_vec, smin0, smin1;
     if constexpr (kCheckSentinel) {
-        asc_duplicate_scalar(smax0, uint16_t{0});
-        asc_duplicate_scalar(smax1, uint16_t{0});
+        asc_duplicate_scalar(sentinel_vec, kCombineSentinelBF16);
+        asc_duplicate_scalar(smin0, uint16_t{0xffffu});
+        asc_duplicate_scalar(smin1, uint16_t{0xffffu});
     }
     vector_float square_sum;
     if constexpr (kIsSecondHalf) {
@@ -2233,21 +2252,21 @@ __simd_vf__ inline void vf_combine_reduce_rms_sentinel_f32_half(
     if constexpr (kCheckSentinel && kCheck512BOnly) {
         for (uint32_t ch = 0; ch < num_channels; ch += 2 * kNumChannelsPerVector) {
             combine_reduce_rms_sentinel_f32_vec<kHasShared, false>(
-                inputs, sum_f32_ptr, ch, num_routed, num_channels, zero_bf16, smax0, smax1, square_sum);
+                inputs, sum_f32_ptr, ch, num_routed, num_channels, zero_bf16, sentinel_vec, smin0, smin1, square_sum);
             combine_reduce_rms_sentinel_f32_vec<kHasShared, true>(
-                inputs, sum_f32_ptr, ch + kNumChannelsPerVector, num_routed, num_channels, zero_bf16, smax0, smax1, square_sum);
+                inputs, sum_f32_ptr, ch + kNumChannelsPerVector, num_routed, num_channels, zero_bf16, sentinel_vec, smin0, smin1, square_sum);
         }
     } else {
         for (uint32_t ch = 0; ch < num_channels; ch += kNumChannelsPerVector) {
             combine_reduce_rms_sentinel_f32_vec<kHasShared, kCheckSentinel>(
-                inputs, sum_f32_ptr, ch, num_routed, num_channels, zero_bf16, smax0, smax1, square_sum);
+                inputs, sum_f32_ptr, ch, num_routed, num_channels, zero_bf16, sentinel_vec, smin0, smin1, square_sum);
         }
     }
     asc_storealign(row_square_sum, square_sum, mask_b32);
     if constexpr (kCheckSentinel) {
-        asc_max(smax0, smax0, smax1, mask_b16);
-        asc_reduce_max(smax0, smax0, mask_b16);
-        asc_storealign_1st(status, smax0, static_cast<int32_t>(status_idx));
+        asc_min(smin0, smin0, smin1, mask_b16);
+        asc_reduce_min(smin0, smin0, mask_b16);
+        asc_storealign_1st(status, smin0, static_cast<int32_t>(status_idx));
     }
 }
 
@@ -2264,10 +2283,11 @@ __simd_vf__ inline void vf_combine_reduce_rms_sentinel_f32(
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
     vector_bfloat16_t zero_bf16;
     asc_duplicate_scalar(zero_bf16, 0);
-    vector_uint16_t smax0, smax1;
+    vector_uint16_t sentinel_vec, smin0, smin1;
     if constexpr (kCheckSentinel) {
-        asc_duplicate_scalar(smax0, uint16_t{0});
-        asc_duplicate_scalar(smax1, uint16_t{0});
+        asc_duplicate_scalar(sentinel_vec, kCombineSentinelBF16);
+        asc_duplicate_scalar(smin0, uint16_t{0xffffu});
+        asc_duplicate_scalar(smin1, uint16_t{0xffffu});
     }
     vector_float square_sum;
     asc_duplicate_scalar(square_sum, 0.0f);
@@ -2275,21 +2295,21 @@ __simd_vf__ inline void vf_combine_reduce_rms_sentinel_f32(
     if constexpr (kCheckSentinel && kCheck512BOnly) {
         for (uint32_t ch = 0; ch < num_channels; ch += 2 * kNumChannelsPerVector) {
             combine_reduce_rms_sentinel_f32_vec<kHasShared, false>(
-                inputs, sum_f32_ptr, ch, num_routed, num_channels, zero_bf16, smax0, smax1, square_sum);
+                inputs, sum_f32_ptr, ch, num_routed, num_channels, zero_bf16, sentinel_vec, smin0, smin1, square_sum);
             combine_reduce_rms_sentinel_f32_vec<kHasShared, true>(
-                inputs, sum_f32_ptr, ch + kNumChannelsPerVector, num_routed, num_channels, zero_bf16, smax0, smax1, square_sum);
+                inputs, sum_f32_ptr, ch + kNumChannelsPerVector, num_routed, num_channels, zero_bf16, sentinel_vec, smin0, smin1, square_sum);
         }
     } else {
         for (uint32_t ch = 0; ch < num_channels; ch += kNumChannelsPerVector) {
             combine_reduce_rms_sentinel_f32_vec<kHasShared, kCheckSentinel>(
-                inputs, sum_f32_ptr, ch, num_routed, num_channels, zero_bf16, smax0, smax1, square_sum);
+                inputs, sum_f32_ptr, ch, num_routed, num_channels, zero_bf16, sentinel_vec, smin0, smin1, square_sum);
         }
     }
     asc_storealign(row_square_sum, square_sum, mask_b32);
     if constexpr (kCheckSentinel) {
-        asc_max(smax0, smax0, smax1, mask_b16);
-        asc_reduce_max(smax0, smax0, mask_b16);
-        asc_storealign_1st(status, smax0, 0);
+        asc_min(smin0, smin0, smin1, mask_b16);
+        asc_reduce_min(smin0, smin0, mask_b16);
+        asc_storealign_1st(status, smin0, 0);
     }
 }
 
@@ -2343,8 +2363,9 @@ __simd_callee__ inline void combine_reduce_routed_only_sentinel_f32_vec(
     uint32_t num_routed,
     uint32_t num_channels,
     const vector_bfloat16_t& zero_bf16,
-    vector_uint16_t& smax0,
-    vector_uint16_t& smax1) {
+    const vector_uint16_t& sentinel_vec,
+    vector_uint16_t& smin0,
+    vector_uint16_t& smin1) {
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
     const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
@@ -2354,7 +2375,9 @@ __simd_callee__ inline void combine_reduce_routed_only_sentinel_f32_vec(
         vector_bfloat16_t first;
         asc_loadalign_postupdate(first, input_ptr, num_channels);
         if constexpr (kCheckSentinel) {
-            asc_max(smax0, smax0, reinterpret_cast<vector_uint16_t&>(first), mask_b16);
+            vector_uint16_t sdiff;
+            asc_xor(sdiff, reinterpret_cast<vector_uint16_t&>(first), sentinel_vec, mask_b16);
+            asc_min(smin0, smin0, sdiff, mask_b16);
         }
         asc_intlv(reinterpret_cast<vector_bfloat16_t&>(sum0),
                   reinterpret_cast<vector_bfloat16_t&>(sum1), zero_bf16, first);
@@ -2365,8 +2388,11 @@ __simd_callee__ inline void combine_reduce_routed_only_sentinel_f32_vec(
             asc_loadalign_postupdate(va, input_ptr, num_channels);
             asc_loadalign_postupdate(vb, input_ptr, num_channels);
             if constexpr (kCheckSentinel) {
-                asc_max(smax1, smax1, reinterpret_cast<vector_uint16_t&>(va), mask_b16);
-                asc_max(smax0, smax0, reinterpret_cast<vector_uint16_t&>(vb), mask_b16);
+                vector_uint16_t sdiff_a, sdiff_b;
+                asc_xor(sdiff_a, reinterpret_cast<vector_uint16_t&>(va), sentinel_vec, mask_b16);
+                asc_xor(sdiff_b, reinterpret_cast<vector_uint16_t&>(vb), sentinel_vec, mask_b16);
+                asc_min(smin1, smin1, sdiff_a, mask_b16);
+                asc_min(smin0, smin0, sdiff_b, mask_b16);
             }
             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(f0),
                       reinterpret_cast<vector_bfloat16_t&>(f1), zero_bf16, va);
@@ -2382,7 +2408,9 @@ __simd_callee__ inline void combine_reduce_routed_only_sentinel_f32_vec(
             vector_float v0, v1;
             asc_loadalign_postupdate(v, input_ptr, num_channels);
             if constexpr (kCheckSentinel) {
-                asc_max(smax1, smax1, reinterpret_cast<vector_uint16_t&>(v), mask_b16);
+                vector_uint16_t sdiff;
+                asc_xor(sdiff, reinterpret_cast<vector_uint16_t&>(v), sentinel_vec, mask_b16);
+                asc_min(smin1, smin1, sdiff, mask_b16);
             }
             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(v0),
                       reinterpret_cast<vector_bfloat16_t&>(v1), zero_bf16, v);
@@ -2409,26 +2437,27 @@ __simd_vf__ inline void vf_combine_reduce_routed_only_sentinel_f32_half(
     const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
     vector_bfloat16_t zero_bf16;
     asc_duplicate_scalar(zero_bf16, 0);
-    vector_uint16_t smax0, smax1;
-    asc_duplicate_scalar(smax0, uint16_t{0});
-    asc_duplicate_scalar(smax1, uint16_t{0});
+    vector_uint16_t sentinel_vec, smin0, smin1;
+    asc_duplicate_scalar(sentinel_vec, kCombineSentinelBF16);
+    asc_duplicate_scalar(smin0, uint16_t{0xffffu});
+    asc_duplicate_scalar(smin1, uint16_t{0xffffu});
     auto sum_ptr = sum_f32;
     if constexpr (kCheck512BOnly) {
         for (uint32_t channel_idx = 0; channel_idx < num_channels; channel_idx += 2 * kNumChannelsPerVector) {
             combine_reduce_routed_only_sentinel_f32_vec<false>(
-                inputs, sum_ptr, channel_idx, num_routed, num_channels, zero_bf16, smax0, smax1);
+                inputs, sum_ptr, channel_idx, num_routed, num_channels, zero_bf16, sentinel_vec, smin0, smin1);
             combine_reduce_routed_only_sentinel_f32_vec<true>(
-                inputs, sum_ptr, channel_idx + kNumChannelsPerVector, num_routed, num_channels, zero_bf16, smax0, smax1);
+                inputs, sum_ptr, channel_idx + kNumChannelsPerVector, num_routed, num_channels, zero_bf16, sentinel_vec, smin0, smin1);
         }
     } else {
         for (uint32_t channel_idx = 0; channel_idx < num_channels; channel_idx += kNumChannelsPerVector) {
             combine_reduce_routed_only_sentinel_f32_vec<true>(
-                inputs, sum_ptr, channel_idx, num_routed, num_channels, zero_bf16, smax0, smax1);
+                inputs, sum_ptr, channel_idx, num_routed, num_channels, zero_bf16, sentinel_vec, smin0, smin1);
         }
     }
-    asc_max(smax0, smax0, smax1, mask_b16);
-    asc_reduce_max(smax0, smax0, mask_b16);
-    asc_storealign_1st(status, smax0, static_cast<int32_t>(status_idx));
+    asc_min(smin0, smin0, smin1, mask_b16);
+    asc_reduce_min(smin0, smin0, mask_b16);
+    asc_storealign_1st(status, smin0, static_cast<int32_t>(status_idx));
 }
 
 template <uint32_t kHidden>
@@ -2550,9 +2579,10 @@ __simd_vf__ inline void vf_combine_reduce_rms_sentinel(
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
     vector_bfloat16_t zero_bf16;
     asc_duplicate_scalar(zero_bf16, 0);
-    vector_uint16_t smax0, smax1;
-    asc_duplicate_scalar(smax0, uint16_t{0});
-    asc_duplicate_scalar(smax1, uint16_t{0});
+    vector_uint16_t sentinel_vec, smin0, smin1;
+    asc_duplicate_scalar(sentinel_vec, kCombineSentinelBF16);
+    asc_duplicate_scalar(smin0, uint16_t{0xffffu});
+    asc_duplicate_scalar(smin1, uint16_t{0xffffu});
     vector_float square_sum;
     asc_duplicate_scalar(square_sum, 0.0f);
     auto output_ptr = output;
@@ -2562,18 +2592,23 @@ __simd_vf__ inline void vf_combine_reduce_rms_sentinel(
         auto input_ptr = inputs + channel_idx;
         if (num_routed > 0) {
             vector_bfloat16_t first;
+            vector_uint16_t sdiff;
             asc_loadalign_postupdate(first, input_ptr, num_channels);
-            asc_max(smax0, smax0, reinterpret_cast<vector_uint16_t&>(first), mask_b16);
+            asc_xor(sdiff, reinterpret_cast<vector_uint16_t&>(first), sentinel_vec, mask_b16);
+            asc_min(smin0, smin0, sdiff, mask_b16);
             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(sum0),
                       reinterpret_cast<vector_bfloat16_t&>(sum1), zero_bf16, first);
             uint32_t r = 1;
             for (; r + 1 < num_routed; r += 2) {
                 vector_bfloat16_t va, vb;
                 vector_float f0, f1, g0, g1;
+                vector_uint16_t sdiff_a, sdiff_b;
                 asc_loadalign_postupdate(va, input_ptr, num_channels);
                 asc_loadalign_postupdate(vb, input_ptr, num_channels);
-                asc_max(smax1, smax1, reinterpret_cast<vector_uint16_t&>(va), mask_b16);
-                asc_max(smax0, smax0, reinterpret_cast<vector_uint16_t&>(vb), mask_b16);
+                asc_xor(sdiff_a, reinterpret_cast<vector_uint16_t&>(va), sentinel_vec, mask_b16);
+                asc_xor(sdiff_b, reinterpret_cast<vector_uint16_t&>(vb), sentinel_vec, mask_b16);
+                asc_min(smin1, smin1, sdiff_a, mask_b16);
+                asc_min(smin0, smin0, sdiff_b, mask_b16);
                 asc_intlv(reinterpret_cast<vector_bfloat16_t&>(f0),
                           reinterpret_cast<vector_bfloat16_t&>(f1), zero_bf16, va);
                 asc_intlv(reinterpret_cast<vector_bfloat16_t&>(g0),
@@ -2586,8 +2621,10 @@ __simd_vf__ inline void vf_combine_reduce_rms_sentinel(
             if (r < num_routed) {
                 vector_bfloat16_t v;
                 vector_float v0, v1;
+                vector_uint16_t sdiff_r;
                 asc_loadalign_postupdate(v, input_ptr, num_channels);
-                asc_max(smax1, smax1, reinterpret_cast<vector_uint16_t&>(v), mask_b16);
+                asc_xor(sdiff_r, reinterpret_cast<vector_uint16_t&>(v), sentinel_vec, mask_b16);
+                asc_min(smin1, smin1, sdiff_r, mask_b16);
                 asc_intlv(reinterpret_cast<vector_bfloat16_t&>(v0),
                           reinterpret_cast<vector_bfloat16_t&>(v1), zero_bf16, v);
                 asc_add(sum0, sum0, v0, mask_b32);
@@ -2621,9 +2658,9 @@ __simd_vf__ inline void vf_combine_reduce_rms_sentinel(
         asc_add(square_sum, square_sum, sum1, mask_b32);
     }
     asc_storealign(row_square_sum, square_sum, mask_b32);
-    asc_max(smax0, smax0, smax1, mask_b16);
-    asc_reduce_max(smax0, smax0, mask_b16);
-    asc_storealign_1st(status, smax0, 0);
+    asc_min(smin0, smin0, smin1, mask_b16);
+    asc_reduce_min(smin0, smin0, mask_b16);
+    asc_storealign_1st(status, smin0, 0);
 }
 
 template <bool kCheckSentinel, bool kAllRoutesValid>
@@ -2634,7 +2671,8 @@ __simd_callee__ inline void accumulate_sglang_route_sentinel(
     uint32_t num_channels,
     float weight,
     const vector_bfloat16_t& zero_bf16,
-    vector_uint16_t& sentinel_max,
+    const vector_uint16_t& sentinel_vec,
+    vector_uint16_t& sentinel_min,
     vector_float& sum0,
     vector_float& sum1) {
     if constexpr (!kAllRoutesValid) {
@@ -2648,7 +2686,9 @@ __simd_callee__ inline void accumulate_sglang_route_sentinel(
     vector_float value0, value1;
     asc_loadalign_postupdate(value, input, num_channels);
     if constexpr (kCheckSentinel) {
-        asc_max(sentinel_max, sentinel_max, reinterpret_cast<vector_uint16_t&>(value), mask_b16);
+        vector_uint16_t sdiff;
+        asc_xor(sdiff, reinterpret_cast<vector_uint16_t&>(value), sentinel_vec, mask_b16);
+        asc_min(sentinel_min, sentinel_min, sdiff, mask_b16);
     }
     asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0),
               reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
@@ -2666,8 +2706,9 @@ __simd_callee__ inline void combine_reduce_sentinel_vec(
     uint32_t num_routed,
     uint32_t num_channels,
     const vector_bfloat16_t& zero_bf16,
-    vector_uint16_t& sentinel_max0,
-    vector_uint16_t& sentinel_max1,
+    const vector_uint16_t& sentinel_vec,
+    vector_uint16_t& sentinel_min0,
+    vector_uint16_t& sentinel_min1,
     RouteWeights... route_weights) {
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
     const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
@@ -2679,20 +2720,18 @@ __simd_callee__ inline void combine_reduce_sentinel_vec(
         asc_duplicate_scalar(sum1, 0.0f);
         uint32_t row = 0;
         (accumulate_sglang_route_sentinel<kCheckSentinel, kAllRoutesValid>(
-             input_ptr, row++, num_routed, num_channels, route_weights, zero_bf16, sentinel_max0, sum0, sum1),
+             input_ptr, row++, num_routed, num_channels, route_weights, zero_bf16, sentinel_vec, sentinel_min0, sum0, sum1),
          ...);
-        vector_bfloat16_t rounded0, rounded1;
-        asc_float2bfloat16_rn(rounded0, sum0, mask_b32, ASC_POSITION_EVEN);
-        asc_float2bfloat16_rn(rounded1, sum1, mask_b32, ASC_POSITION_EVEN);
-        asc_bfloat162float(sum0, rounded0, mask_b16, ASC_POSITION_EVEN);
-        asc_bfloat162float(sum1, rounded1, mask_b16, ASC_POSITION_EVEN);
+        // BUG-15a: Keep routed_sum in FP32 through scaling + shared add; round to BF16 only once at final store.
         asc_mul_scalar(sum0, sum0, kSGLangRoutedScale, mask_b32);
         asc_mul_scalar(sum1, sum1, kSGLangRoutedScale, mask_b32);
     } else if (num_routed > 0) {
         vector_bfloat16_t first;
         asc_loadalign_postupdate(first, input_ptr, num_channels);
         if constexpr (kCheckSentinel) {
-            asc_max(sentinel_max0, sentinel_max0, reinterpret_cast<vector_uint16_t&>(first), mask_b16);
+            vector_uint16_t sdiff;
+            asc_xor(sdiff, reinterpret_cast<vector_uint16_t&>(first), sentinel_vec, mask_b16);
+            asc_min(sentinel_min0, sentinel_min0, sdiff, mask_b16);
         }
         asc_intlv(reinterpret_cast<vector_bfloat16_t&>(sum0),
                   reinterpret_cast<vector_bfloat16_t&>(sum1), zero_bf16, first);
@@ -2703,8 +2742,11 @@ __simd_callee__ inline void combine_reduce_sentinel_vec(
             asc_loadalign_postupdate(va, input_ptr, num_channels);
             asc_loadalign_postupdate(vb, input_ptr, num_channels);
             if constexpr (kCheckSentinel) {
-                asc_max(sentinel_max1, sentinel_max1, reinterpret_cast<vector_uint16_t&>(va), mask_b16);
-                asc_max(sentinel_max0, sentinel_max0, reinterpret_cast<vector_uint16_t&>(vb), mask_b16);
+                vector_uint16_t sdiff_a, sdiff_b;
+                asc_xor(sdiff_a, reinterpret_cast<vector_uint16_t&>(va), sentinel_vec, mask_b16);
+                asc_xor(sdiff_b, reinterpret_cast<vector_uint16_t&>(vb), sentinel_vec, mask_b16);
+                asc_min(sentinel_min1, sentinel_min1, sdiff_a, mask_b16);
+                asc_min(sentinel_min0, sentinel_min0, sdiff_b, mask_b16);
             }
             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(f0),
                       reinterpret_cast<vector_bfloat16_t&>(f1), zero_bf16, va);
@@ -2720,7 +2762,9 @@ __simd_callee__ inline void combine_reduce_sentinel_vec(
             vector_float value0, value1;
             asc_loadalign_postupdate(value, input_ptr, num_channels);
             if constexpr (kCheckSentinel) {
-                asc_max(sentinel_max1, sentinel_max1, reinterpret_cast<vector_uint16_t&>(value), mask_b16);
+                vector_uint16_t sdiff;
+                asc_xor(sdiff, reinterpret_cast<vector_uint16_t&>(value), sentinel_vec, mask_b16);
+                asc_min(sentinel_min1, sentinel_min1, sdiff, mask_b16);
             }
             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0),
                       reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
@@ -2762,26 +2806,27 @@ __simd_vf__ inline void vf_combine_reduce_sentinel(
     const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
     vector_bfloat16_t zero_bf16;
     asc_duplicate_scalar(zero_bf16, 0);
-    vector_uint16_t sentinel_max0, sentinel_max1;
-    asc_duplicate_scalar(sentinel_max0, uint16_t{0});
-    asc_duplicate_scalar(sentinel_max1, uint16_t{0});
+    vector_uint16_t sentinel_vec, sentinel_min0, sentinel_min1;
+    asc_duplicate_scalar(sentinel_vec, kCombineSentinelBF16);
+    asc_duplicate_scalar(sentinel_min0, uint16_t{0xffffu});
+    asc_duplicate_scalar(sentinel_min1, uint16_t{0xffffu});
     auto output_ptr = output;
     if constexpr (kCheck512BOnly) {
         for (uint32_t ch = 0; ch < num_channels; ch += 2 * kNumChannelsPerVector) {
             combine_reduce_sentinel_vec<kHasShared, false, kAllRoutesValid>(
-                inputs, output_ptr, ch, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1, route_weights...);
+                inputs, output_ptr, ch, num_routed, num_channels, zero_bf16, sentinel_vec, sentinel_min0, sentinel_min1, route_weights...);
             combine_reduce_sentinel_vec<kHasShared, true, kAllRoutesValid>(
-                inputs, output_ptr, ch + kNumChannelsPerVector, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1, route_weights...);
+                inputs, output_ptr, ch + kNumChannelsPerVector, num_routed, num_channels, zero_bf16, sentinel_vec, sentinel_min0, sentinel_min1, route_weights...);
         }
     } else {
         for (uint32_t ch = 0; ch < num_channels; ch += kNumChannelsPerVector) {
             combine_reduce_sentinel_vec<kHasShared, true, kAllRoutesValid>(
-                inputs, output_ptr, ch, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1, route_weights...);
+                inputs, output_ptr, ch, num_routed, num_channels, zero_bf16, sentinel_vec, sentinel_min0, sentinel_min1, route_weights...);
         }
     }
-    asc_max(sentinel_max0, sentinel_max0, sentinel_max1, mask_b16);
-    asc_reduce_max(sentinel_max0, sentinel_max0, mask_b16);
-    asc_storealign_1st(status, sentinel_max0, static_cast<int32_t>(status_idx));
+    asc_min(sentinel_min0, sentinel_min0, sentinel_min1, mask_b16);
+    asc_reduce_min(sentinel_min0, sentinel_min0, mask_b16);
+    asc_storealign_1st(status, sentinel_min0, static_cast<int32_t>(status_idx));
 }
 
 struct CombineReduceState {
@@ -3222,7 +3267,7 @@ __aicore__ inline bool advance_combine_reduce(
                 wait<PIPE_V, PIPE_S>(kSentinelChecked, s);
                 wait<PIPE_V, PIPE_MTE3>(kReduceOutputFull, s);
                 auto& item = pending.items[idx];
-                if (sentinel_status[s] != kCombineSentinelBF16) {
+                if (sentinel_status[s] != kCombineSentinelHitStatus) {
                     copy_ub_to_gm(output + static_cast<uint64_t>(item.tok) * kConfig.hidden + item.ch_idx,
                                   ub_reduce_inputs[s].ptr(), 1, item.ch_len, static_cast<uint64_t>(item.ch_len) * sizeof(bfloat16_t),
                                   asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
@@ -3622,7 +3667,7 @@ __aicore__ inline bool advance_combine_reduce(
                 notify<PIPE_V, PIPE_S>(kSentinelChecked, 0);
                 wait<PIPE_V, PIPE_S>(kSentinelChecked, 0);
                 const auto st_ptr = reinterpret_cast<__ubuf__ volatile uint16_t*>(ub_sentinel_status);
-                sentinel_hit = (st_ptr[0] == kCombineSentinelBF16 || st_ptr[1] == kCombineSentinelBF16);
+                sentinel_hit = (st_ptr[0] == kCombineSentinelHitStatus || st_ptr[1] == kCombineSentinelHitStatus);
             } else {
                 const auto ub_inputs = ub_reduce_inputs[0].ptr();
                 uint32_t num_routed = 0;
@@ -3660,7 +3705,7 @@ __aicore__ inline bool advance_combine_reduce(
                 notify<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, 0);
                 notify<PIPE_V, PIPE_S>(kSentinelChecked, 0);
                 wait<PIPE_V, PIPE_S>(kSentinelChecked, 0);
-                sentinel_hit = (reinterpret_cast<__ubuf__ volatile uint16_t*>(ub_sentinel_status)[0] == kCombineSentinelBF16);
+                sentinel_hit = (reinterpret_cast<__ubuf__ volatile uint16_t*>(ub_sentinel_status)[0] == kCombineSentinelHitStatus);
             }
             if (sentinel_hit) {
                 TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvRedTokenVecRmsEnd, token_idx, 1u, 0u);
@@ -3731,7 +3776,7 @@ __aicore__ inline bool advance_combine_reduce(
                 notify<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, 0);
                 notify<PIPE_V, PIPE_S>(kSentinelChecked, 0);
                 wait<PIPE_V, PIPE_S>(kSentinelChecked, 0);
-                if (reinterpret_cast<__ubuf__ volatile uint16_t*>(ub_sentinel_status)[0] == kCombineSentinelBF16) {
+                if (reinterpret_cast<__ubuf__ volatile uint16_t*>(ub_sentinel_status)[0] == kCombineSentinelHitStatus) {
                     notify<PIPE_MTE3, PIPE_V>(kOutputRowEmpty);
                     state.token_idx = next_token_idx;
                     return false;
@@ -3783,7 +3828,7 @@ __aicore__ inline bool advance_combine_reduce(
                     const auto sentinel_status = reinterpret_cast<__ubuf__ volatile uint16_t*>(ub_sentinel_status);
                     bool ready = true;
                     for (uint32_t r = 0; r < num_inputs; ++r) {
-                        ready = ready && (sentinel_status[r] != kCombineSentinelBF16);
+                        ready = ready && (sentinel_status[r] != kCombineSentinelHitStatus);
                     }
                     if (!ready) {
                         if constexpr (kHasRMSNorm) {
@@ -4152,7 +4197,7 @@ __aicore__ inline void combine_reduce_final(
                 notify<PIPE_V, PIPE_S>(kSentinelChecked, 0);
                 wait<PIPE_V, PIPE_S>(kSentinelChecked, 0);
                 const auto st_ptr = reinterpret_cast<__ubuf__ volatile uint16_t*>(ub_sentinel_status.ptr());
-                if (st_ptr[0] == kCombineSentinelBF16 || st_ptr[1] == kCombineSentinelBF16) {
+                if (st_ptr[0] == kCombineSentinelHitStatus || st_ptr[1] == kCombineSentinelHitStatus) {
                     TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvRedTokenVecRmsEnd, tok, 1u, 0u);
                     return false;
                 }
@@ -4319,7 +4364,7 @@ __aicore__ inline void combine_reduce_final(
                                         notify<PIPE_V, PIPE_S>(kSentinelChecked, 0);
                                         wait<PIPE_V, PIPE_S>(kSentinelChecked, 0);
                                         const auto st_ptr = reinterpret_cast<__ubuf__ volatile uint16_t*>(ub_sentinel_status.ptr());
-                                        if (st_ptr[0] != kCombineSentinelBF16 && st_ptr[1] != kCombineSentinelBF16) {
+                                        if (st_ptr[0] != kCombineSentinelHitStatus && st_ptr[1] != kCombineSentinelHitStatus) {
                                             pre_done_mask |= (1u << s);
                                         }
                                         TL_S4_PROF_EV(buffer, prof_raw, tl_mega_s4_prof::kEvRedPrereduceEnd, tok, s, (pre_done_mask >> s) & 1u);
@@ -5489,7 +5534,7 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
                         uint64_t pending_chunks = 0ull;
                         #pragma unroll
                         for (uint32_t c = 0u; c < kAiv0DispNumChunks; ++c) {
-                            if (pkt_u64[c * kU64PerChunk + (kU64PerChunk - 1u)] == kCombineSentinelU64) {
+                            if (pkt_u64[c * kU64PerChunk + (kU64PerChunk - 1u)] == kDispatchSentinelU64) {
                                 pending_chunks |= uint64_t{1} << c;
                             }
                         }
@@ -5509,7 +5554,7 @@ __aicore__ inline int32_t aiv0_init_and_metadata(
                                 wait<PIPE_MTE2, PIPE_S>(kDispatchPullProbe);
                                 for (uint64_t m = pending_chunks; m != 0ull; m &= m - 1ull) {
                                     const uint32_t c = static_cast<uint32_t>(asc_ffz(~m));
-                                    if (probe_u64[c * kU64PerBlock + (kU64PerBlock - 1u)] != kCombineSentinelU64) {
+                                    if (probe_u64[c * kU64PerBlock + (kU64PerBlock - 1u)] != kDispatchSentinelU64) {
                                         pending_chunks &= ~(uint64_t{1} << c);
                                     }
                                 }
@@ -6131,7 +6176,7 @@ __aicore__ inline void aiv1_reset_dispatch_bank(
     auto* sent_u64 = kUbDispatchSentinel.ptr();
     #pragma unroll
     for (uint32_t i = 0; i < kDataBlockBytes / sizeof(uint64_t); ++i) {
-        sent_u64[i] = kCombineSentinelU64;
+        sent_u64[i] = kDispatchSentinelU64;
     }
     asc_sync_data_barrier(DSB_UB);
     constexpr uint32_t kMaxBurstRows = 65535u / kDispatchNumChunks;
@@ -6667,7 +6712,7 @@ __aicore__ inline void aiv1_advance_dispatch_pull(
             uint64_t pending_chunks = 0ull;
             #pragma unroll
             for (uint32_t c = 0; c < kDispatchNumChunks; ++c) {
-                if (pkt_u64[c * kU64PerChunk + (kU64PerChunk - 1u)] == kCombineSentinelU64) {
+                if (pkt_u64[c * kU64PerChunk + (kU64PerChunk - 1u)] == kDispatchSentinelU64) {
                     pending_chunks |= uint64_t{1} << c;
                 }
             }
@@ -6688,7 +6733,7 @@ __aicore__ inline void aiv1_advance_dispatch_pull(
                     wait<PIPE_MTE2, PIPE_S>(kDispatchPullProbe);
                     for (uint64_t m = pending_chunks; m != 0ull; m &= m - 1ull) {
                         const uint32_t c = static_cast<uint32_t>(asc_ffz(~m));
-                        if (probe_u64[c * kU64PerBlock + (kU64PerBlock - 1u)] != kCombineSentinelU64) {
+                        if (probe_u64[c * kU64PerBlock + (kU64PerBlock - 1u)] != kDispatchSentinelU64) {
                             pending_chunks &= ~(uint64_t{1} << c);
                         }
                     }
