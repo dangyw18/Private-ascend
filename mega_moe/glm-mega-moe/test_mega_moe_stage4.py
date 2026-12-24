@@ -1026,7 +1026,7 @@ def worker(local_rank: int, args):
         print(f"[MEGA-MOE TEST] OVERALL STATUS: {'PASS' if not any_fail else 'FAIL'}", flush=True)
 
     if urma_mgr is not None:
-        urma_mgr.close()
+        urma_mgr.destroy()
     dist.barrier(group)
     dist.destroy_process_group()
     if any_fail and rank == 0:
