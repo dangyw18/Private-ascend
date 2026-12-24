@@ -20,6 +20,7 @@
 | `standalone_ops/mega_moe_stage4_comm.hpp` | 设备端 AIC / AIV0 / AIV1 通信、反量化、调度与归约核心实现（含 E2 Dispatch URMA、B3 16:48 首波协同与 Scalar `kDispatched`、V4 Metadata/Dispatch/PreReduce 优化、2-lane URMA Combine + 双缓冲 Sentinel） |
 | `standalone_ops/mega_moe_stage4_prof.hpp` | 可选编译期指令级 `get_sys_cnt()` 流水采集头（`enable_inst_prof=False` 时零开销完全裁剪） |
 | `standalone_ops/tl_urma_channels.cpp` | 零 PyTorch 依赖的独立 C++17 HCOMM UBC_CTP (URMA) 通道初始化动态库源码（首次调用自动编译并缓存） |
+| `glm_mega_moe_stage4_flow.mmd` | 源码对齐的 GLM Mega-MoE Stage 4 完整算子数据流与计算通信流程图（Mermaid 源文件，显式标注输入/中间/通信数据节点与核内角色分工） |
 
 ---
 
@@ -55,7 +56,265 @@
 
 ---
 
-## 三、核心 Python 接口与编译选项说明
+## 三、完整算子流程图（源码对齐）
+
+完整 Mermaid 源文件见 [`glm_mega_moe_stage4_flow.mmd`](glm_mega_moe_stage4_flow.mmd)。
+
+**图例（颜色与形状区分）**：
+- **浅黄色矩形（AIC Cube 计算）**：`32 AIC` 手排流水 4-GEMM（`Shared GEMM1/2`、`Routed Grouped GEMM1/2`）
+- **浅蓝色矩形（AIV Vector 计算）**：`32 AIV0` + `32 AIV1` 向量计算（SIMT 元数据、FP4→FP8 NZ 反量化、Clamp/SwiGLU+MXFP8 量化、Pre-Reduce、Final Reduce、RMSNorm / SGLang Post-Scale）
+- **浅红色矩形（AIV 跨卡通信）**：E2 选择性 Dispatch URMA Write、B3 自适应 `16:48` 首波协同 Dispatch Pull、2-Lane Combine URMA Write / UBMEM MTE Push
+- **浅青色双边矩形（核心数据缓冲与传输节点）**：对称 `ws_u8` 内的关键数据流节点（`fast_src_metadata`、`dispatch_urma_recv`、`r_l1_x/sf`、`sh_l2_x/sf`、`sh_out`、`r_l2_x/sf`、`r_out`、`comb_in`）
+- **浅灰色圆柱（静态权重）**：HBM 权重张量（`w1_nz/sf`, `w2_nz/sf`, `sh_w1_nz/sf`, `sh_w2_nz/sf`, `rms_weight`）
+- **浅褐色虚线六边形（无锁同步与清理）**：4 分片 `Scalar kDispatched` 发布、`aic_cleanup` 与 Epoch 推进
+- **白色 / 浅绿色圆角矩形**：外部逻辑输入与最终输出张量
+
+```mermaid
+flowchart TB
+    subgraph INPUT["INPUT · Per-Rank Symmetric Workspace (ws_u8) & External Args"]
+        direction LR
+        IN_X(["Local Input Activation · ws_u8<br/>in_x [T_max, H] FP8 E4M3<br/>in_x_sf [T_max, H/64] UINT16 (Row-Major)"])
+        IN_TK(["Router Top-K · ws_u8<br/>topk_idx [T_max, K] INT64<br/>topk_weights [T_max, K] FP32"])
+        IN_COMM(["Comm & Runtime Controls<br/>peer_offsets [R] INT64 · urma_channels_addr INT64<br/>num_tokens(T), rank_idx, activation_clamp, rms_eps"])
+    end
+
+    subgraph DISPATCH["0 · Metadata Exchange + E2 Selective Dispatch URMA + B3 Adaptive 16:48 Dispatch"]
+        direction TB
+
+        subgraph DISP_UPPER["0A · Parallel Front-End: SIMT Metadata (AIV0) & Zero-Wait E2 URMA Send (AIV1)"]
+            direction LR
+
+            subgraph META_LANE["AIV0 · 512-Thread SIMT Metadata"]
+                direction TB
+                M_BUILD["AIV0 · build_metadata_vf (V4)<br/>UB compact hit table ub_hit_pack<br/>Peer store expert_recv_count + fast_src_metadata<br/>2-Warp prefix sum → expert_src_m_end"]
+                BUF_META[["Dispatch Metadata & Stats · ws_u8<br/>fast_src_metadata [2, E, fast_slots] UINT64<br/>expert_src_m_end [E_local, R] UINT32<br/>routed_m_block_count [1] UINT32 · cum_stats [E_local] INT32"]]
+                M_BUILD --> BUF_META
+            end
+
+            subgraph E2_LANE["AIV1 · E2 Early Dispatch URMA (Zero Metadata Wait)"]
+                direction TB
+                D_URMA_TX["AIV1 COMM · E2 Selective Dispatch URMA Write<br/>Scans local topk_idx at t≈2us for remote E0/E1 (local_expert = 0, 1)<br/>Packs in_x(7168B) + in_x_sf(224B) → 7680B row<br/>2-Lane HCOMM UBC_CTP async write"]
+                BUF_DISP_URMA[["Dispatch URMA Recv Buffer · Peer ws_u8<br/>dispatch_urma_recv [3 banks, R, T_max, 7680B] UINT8<br/>512B-chunk 0xFF Sentinel arrival check"]]
+                D_URMA_TX --> BUF_DISP_URMA
+            end
+        end
+
+        D_PULL["AIV1 COMM (+ B3 Coop AIV0 16:48 on Blk 0..1 when 37 ≤ T ≤ 108)<br/>Remote E0/E1: local unpack from dispatch_urma_recv (zero cross-node pull)<br/>E2..E8 & Intra-Node: UBMEM MTE Pull from peer in_x / in_x_sf<br/>Deferred routed_topk_w & routed_src_meta staging"]
+
+        BUF_R_L1[["Dispatch Output · Routed L1 Ring Buffer (ws_u8)<br/>r_l1_x [RING_ROWS, H] FP8 E4M3 · r_l1_sf [RING_ROWS, H/64] UINT16<br/>routed_topk_w [N_full] FP32 · routed_src_meta [N_full] UINT32"]]
+
+        SIG_DISP{{"Sync · Scalar kDispatched (B3)<br/>progress.blocks[kDispatched] 4-shard atomic<br/>PIPE_MTE3→PIPE_S + DSB_DDR + asc_atomic_add"}}
+
+        BUF_META --> D_PULL
+        BUF_DISP_URMA --> D_PULL
+        D_PULL --> BUF_R_L1 --> SIG_DISP
+    end
+
+    subgraph MK["1–2 · Persistent MixedKernel (32 AIC + 64 AIV, Zero Wave Barrier, take_linear_task)"]
+        direction LR
+
+        subgraph SHARED["1 · Shared Expert Branch (Local Path · Zero Dispatch Wait)"]
+            direction TB
+            W_SH1[("Shared W1 Weights · HBM<br/>sh_w1_nz [SH_N1_blks, 256, H] FP8<br/>sh_w1_sf [SH_N1_blks, H/64, 256] UINT16")]
+            SH_G1["AIC · Shared GEMM1 (FP8 × FP8)<br/>in_x × sh_w1_nz (M128/M256 dual-shape)<br/>L0C → AIV1 ub_accum [2, 128, 256] BF16"]
+            SH_EPI["AIV1 · Shared L1 Epilogue (T.SimdVF)<br/>Hard/Soft Clamp → SwiGLU → 1×32 MXFP8 Quant<br/>(in-place UB, 4-way pipelined SFU)"]
+            BUF_SH_L2[["Shared L1→L2 Intermediate · ws_u8<br/>sh_l2_x [T_pad, SI] FP8 E4M3<br/>sh_l2_sf [SH_M_blks, SI/64, 256] UINT16<br/>Publish kLinear1Ready"]]
+            W_SH2[("Shared W2 Weights · HBM<br/>sh_w2_nz [N2_blks, 256, SI] FP8<br/>sh_w2_sf [N2_blks, SI/64, 256] UINT16")]
+            SH_G2["AIC · Shared GEMM2 (FP8 × FP8)<br/>Waits kLinear1Ready · sh_l2_x × sh_w2_nz<br/>L0C → GM (NORMAL_FV)"]
+            BUF_SH_OUT[["Shared Expert Output · ws_u8<br/>sh_out [T_max, H] BF16<br/>Publish Shared kLinear2Ready"]]
+
+            W_SH1 --> SH_G1 --> SH_EPI --> BUF_SH_L2 --> SH_G2 --> BUF_SH_OUT
+            W_SH2 --> SH_G2
+        end
+
+        subgraph ROUTED["2 · Routed Expert Branch (Grouped M-Blocks + 48-Block Ring Reuse)"]
+            direction TB
+            W_R1[("Routed W1 Packed FP4 · HBM<br/>w1_nz [E_local·N1_blks, 256, H/2] INT8<br/>w1_sf [E_local·N1_blks, H/64, 256] UINT16")]
+            R_DQ1["AIV0 · FP4→FP8 NZ Dequant (L1)<br/>4-stage FP4 GM→UB + 2-stage NZ UB→l1b<br/>(offline +6 UE8M0 SF compensation)"]
+            R_G1["AIC · Routed Grouped GEMM1<br/>Prefetch SF/L1B → Wait kDispatched<br/>r_l1_x × l1b → AIV1 ub_accum BF16"]
+            R_EPI["AIV1 · Routed L1 Epilogue (T.SimdVF)<br/>Hard/Soft Clamp → SwiGLU<br/>→ mul routed_topk_w (if non-SGLang)<br/>→ 1×32 MXFP8 Quant (in-place UB)"]
+            BUF_R_L2[["Routed L1→L2 Ring Buffer · ws_u8<br/>r_l2_x [RING_ROWS, I] FP8 E4M3<br/>r_l2_sf [RING_BLKS, I/64, 256] UINT16<br/>Publish kLinear1Ready"]]
+            W_R2[("Routed W2 Packed FP4 · HBM<br/>w2_nz [E_local·N2_blks, 256, I/2] INT8<br/>w2_sf [E_local·N2_blks, I/64, 256] UINT16")]
+            R_DQ2["AIV0 · FP4→FP8 NZ Dequant (L2)<br/>4-stage FP4 GM→UB + 2-stage NZ UB→l1b"]
+            R_G2["AIC · Routed Grouped GEMM2<br/>Wait kLinear1Ready + Ring Out Credit<br/>r_l2_x × l1b → GM (NORMAL_FV)"]
+            BUF_R_OUT[["Routed L2 Output Ring · ws_u8<br/>r_out [RING_ROWS, H] BF16<br/>Publish kLinear2Ready (AIV1 MTE3)"]]
+
+            W_R1 --> R_DQ1 --> R_G1 --> R_EPI --> BUF_R_L2 --> R_G2 --> BUF_R_OUT
+            W_R2 --> R_DQ2 --> R_G2
+        end
+    end
+
+    subgraph COMBINE["3 · 2-Lane URMA Combine + Dual-Bank Sentinel + Pre-Reduce & Epilogue"]
+        direction TB
+        C_PUSH["AIV1 COMM · Combine Push (Overlapped with GEMM2)<br/>Reads r_out + routed_src_meta → target (dst_rank, tok, k)<br/>Inter-Node: 2-Lane HCOMM UBC_CTP URMA Write<br/>Intra-Node: UBMEM MTE Push · publishes kCombineSent & urma_rows"]
+
+        BUF_COMB_IN[["Combine Recv Buffer · Dual-Bank Sentinel (Source ws_u8)<br/>comb_in [2 banks, K, T_max, H] BF16<br/>Active bank = epoch & 1 · Zero-barrier 0xFF Sentinel arrival"]]
+
+        C_PRE["AIV0 · V4 Pre-Reduce (Optional, RMSNorm)<br/>While waiting for sh_out, pre-sums arrived K routed rows in UB"]
+
+        C_RED["AIV0 / AIV1 · Final Combine Reduce (FP32)<br/>Polls 0xFF Sentinel clear on comb_in[bank] + waits sh_out<br/>FP32 accumulate: sum(K routed) + sh_out<br/>Resets previous bank comb_in[bank^1] to 0xFF"]
+
+        W_RMS[("RMSNorm Weight · HBM<br/>rms_weight [H] BF16")]
+
+        C_RMS["AIV0 / AIV1 · Fused RMSNorm + BF16 Cast<br/>has_rms_norm=True (GLM Decode Default)<br/>Uses rms_weight [H] & rms_eps"]
+
+        C_SGL["AIV0 / AIV1 · SGLang Post-Scale + BF16 Cast<br/>has_rms_norm=False<br/>Deferred topk_weights & shared_routed_post_scale"]
+
+        CLEAN{{"AIC · aic_cleanup & Epoch Retire<br/>Wait AIV0/AIV1 kCleanupReady + inter-core sync<br/>Zero progress.blocks / routed_m_block_count · advance retired.epoch"}}
+
+        C_PUSH --> BUF_COMB_IN
+        BUF_COMB_IN -->|"ready K rows while waiting sh_out"| C_PRE --> C_RED
+        BUF_COMB_IN -->|"all K rows arrived"| C_RED
+        C_RED -->|"has_rms_norm=True"| C_RMS
+        W_RMS --> C_RMS
+        C_RED -->|"has_rms_norm=False"| C_SGL
+        C_RMS -.->|"kCleanupReady"| CLEAN
+        C_SGL -.->|"kCleanupReady"| CLEAN
+    end
+
+    subgraph OUTPUT["OUTPUT · Per-Rank Final Tensors"]
+        direction LR
+        OUT_Y(["Final MoE Output<br/>output [T_max, H] BF16<br/>(valid slice: output[:T])"])
+        OUT_STAT(["Runtime Statistics<br/>cum_stats [E_local] INT32<br/>urma_rows [32] INT32 (URMA mode)"])
+    end
+
+    IN_TK --> M_BUILD
+    IN_TK --> D_URMA_TX
+    IN_X --> D_URMA_TX
+    IN_X -.->|"Peer UBMEM MTE Pull (E2..E8 / Intra-Node)"| D_PULL
+    IN_X -->|"Local Direct Read (Zero Dispatch Wait)"| SH_G1
+    IN_COMM -.->|"peer_offsets & URMA Jetties"| D_URMA_TX
+    IN_COMM -.->|"peer_offsets"| D_PULL
+    IN_COMM -.->|"peer_offsets & URMA Jetties"| C_PUSH
+
+    BUF_R_L1 --> R_G1
+    BUF_R_L1 -.->|"routed_topk_w [N_full] FP32"| R_EPI
+    BUF_R_L1 -.->|"routed_src_meta [N_full] UINT32"| C_PUSH
+    SIG_DISP -.->|"wait kDispatched"| R_G1
+
+    BUF_R_OUT --> C_PUSH
+    BUF_SH_OUT -->|"wait Shared kLinear2Ready"| C_RED
+
+    C_RMS --> OUT_Y
+    C_SGL --> OUT_Y
+    BUF_META -.->|"E_local recv prefix"| OUT_STAT
+    C_PUSH -.->|"per-core URMA count"| OUT_STAT
+
+    SIG_DISP ~~~ W_SH1
+    SIG_DISP ~~~ W_R1
+
+    classDef io fill:#FFFFFF,stroke:#475569,stroke-width:1.6px,color:#0F172A
+    classDef data fill:#EFF8FF,stroke:#0284C7,stroke-width:1.6px,color:#0C4A6E
+    classDef comm fill:#FDE8E8,stroke:#DC2626,stroke-width:1.7px,color:#7F1D1D
+    classDef aic fill:#FFF1D6,stroke:#D97706,stroke-width:1.7px,color:#78350F
+    classDef aiv fill:#E8F0FF,stroke:#2563EB,stroke-width:1.5px,color:#1E3A8A
+    classDef weight fill:#F8FAFC,stroke:#64748B,stroke-width:1.3px,color:#334155
+    classDef sync fill:#F5F5F4,stroke:#78716C,stroke-width:1.4px,stroke-dasharray: 4 3,color:#44403C
+    classDef output fill:#F0FDF4,stroke:#16A34A,stroke-width:1.6px,color:#14532D
+
+    class IN_X,IN_TK,IN_COMM io
+    class BUF_META,BUF_DISP_URMA,BUF_R_L1,BUF_SH_L2,BUF_SH_OUT,BUF_R_L2,BUF_R_OUT,BUF_COMB_IN data
+    class D_URMA_TX,D_PULL,C_PUSH comm
+    class SH_G1,SH_G2,R_G1,R_G2 aic
+    class M_BUILD,SH_EPI,R_DQ1,R_EPI,R_DQ2,C_PRE,C_RED,C_RMS,C_SGL aiv
+    class W_SH1,W_SH2,W_R1,W_R2,W_RMS weight
+    class SIG_DISP,CLEAN sync
+    class OUT_Y,OUT_STAT output
+
+    style INPUT fill:#F8FAFC,stroke:#CBD5E1,stroke-width:1.2px
+    style DISPATCH fill:#FFF8F8,stroke:#FCA5A5,stroke-width:1.2px
+    style DISP_UPPER fill:#FFFFFF,stroke:#E2E8F0,stroke-width:1px
+    style META_LANE fill:#F8FAFF,stroke:#BFDBFE,stroke-width:1px
+    style E2_LANE fill:#FFF5F5,stroke:#FECACA,stroke-width:1px
+    style MK fill:#FFFFFF,stroke:#CBD5E1,stroke-width:1.4px
+    style SHARED fill:#F8FAFF,stroke:#93C5FD,stroke-width:1.1px
+    style ROUTED fill:#FFFBEB,stroke:#FCD34D,stroke-width:1.1px
+    style COMBINE fill:#FFF8F8,stroke:#FCA5A5,stroke-width:1.2px
+    style OUTPUT fill:#F0FDF4,stroke:#86EFAC,stroke-width:1.2px
+```
+
+---
+
+## 四、完整输入输出规格（Parameter Definitions & Shapes）
+
+### 符号约定（以 GLM-5 EP64 Decode 典型配置为例）
+
+| 符号 | 代码变量名 | 含义 | 典型值（EP64 `cap=96`） |
+| :--- | :--- | :--- | :--- |
+| `R` | `num_ranks` | EP 通信域总卡数（支持 `8 / 16 / 32 / 64`） | `64`（8 机 × 8 卡） |
+| `T` | `num_tokens` | 运行期本卡实际有效 Token 数（支持各 rank 异构，`1 ≤ T ≤ T_max`） | `4 ~ 96`（`T=96` 主规格） |
+| `T_max` | `num_max_tokens_per_rank` | 编译期单卡最大 Token 容量 `cap`（`low_latency=True` 时 `≤ 4096`） | `96`（或 `128`） |
+| `T_pad` | `PADDED_SH_ROWS` | Shared L2 激活对齐行数：`max(align(T_max, 256), 256)` | `256` |
+| `H` | `hidden` | 隐藏层维度（256 对齐） | `7168` |
+| `I` | `intermediate_hidden` | 单 Routed Expert 中间维度（Gate+Up 为 `2·I`，256 对齐） | `3072` |
+| `S` | `num_shared_experts` | 共享专家数量（支持 `0` 或 `≥ 1`） | `1` |
+| `SI` | `shared_intermediate_hidden` | 共享专家总中间维度 `S · I`（`S=0` 时占位取 `I`） | `3072` |
+| `E` / `E_local` | `num_experts` / `E_local` | 全局 / 单卡本地 Routed Expert 数（`E_local = E / R`） | `576` / `9` |
+| `K` | `num_topk` | 每 Token 激活的 Top-K 专家数 | `8` |
+| `BLOCK_M / N / K` | `BLOCK_M / N / K` | 硬件分块尺寸（`MAD_N = 128`, `STORE_BLOCK_M = 128`） | `256 / 256 / 256` |
+| `SF_H / SF_I / SF_SI` | `SF_H / SF_I / SF_SI` | MXFP8 UE8M0 缩放因子对数（`H/64`, `I/64`, `SI/64`，2 个 `uint8` 打包为 1 个 `uint16`） | `112 / 48 / 48` |
+| `N1_blks / N2_blks / SH_N1_blks` | `N1_BLKS / N2_BLKS / SH_N1_BLKS` | N 维分块数：`I/128`, `H/256`, `SI/128` | `24 / 28 / 24` |
+| `SH_M_blks` | `SH_M_BLKS` | Shared M-Block 数：`max(cdiv(T_max, 256), 1)` | `1` |
+| `RING_BLKS / RING_ROWS` | `RING_BLKS / RING_ROWS` | Routed Ring Buffer 块数与行数（`RING_ROWS = RING_BLKS * 256`） | `48` / `12288` |
+| `N_full` | `num_full_pool_rows` | 路由元数据最大行池（`num_max_m_blocks * 256`） | `393 × 256 = 100608` |
+| `B` | `K_NUM_AI_CORES` | 单卡 AI Core 核数（`32 AIC + 32 AIV0 + 32 AIV1`） | `32` |
+
+---
+
+### A. 端到端 Kernel 逻辑输入 / 输出参数表（每张卡 `r ∈ [0, R-1]`）
+
+> **说明**：
+> 1. 所有输入/输出参数名均与 `tilelang_mega_moe_stage4.py` 中的 `kern(...)` 签名及 `Stage4WorkspaceLayout.slice_views(ws_u8)` 视图名保持 **1:1 源码对齐**。
+> 2. `topk_idx` 与 `topk_weights` 由调用方在发射前直接写入对称缓冲区视图 `views["topk_idx"]` / `views["topk_weights"]`（位于 `ws_u8` 内部，不作为独立位置参数传入 `kern`）；`in_x` / `in_x_sf` 同样驻留在 `ws_u8` 内，同时以零拷贝视图参数传入 `kern`。
+> 3. 权重张量由 `transform_weights_stage4((w1_raw, w1_sf_raw), (w2_raw, w2_sf_raw))` 离线预处理生成：原始逻辑形状为 Routed `w1_raw [E_local, 2I, H/2] int8` + `w1_sf_raw [E_local, 2I, SF_H] uint16`、`w2_raw [E_local, H, I/2] int8` + `w2_sf_raw [E_local, H, SF_I] uint16`；Shared `sh_w1_raw [2SI, H] fp8` + `sh_w1_sf_raw [2SI, SF_H] uint16`、`sh_w2_raw [H, SI] fp8` + `sh_w2_sf_raw [H, SF_SI] uint16`。
+
+| 参数名称 | 方向 | 传参方式 | Shape | Dtype | 定义与排布说明 |
+| :--- | :---: | :---: | :--- | :---: | :--- |
+| `in_x` | **Input** | `kern` 参数（`ws_u8` 视图） | `(T_max, H)` | `float8_e4m3fn` | 本卡输入激活张量（Row-Major，1×32 MXFP8 量化，有效前 `T` 行） |
+| `in_x_sf` | **Input** | `kern` 参数（`ws_u8` 视图） | `(T_max, SF_H)` | `uint16` | 本卡输入激活 UE8M0 缩放因子（**原生 Row-Major `Major::K`**，零 SF 转置） |
+| `topk_idx` | **Input** | `ws_u8` 内部视图 | `(T_max, K)` | `int64` | 全局路由专家 ID（范围 `[0, E)`；`build_metadata_vf` 与 E2 Dispatch URMA 直接读取） |
+| `topk_weights` | **Input** | `ws_u8` 内部视图 | `(T_max, K)` | `float32` | Top-K 路由门控权重（默认在 Routed L1 SwiGLU 后乘；SGLang 模式下延后至 Combine 乘） |
+| `w1_nz` | **Input** | `kern` 参数 | `(E_local * N1_blks, 256, H // 2)` | `int8` | Routed Linear1 Packed FP4 权重（Gate/Up 按 `128` 交错 + NZ 分形，每字节 2 个 FP4） |
+| `w1_sf` | **Input** | `kern` 参数 | `(E_local * N1_blks, SF_H, 256)` | `uint16` | Routed Linear1 UE8M0 缩放因子（Gate/Up 交错 + 离线 `+6` 指数补偿） |
+| `w2_nz` | **Input** | `kern` 参数 | `(E_local * N2_blks, 256, I // 2)` | `int8` | Routed Linear2 Packed FP4 权重（NZ 分形） |
+| `w2_sf` | **Input** | `kern` 参数 | `(E_local * N2_blks, SF_I, 256)` | `uint16` | Routed Linear2 UE8M0 缩放因子（离线 `+6` 指数补偿） |
+| `sh_w1_nz` | **Input** | `kern` 参数 | `(SH_N1_blks, 256, H)` | `float8_e4m3fn` | Shared Expert Linear1 FP8 权重（Gate/Up 交错 + NZ 分形；`S=0` 时传占位张量） |
+| `sh_w1_sf` | **Input** | `kern` 参数 | `(SH_N1_blks, SF_H, 256)` | `uint16` | Shared Expert Linear1 UE8M0 缩放因子 |
+| `sh_w2_nz` | **Input** | `kern` 参数 | `(N2_blks, 256, SI)` | `float8_e4m3fn` | Shared Expert Linear2 FP8 权重（NZ 分形） |
+| `sh_w2_sf` | **Input** | `kern` 参数 | `(N2_blks, SF_SI, 256)` | `uint16` | Shared Expert Linear2 UE8M0 缩放因子 |
+| `rms_weight` | **Input** | `kern` 参数 | `(H,)` | `bfloat16` | 尾部融合 RMSNorm 权重（`has_rms_norm=True` 时生效；关闭时传占位张量） |
+| `num_tokens` | **Input** | Scalar | `Scalar` | `int32` | 运行期本卡有效 Token 数 `T`（`1 ≤ T ≤ T_max`），同时驱动 B3 `16:48` 运行期自适应门控 |
+| `rank_idx` | **Input** | Scalar | `Scalar` | `int32` | 当前卡全局编号 `r ∈ [0, R-1]` |
+| `activation_clamp` | **Input** | Scalar | `Scalar` | `float32` | 激活限幅阈值 `L`（`soft_clamp=True` 时须为有限正数，执行 `L·tanh(x/L)`） |
+| `rms_eps` | **Input** | Scalar | `Scalar` | `float32` | RMSNorm 数值稳定项 `ε`（如 `1e-6`） |
+| `output` | **Output** | `kern` 参数 | `(T_max, H)` | `bfloat16` | 本卡最终 MoE 输出（有效切片 `output[:T]`）：默认 `RMSNorm(∑ routed_k + sh_out)`，或 SGLang `post_scale` 语义 |
+| `cum_stats` | **Output** | `kern` 参数 | `(E_local,)` | `int32` | 本卡各本地专家累计接收 Token 数前缀统计（`build_metadata_vf` 写出） |
+| `urma_rows` | **Output** | `kern` 参数（仅 `combine_urma=True`） | `(32,)` | `int32` | 各 `AIV1` 核经 URMA 通道实际发送的 Combine 行数统计（用于验证跨机 URMA 流量） |
+
+---
+
+### B. 对称 Workspace (`ws_u8`)、跨卡通信缓冲区与内部中间视图参数表
+
+| 参数 / 区域名称 | 所属阶段 | 形态 | Shape / 大小 | Dtype | 定义与通信协议说明 |
+| :--- | :---: | :---: | :--- | :---: | :--- |
+| `ws_u8` | 全阶段 | `kern` 参数（HCCL `SymmBuffer`） | `(WS_BYTES,)` | `uint8` | 单卡对称 HBM 缓冲区（2 MB 对齐；EP64 `cap=96`: E0=`339.7 MB`, E2=`482.3 MB`） |
+| `peer_offsets` | Phase 0 / 3 | `kern` 参数 | `(R,)` | `int64` | 指向全部 `R` 张卡对称 `ws_u8` 的地址偏移表，用于 UBMEM P2P 跨卡访存 |
+| `urma_channels_addr` | Phase 0 / 3 | Scalar（仅 `combine_urma=True`） | `Scalar` | `int64` | 设备侧 2-Lane HCOMM UBC_CTP (URMA) 通道句柄表地址（由 `UrmaChannelManager` 创建） |
+| `dispatch_urma_send` / `dispatch_urma_recv` | Phase 0（E2） | `ws_u8` 内部区域（`dispatch_urma=True`） | `(T_max, 7680B)` / `(3, R, T_max, 7680B)` | `uint8` | E2 选择性 Dispatch URMA 发送打包区与 **3-Bank 轮转接收区**；每行 `512B` 对齐打包 `in_x(7168B)+in_x_sf(224B)`，采用 512B chunk `0xFF` Sentinel 检测到达 |
+| `fast_src_metadata` / `expert_src_m_end` | Phase 0 | `ws_u8` 内部区域 | `(2, E, fast_slots)` / `(E_local, R_pad)` | `uint64` / `uint32` | 双缓冲源端路由元数据与各本地专家按源 Rank 累加的接收前缀和 |
+| `r_l1_x` / `r_l1_sf` | Phase 0 → 2 | `kern` 参数（`ws_u8` 视图） | `(RING_ROWS, H)` / `(RING_ROWS, SF_H)` | `FP8` / `uint16` | Dispatch 落盘后的 Routed Linear1 输入 Ring Buffer（48 个 256 行 M-Block 复用） |
+| `routed_topk_w` / `routed_src_meta` | Phase 0 → 2 / 3 | `ws_u8` 内部区域 | `(N_full,)` / `(N_full,)` | `float32` / `uint32` | 与 Routed 路由行一一对应的门控权重与回传目标 `(dst_rank << 24 \| combine_m_idx)` |
+| `r_l2_x` / `r_l2_sf` | Phase 2 | `kern` 参数（`ws_u8` 视图） | `(RING_ROWS, I)` / `(RING_BLKS, SF_I, 256)` | `FP8` / `uint16` | Routed Linear1 SwiGLU+Quant 输出的中间激活与分块列主序 SF Ring Buffer |
+| `r_out` | Phase 2 → 3 | `kern` 参数（`ws_u8` 视图） | `(RING_ROWS, H)` | `bfloat16` | Routed Linear2 输出 Ring Buffer（`AIV1` 直接作为 URMA/MTE Combine Push 源数据） |
+| `sh_l2_x` / `sh_l2_sf` | Phase 1 | `kern` 参数（`ws_u8` 视图） | `(T_pad, SI)` / `(SH_M_blks, SF_SI, 256)` | `FP8` / `uint16` | Shared Linear1 SwiGLU+Quant 输出的中间激活与 SF |
+| `sh_out` | Phase 1 → 3 | `kern` 参数（`ws_u8` 视图） | `(T_max, H)` | `bfloat16` | Shared Linear2 输出缓冲（独立于 `comb_in`，供 Final Combine Reduce 累加） |
+| `comb_in` | Phase 3 | `ws_u8` 内部视图 | `(2, K, T_max, H)` | `bfloat16` | **双缓冲 Combine 接收区**（按 `epoch & 1` 交替使用）；`use_sentinel_combine=True` 时通过 `0xFF` Sentinel 实现零跨卡屏障的逐行就绪检测，并在归约后将上一 bank 复位为 `0xFF` |
+| `progress.blocks` / `retired` | 全阶段 | `ws_u8` 内部控制区 | `4 × M_blk_max × 4 × 128B` | `uint32` / `uint64` | 4 阶段（`kDispatched / kLinear1Ready / kLinear2Ready / kCombineSent`）× 4 分片无锁原子进度表与 `epoch` 状态；尾段由 `aic_cleanup` 清零复位 |
+| `prof_buf` | 可选诊断 | `ws_u8` 尾部附加（`enable_inst_prof=True`） | `prof_bytes`（默认 `~6.29 MB`） | `uint8` | 指令级 `get_sys_cnt()` v3/v4 16B 双写流水采集缓冲区（关闭时 0 字节开销） |
+
+---
+
+## 五、核心 Python 接口与编译选项说明
 
 ### 1. 编译入口：`build_mega_moe_stage4(...)`
 
@@ -138,7 +397,7 @@ kern, layout = build_mega_moe_stage4(
 
 ---
 
-## 四、通用测试与验证方法
+## 六、通用测试与验证方法
 
 目录内已内置完全自包含、不绑定具体集群/IP 的通用测试脚本 `test_mega_moe_stage4.py` 与启动封装 `run_test.sh`，同时支持**单机 8 卡（EP8）**与**多机多卡（如 8 机 64 卡 EP64）**验证。
 
@@ -222,7 +481,7 @@ NNODES=8 NODE_RANK=<0..7> MASTER_ADDR=<NODE0_IP> \
 
 ---
 
-## 五、精度与确定性保证
+## 七、精度与确定性保证
 
 - **比特级确定性**：64 卡双缓冲 Sentinel 多次运行 `det=0, nan=0, inf=0`；
 - **B3 零精度漂移**：开启/关闭 `opt_b3_head_coop`（B3 vs B0）在 `RMSNorm` 与 `SGLang_GLM` 双模式下均满足 **100% bit-exact（`neq=0`）**；
@@ -230,7 +489,7 @@ NNODES=8 NODE_RANK=<0..7> MASTER_ADDR=<NODE0_IP> \
 
 ---
 
-## 六、64 卡 EP64 实测性能结果
+## 八、64 卡 EP64 实测性能结果
 
 - **测试配置**：8 机 × 8 卡（EP64，`32 AIC / 64 AIV`），`E=576 (E_local=9), K=8, SH=1, H=7168, I=3072`，`has_rms_norm=True`，`routing=uniform`，`warmups=5, tests=16`。
 - **Roofline 口径**（`tilelang-harness` `ascend950dt-32`）：`Peak_MXFP8 = 865 TFLOPS`，`HBM_BW = 4000 GB/s`，`Ridge = 216.25 FLOP/B`；`MFU%` 与 `BWU%` 均按 64 卡最慢卡（`Max us`）口径计算。
